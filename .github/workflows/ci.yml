@@ -41,7 +41,7 @@ jobs:
         with:
           persist-credentials: false
       - run: docker build --tag reslim:ci .
-      - id: diet
+      - id: reslim
         uses: ./
         with:
           image: reslim:ci
@@ -49,5 +49,5 @@ jobs:
           max-size: 500MB
       - run: test -s "$REPORT" && test "$SIZE" -gt 0
         env:
-          REPORT: ${{ steps.diet.outputs.json }}
-          SIZE: ${{ steps.diet.outputs.size }}
+          REPORT: ${{ steps.reslim.outputs.json }}
+          SIZE: ${{ steps.reslim.outputs.size }}

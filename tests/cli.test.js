@@ -220,3 +220,20 @@ test('cli: renderers show every recommendation with its saving and trade-off', a
   assert.equal(renderGithub(report, {}).split('\n').filter(Boolean).length, report.recommendations.length);
   assert.equal(JSON.parse(renderSarif(report, {})).runs[0].tool.driver.version, '9.9.9');
 });
+
+test('action.yml: every unquoted value is a plain scalar a YAML parser reads as one string', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { readFile, access } = await import('node:fs/promises');
+  const root = new URL('../', import.meta.url);
+  const lines = (await readFile(new URL('action.yml', root), 'utf8')).split('\n');
+  assert.ok(lines.length > 20);
+  for (const [i, line] of lines.entries()) {
+    const m = /^\s*[A-Za-z][\w-]*:\s+(.+)$/.exec(line);
+    if (!m || /^["'|>]/.test(m[1])) continue;
+    // `: ` starts a mapping and ` #` a comment inside a plain scalar: the runner rejects the file or drops text.
+    assert.ok(!/: |:$| #/.test(m[1]), `action.yml:${i + 1} needs quotes: ${m[1]}`);
+  }
+  const main = /^\s*main:\s+(\S+)$/m.exec(lines.join('\n'));
+  assert.ok(main, 'runs.main is set');
+  await access(new URL(main[1], root));
+});

@@ -66,7 +66,7 @@ inputs:
     required: false
     default: ''
   comment:
-    description: Post the report as a pull request comment, replacing the previous one (needs `pull-requests: write` and github-token).
+    description: "Post the report as a pull request comment, replacing the previous one (needs `pull-requests: write` and github-token)."
     required: false
     default: 'false'
   github-token:

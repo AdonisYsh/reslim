@@ -1,0 +1,10 @@
+{
+  "summary": "apt-get upgrade plus full recommends install of build-essential with no list cleanup",
+  "safe": [
+    "clean-apt-same-run"
+  ],
+  "any": [
+    "no-install-recommends"
+  ],
+  "minSavingsBytes": 60000000
+}

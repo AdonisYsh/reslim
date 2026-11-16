@@ -39,15 +39,15 @@
 //   - Non-ARG instructions before the first FROM, and unknown keywords, are
 //     reported and left out of `instructions`.
 //   - producesLayer (RUN, COPY, ADD, WORKDIR) is a static expectation only;
-//     align lets the history decide (CONTRACTS §2.3).
+//     align lets the history decide.
 //   - Instruction.shell is the SHELL in effect: the stage's last valid SHELL
 //     so far (for a SHELL instruction, its own value), inherited through
 //     `FROM <stage>`, else /bin/sh -c. A base image's own SHELL is unknown and
 //     not assumed. Each instruction gets its own copy.
 //
-// Shell splitting (CONTRACTS §2.2) assumes a POSIX shell. Giving up sets
+// Shell splitting assumes a POSIX shell. Giving up sets
 // commands:null (the RUN is one unit) with a SHELL_SPLIT_UNCERTAIN warning,
-// never an error. It gives up on the constructs §2.2 lists: if, case … esac
+// never an error. It gives up on these constructs: if, case … esac
 // (also inside a substitution), for, while, until, select, function and
 // name() definitions, subshells, `{ }` groups, a background `&`,
 // `<( )`/`>( )`, a `$( )` or backtick substitution containing an unquoted
@@ -115,6 +115,7 @@ class Parser {
     this.issues = [];
     this.instructions = [];
     this.stages = [];
+    this.stageByName = new Map();
     /** pre-FROM ARG name → default value, or null when it has none */
     this.metaArgs = new Map();
     this.stageShells = [];
@@ -343,7 +344,7 @@ class Parser {
       }
     }
     const lower = resolved.toLowerCase();
-    const earlier = this.stages.findIndex((s) => s.name !== null && s.name.toLowerCase() === lower);
+    const earlier = this.stageByName.get(lower) ?? -1;
     if (earlier >= 0) {
       from.stageRef = earlier;
     } else {
@@ -354,12 +355,14 @@ class Parser {
       if (!STAGE_NAME.test(name.toLowerCase())) {
         this.issue('STAGE_NAME_INVALID', 'error', ins.lineStart, `Invalid stage name ${JSON.stringify(name)}.`, ins.raw);
       }
-      if (this.stages.some((s) => s.name !== null && s.name.toLowerCase() === name.toLowerCase())) {
+      if (this.stageByName.has(name.toLowerCase())) {
         this.issue('STAGE_NAME_DUPLICATE', 'error', ins.lineStart, `Stage name ${JSON.stringify(name)} is already used.`, ins.raw);
       }
     }
 
     const index = this.stages.length;
+    // The first stage of a name keeps it, as when the names were searched in order.
+    if (name !== null && !this.stageByName.has(name.toLowerCase())) this.stageByName.set(name.toLowerCase(), index);
     this.stages.push({
       index,
       name,
@@ -597,21 +600,31 @@ function parseJsonArray(args) {
   return v.every((x) => typeof x === 'string') ? v : false;
 }
 
+const EXPANSION_MAX = 65536;
+
 /** $X, ${X}, ${X:-w}, ${X-w}, ${X:+w}, ${X+w} against ARG defaults. */
 function expandVars(s, vars) {
   const unresolved = [];
+  // ARG A=x, ARG B=${A}${A}, ARG C=${B}${B} … doubles with every line: past EXPANSION_MAX
+  // characters a value counts as having no default.
+  let room = EXPANSION_MAX;
+  const within = (text) => {
+    room -= text.length;
+    return room >= 0 ? text : '';
+  };
   const value = s.replace(/\$(?:\{([A-Za-z_][A-Za-z0-9_]*)(?:(:?[-+])([^}]*))?\}|([A-Za-z_][A-Za-z0-9_]*))/g,
     (_, braced, op, word, bare) => {
       const name = braced ?? bare;
       const v = vars.get(name) ?? null;
       if (!op) {
         if (v === null) unresolved.push(name);
-        return v ?? '';
+        return within(v ?? '');
       }
       const set = v !== null && (op[0] !== ':' || v !== '');
-      if (op.endsWith('-')) return set ? v : word;
-      return set ? word : '';
+      if (op.endsWith('-')) return within(set ? v : word);
+      return within(set ? word : '');
     });
+  if (room < 0 || value.length > EXPANSION_MAX) return { value: null, unresolved: ['a value too long to expand'] };
   return { value, unresolved };
 }
 
@@ -653,7 +666,7 @@ const SUBSTITUTION_WORD_START = /[\s;&|()`]/;
 const CASE_START = /^case\s+\S+\s+in(?=[\s;)`]|$)/;
 
 /**
- * Splits a POSIX shell script into commands (CONTRACTS §2.2).
+ * Splits a POSIX shell script into commands.
  * byLine: split on newlines only (heredoc script); otherwise also on && || ;.
  * @returns {{ commands: { text: string, joiner: string|null }[], bail: string|null }}
  */

@@ -1,0 +1,4 @@
+{
+  "summary": "yum caches in /var/cache/dnf not cleaned and a toolchain in a runtime image",
+  "minSavingsBytes": 80000000
+}

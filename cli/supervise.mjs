@@ -1,10 +1,22 @@
-// supervise.mjs — runs the command (cli/child.mjs) in a second process and
+// supervise.mjs — runs the analysis (cli/child.mjs) in a second process and
 // stands guard over it.
 //
 // The image and the Dockerfile are somebody else's data, often a pull
-// request's. Whatever they manage to do to the analysis (a loop that does not
-// end, memory that runs out, a crash) happens in the child; this process
-// keeps three promises to the CI job around it:
+// request's. This process reads neither. It reads the command line, decides
+// from it what the run may touch (cli/plan.mjs), and starts the analysis with
+// exactly that:
+//   - Node's permission model: read access to the inputs named on the command
+//     line and to this tool's own code, write access to one temporary
+//     directory, and no permission to start a program, load native code or
+//     start a worker;
+//   - an environment without the job's variables (tokens, cloud credentials);
+//   - a channel to ask this process for the two things it cannot do itself:
+//     a container engine command on a checked image reference, and writing
+//     the output files the command line named (cli/host.mjs).
+//
+// Whatever the data manages to do to the analysis (a loop that does not end,
+// memory that runs out, a crash) happens in there; this process keeps three
+// promises to the CI job around it:
 //   - it ends within `--timeout` seconds (default 900; 0 = no limit),
 //   - its exit code is 0, 1, 2 or 3, and 1 only ever means "a check failed",
 //   - the temporary directory with the spooled archive is removed.
@@ -14,11 +26,17 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DEFAULT_TIMEOUT_SECONDS, parseTimeout } from './main.mjs';
+import { stopEngines } from './acquire.mjs';
+import { localHost, serve } from './host.mjs';
+import { failure, startup } from './main.mjs';
+import { DEFAULT_TIMEOUT_SECONDS, parseTimeout } from './options.mjs';
+import { grants, makePlan } from './plan.mjs';
 
 const CHILD = fileURLToPath(new URL('./child.mjs', import.meta.url));
+// What the analysis process sees of the environment: how to print, nothing else.
+const ENV_KEPT = ['NO_COLOR', 'FORCE_COLOR', 'TERM', 'COLORTERM', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ', 'SystemRoot', 'SYSTEMROOT'];
 
-/** The `--timeout` value on the command line, in seconds; the default when absent or malformed (the child reports that). */
+/** The `--timeout` value on the command line, in seconds; the default when absent or malformed (a usage error says so). */
 export function timeoutOf(argv) {
   let seconds = DEFAULT_TIMEOUT_SECONDS;
   for (let i = 0; i < argv.length; i++) {
@@ -30,12 +48,24 @@ export function timeoutOf(argv) {
   return seconds;
 }
 
+/** The Node options that confine the analysis process to `plan`. */
+export function confinement(plan) {
+  const { read, write } = grants(plan);
+  // `--permission` since Node 22.13; before that the same model under its first name.
+  const flag = process.allowedNodeEnvironmentFlags.has('--permission') ? '--permission' : '--experimental-permission';
+  return [flag, ...read.map((p) => `--allow-fs-read=${p}`), ...write.map((p) => `--allow-fs-write=${p}`), '--disable-warning=ExperimentalWarning'];
+}
+
 /**
  * @param {string[]} argv
- * @param {{ stderr?: { write: (s: string) => void }, stdio?: import('node:child_process').StdioOptions }} [io]
+ * @param {{ stdout?: { write: (s: string) => void }, stderr?: { write: (s: string) => void }, stdio?: import('node:child_process').StdioOptions }} [io]
  * @returns {Promise<number>} the exit code
  */
-export async function supervise(argv, { stderr = process.stderr, stdio = 'inherit' } = {}) {
+export async function supervise(argv, { stdout = process.stdout, stderr = process.stderr, stdio = 'inherit' } = {}) {
+  const io = { stdout, stderr };
+  const started = await startup(argv, io);
+  if (started.code !== undefined) return started.code;
+
   const seconds = timeoutOf(argv);
   const workdir = await mkdtemp(join(tmpdir(), 'reslim-'));
   let child;
@@ -44,6 +74,7 @@ export async function supervise(argv, { stderr = process.stderr, stdio = 'inheri
   let signalled = null;
   const forward = (signal) => {
     signalled = signal;
+    stopEngines();
     child?.kill(signal);
   };
   const onInt = () => forward('SIGINT');
@@ -51,15 +82,22 @@ export async function supervise(argv, { stderr = process.stderr, stdio = 'inheri
   process.on('SIGINT', onInt);
   process.on('SIGTERM', onTerm);
   try {
+    let plan;
+    try {
+      plan = await makePlan(started.options, { workdir });
+    } catch (e) {
+      return failure(e, io);
+    }
     const result = await new Promise((resolve) => {
-      child = spawn(process.execPath, [CHILD, ...argv], {
-        stdio,
-        env: { ...process.env, RESLIM_WORKDIR: workdir },
-        windowsHide: true,
-      });
+      const streams = Array.isArray(stdio) ? stdio.slice(0, 3) : [stdio, stdio, stdio];
+      const env = { RESLIM_PLAN: JSON.stringify(plan) };
+      for (const key of ENV_KEPT) if (process.env[key] !== undefined) env[key] = process.env[key];
+      child = spawn(process.execPath, [...confinement(plan), CHILD], { stdio: [...streams, 'ipc'], env, windowsHide: true });
+      serve(child, localHost(plan));
       if (seconds > 0) {
         timer = setTimeout(() => {
           timedOut = true;
+          stopEngines();
           child.kill('SIGKILL');
         }, seconds * 1000);
       }

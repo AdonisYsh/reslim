@@ -1,5 +1,4 @@
 // pkgdb/index.js — picks the reader for a captured package-database file
-// (CONTRACTS §2.1 capture patterns, §2.11 readers).
 //
 //   var/lib/dpkg/status                          dpkg-status    readDpkgStatus
 //   var/lib/dpkg/info/*.list                     dpkg-list      readDpkgList
@@ -15,7 +14,6 @@
 // already say which layer changed which package, and the log adds only the
 // order inside a layer, which nothing uses.) A rotated history log that is
 // still gzip-compressed gives GZIP from its reader.
-// (The lockfile reader is ATTRIBUTION-SPEC §9 delta 2.)
 
 import { readAptHistory } from './apt-history.js';
 import { readApkInstalled, readApkWorld } from './apk.js';

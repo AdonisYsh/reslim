@@ -22,6 +22,8 @@ const RULE_HELP = {
   'clean-apk-cache': 'apk index cache left in the layer that downloaded it.',
   'pip-no-cache-dir': 'pip download cache left in the layer.',
   'cache-mount': 'Build tool cache left in the layer.',
+  'clean-rpm-cache': 'Package manager cache left in the layer that filled it.',
+  'remove-archive': 'An archive left beside the files extracted from it.',
   'copy-chown': 'A recursive chown or chmod stores a second copy of COPY\'d files.',
   'chown-before-run': 'A recursive chown stores a second copy of files a RUN created.',
   'dockerignore-git': 'Version-control metadata copied into the image.',
@@ -32,7 +34,8 @@ const RULE_HELP = {
   'remove-pycache': 'Compiled Python bytecode written during the build.',
   'multi-stage-split': 'Compilers and build caches in the final image.',
   'remove-compilers': 'Compiler toolchain installed by a RUN stays in the image.',
-  'base-swap-alpine': 'A smaller base image family exists.',
+  'base-swap-slim': 'The base image has a slim variant.',
+  'base-swap-jre': 'A JDK image is used to run a Java program.',
   'base-swap-distroless': 'The image runs a single compiled binary.',
   'reorder-instructions': 'The dependency install is re-run on every source change.',
 };

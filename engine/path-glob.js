@@ -1,5 +1,4 @@
-// path-glob.js — the path and name patterns of ATTRIBUTION-SPEC §4.4/§4.5 and
-// JUNK-RULES §1, compiled to regular expressions. Pure.
+// path-glob.js — the path and name patterns of attribute and junk. Pure.
 //
 // Path patterns (normalized image paths, no leading '/'):
 //   *        any run of characters inside one segment
@@ -8,35 +7,64 @@
 //            directory"
 // Anything else is literal. Name patterns (package names) use `*` for any run
 // of characters and `[...]` for a character class.
+//
+// A path pattern is matched segment by segment, in time proportional to the
+// path: the paths come out of the image, and one of them may be built to make
+// a backtracking expression crawl.
 
 const SPECIAL = /[.+^${}()|\\?[\]]/g;
 
-/** @param {string} pattern @returns {RegExp} */
-export function compilePathGlob(pattern) {
-  let p = pattern;
-  let head = '^';
-  if (p.startsWith('**/')) {
-    head = '^(?:.*/)?';
-    p = p.slice(3);
+function segmentTest(seg) {
+  if (!seg.includes('*')) return (s) => s === seg;
+  const parts = seg.split('*');
+  // One star, the common case: a prefix and a suffix.
+  if (parts.length === 2) {
+    const [head, tail] = parts;
+    return (s) => s.length >= head.length + tail.length && s.startsWith(head) && s.endsWith(tail);
   }
-  const segs = p.split('/');
-  let body = '';
-  segs.forEach((seg, i) => {
-    const last = i === segs.length - 1;
-    if (seg === '**') {
-      body += last ? '.+' : '(?:[^/]+/)*';
-      return;
-    }
-    body += seg.split('*').map((s) => s.replace(SPECIAL, '\\$&')).join('[^/]*');
-    if (!last) body += '/';
-  });
-  return new RegExp(`${head}${body}$`);
+  const re = new RegExp(`^${parts.map((p) => p.replace(SPECIAL, '\\$&')).join('[^/]*')}$`);
+  return (s) => re.test(s);
+}
+
+/**
+ * @param {string} pattern
+ * @returns {{ test: (path: string) => boolean }}
+ */
+export function compilePathGlob(pattern) {
+  const segs = pattern.split('/');
+  // 'any': zero or more segments; 'rest': one or more, to the end; otherwise one segment.
+  const steps = segs.map((seg, i) => (seg !== '**' ? segmentTest(seg) : i === segs.length - 1 ? 'rest' : 'any'));
+  return {
+    test(path) {
+      const parts = path.split('/');
+      let i = 0;
+      let j = 0;
+      let star = -1;
+      let mark = 0;
+      while (j < parts.length) {
+        const step = i < steps.length ? steps[i] : null;
+        if (step === 'rest') return true;
+        if (step === 'any') {
+          star = i++;
+          mark = j;
+        } else if (step !== null && step(parts[j])) {
+          i++;
+          j++;
+        } else if (star >= 0) {
+          i = star + 1;
+          j = ++mark;
+        } else return false;
+      }
+      while (i < steps.length && steps[i] === 'any') i++;
+      return i === steps.length;
+    },
+  };
 }
 
 /** A matcher for a list of path patterns. @param {string[]} patterns @returns {(path: string) => boolean} */
 export function pathMatcher(patterns) {
-  const res = patterns.map(compilePathGlob);
-  return (path) => res.some((re) => re.test(path));
+  const globs = patterns.map(compilePathGlob);
+  return (path) => globs.some((glob) => glob.test(path));
 }
 
 /** @param {string} pattern @returns {RegExp} */

@@ -1,0 +1,14 @@
+{
+  "summary": "the module cache and toolchain stay in the builder stage, which does not ship; nothing to fix",
+  "absent": [
+    "merge-create-delete",
+    "cache-mount",
+    "strip-binaries",
+    "remove-compilers",
+    "multi-stage-split",
+    "clean-apk-cache",
+    "base-swap-slim",
+    "base-swap-distroless"
+  ],
+  "maxSavingsBytes": 0
+}

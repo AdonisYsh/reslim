@@ -1,0 +1,4 @@
+{
+  "summary": "micromamba install without micromamba clean --all --yes leaves the package tarball cache",
+  "minSavingsBytes": 100000000
+}

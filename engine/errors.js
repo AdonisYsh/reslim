@@ -1,4 +1,4 @@
-// errors.js — EngineError and the error/warning code constants (CONTRACTS §7).
+// errors.js — EngineError and the error/warning code constants.
 //
 // Module-specific warning codes are listed in each module's file header; the
 // ones every module may rely on are collected in WarningCode below.
@@ -14,6 +14,7 @@ export const ErrorCode = Object.freeze({
   BASE_INSPECT_INVALID: 'BASE_INSPECT_INVALID',
   NO_INPUT: 'NO_INPUT',
   IMAGE_TOO_LARGE: 'IMAGE_TOO_LARGE',
+  INCONSISTENT_IMAGE: 'INCONSISTENT_IMAGE',
 });
 
 export const WarningCode = Object.freeze({

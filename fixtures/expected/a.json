@@ -39,7 +39,7 @@
     "no-install-recommends",
     "remove-docs",
     "remove-compilers",
-    "base-swap-alpine"
+    "base-swap-slim"
   ],
   "mustNotRecommend": [
     "merge-create-delete",

@@ -93,7 +93,10 @@ export function applyEdits(model, ops) {
   const lineOps = [];
   const dockerignore = [];
   for (const op of ops) {
-    if (op.op === 'append') get(op.ins).appends.push(op.command);
+    if (op.op === 'append') {
+      // Two recommendations may end one RUN with the same cleanup: it is written once.
+      if (!get(op.ins).appends.includes(op.command)) get(op.ins).appends.push(op.command);
+    }
     else if (op.op === 'sub') get(op.ins).subs.push(op);
     else if (op.op === 'body') get(op.ins).body = op.text;
     else if (op.op === 'mount') {
@@ -118,7 +121,17 @@ export function applyEdits(model, ops) {
     let body = parts.body;
     if (s.body !== null) body = s.body;
     for (const sub of s.subs) {
-      const next = body.replace(sub.pattern, sub.with);
+      // Only a command is rewritten. The same words inside a quoted string or a here-document
+      // are data (a script being written out, an argument of `sh -c`): the edit is refused.
+      const data = quotedRanges(body);
+      const next = body.replace(sub.pattern, (...m) => {
+        const at = m[m.length - 2];
+        const text = m[0];
+        if (data.some(([from, to]) => at < to && at + text.length > from)) {
+          throw new EditError(`line ${ins.lineStart}: the text to change also occurs inside a quoted string`);
+        }
+        return text.replace(sub.pattern, sub.with);
+      });
       if (next === body) throw new EditError(`line ${ins.lineStart}: nothing to change for ${sub.pattern}`);
       body = next;
     }
@@ -318,6 +331,34 @@ export function rewriteOf(model, ops) {
     rewrites.push({ file: '.dockerignore', lineStart: 0, lineEnd: 0, replacement: `${result.dockerignore.join('\n')}\n` });
   }
   return { rewrites, text: result.text };
+}
+
+/**
+ * The stretches of a shell command that are data, not commands: single- and
+ * double-quoted strings, and everything after a here-document operator.
+ * @param {string} text
+ * @returns {[number, number][]} [start, end) offsets
+ */
+export function quotedRanges(text) {
+  const out = [];
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === '\\') i++;
+    else if (c === "'") {
+      const end = text.indexOf("'", i + 1);
+      out.push([i, end < 0 ? text.length : end + 1]);
+      i = end < 0 ? text.length : end;
+    } else if (c === '"') {
+      let j = i + 1;
+      while (j < text.length && text[j] !== '"') j += text[j] === '\\' ? 2 : 1;
+      out.push([i, Math.min(j + 1, text.length)]);
+      i = j;
+    } else if (c === '<' && text[i + 1] === '<' && text[i + 2] !== '<') {
+      out.push([i, text.length]);
+      break;
+    }
+  }
+  return out;
 }
 
 /**

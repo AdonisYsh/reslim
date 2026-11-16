@@ -1,0 +1,7 @@
+{
+  "summary": "poetry itself and its package cache are left in the runtime image; pip without --no-cache-dir",
+  "safe": [
+    "pip-no-cache-dir"
+  ],
+  "minSavingsBytes": 40000000
+}

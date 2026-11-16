@@ -1,4 +1,4 @@
-// engine/pipeline.js: analyze and analyzeIndex (CONTRACTS §1, "Pipeline run order").
+// engine/pipeline.js: analyze and analyzeIndex.
 //
 // analyzeIndex on the committed index dumps must give what the stage-by-stage
 // helper chain (tests/helpers/fixture-pipeline.js) gives. analyze is exercised

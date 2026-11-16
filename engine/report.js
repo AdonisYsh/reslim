@@ -1,4 +1,4 @@
-// report.js — the JSON-safe Report of one analysis (CONTRACTS §2.10), built from
+// report.js — the JSON-safe Report of one analysis, built from
 // the pipeline's AnalysisResult. Pure and synchronous.
 //
 //   buildReport(result, { ignore, now }) → { report, ops }
@@ -17,8 +17,13 @@
 // Secrets. A history entry records the values of the build arguments in scope
 // (`RUN |1 TOKEN=… /bin/sh -c …`) and the expanded values of ENV, ARG and
 // LABEL. The report goes into CI logs and pull request comments, so
-// `redactCreatedBy` replaces every build-argument value, and the value of any
-// ENV/ARG/LABEL key that looks like a credential, with `***`.
+// `redactCreatedBy` replaces with `***`: every build-argument value; the
+// value of any ENV/ARG/LABEL key that looks like a credential; and, anywhere
+// in a command, what has the shape of a credential (`scrubSecrets`: a
+// password in a URL, an Authorization value, a `NAME=value` or `--option
+// value` with a credential's name, the well-known token formats). A secret
+// written into a command in some other shape is not recognised: it is in the
+// image's history for anyone who has the image, and the fix is a build secret.
 
 import { RULE_ORDER, fmt, runRules } from './rules.js';
 
@@ -32,8 +37,25 @@ function filesOf(index, files) {
   return { count: files.length, paths: files.slice(0, PATH_CAP).map((i) => `/${index.files[i].path}`) };
 }
 
-const SECRET_KEY = /pass(?:word|wd|phrase)?|secret|token|credential|api[-_.]?key|private[-_.]?key|access[-_.]?key|auth|cookie|session|signature|dsn|npmrc|netrc|pypirc/i;
+const SECRET_KEY = /pass(?:word|wd|phrase)?|pwd|secret|token|cred|private|auth|cookie|session|signature|npmrc|netrc|pypirc|(?:^|[-_.])(?:key|pat|jwt|dsn|sas)(?:$|[-_.])|api[-_.]?key|access[-_.]?key|(?:database|db|redis|mongo(?:db)?|amqp|broker|postgres|mysql|sentry)[-_.]?(?:ur[il]|dsn)/i;
 const SHELL_WORD = /^(?:\/[^\s=]*|[A-Za-z]:\\[^\s=]*|cmd|powershell|pwsh)$/;
+// What follows the shell in a recorded RUN: `-c`, `-ec`, `-Command`, `/S`, `/C`.
+const SHELL_FLAG = /^(?:-[A-Za-z]+|\/[A-Za-z])$/;
+const TOKEN_SHAPES = /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|xox[abeprs]-[A-Za-z0-9-]{10,}|[sr]k_(?:live|test)_[A-Za-z0-9]{16,}|A[KS]IA[0-9A-Z]{16}|npm_[A-Za-z0-9]{30,}|hf_[A-Za-z0-9]{30,}|sk-[A-Za-z0-9_-]{32,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,})/g;
+
+/**
+ * A command with what has the shape of a credential replaced by `***`.
+ * @param {string} text
+ */
+export function scrubSecrets(text) {
+  return text
+    .replace(/\b([a-z][a-z0-9+.-]{1,20}:\/\/)[^\s/@:'"]*:[^\s/@'"]+@/gi, '$1***@')
+    .replace(/\b(Bearer|Basic|token)(\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1$2***')
+    .replace(/(^|[\s;&|("'])([^\s=;&|"']+)=("[^"]*"|'[^']*'|[^\s;&|)"']+)/g,
+      (all, lead, key) => (SECRET_KEY.test(key) ? `${lead}${key}=***` : all))
+    .replace(/(--?(?:pass(?:word|wd)?|token|secret|api-?key|access-?key|auth)(?:=|\s+))("[^"]*"|'[^']*'|[^\s;&|)]+)/gi, '$1***')
+    .replace(TOKEN_SHAPES, '***');
+}
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_.-]*=/;
 const cap = (text) => (text.length > TEXT_CAP ? `${text.slice(0, TEXT_CAP)}…` : text);
 
@@ -53,19 +75,20 @@ export function redactCreatedBy(createdBy) {
     const words = text.slice(args[0].length).split(' ');
     const names = [];
     let at = 0;
-    while (at < words.length && !(SHELL_WORD.test(words[at]) && names.length >= Number(args[2]))) {
+    const shellAt = (i) => SHELL_WORD.test(words[i]) && SHELL_FLAG.test(words[i + 1] ?? '') && names.length >= Number(args[2]);
+    while (at < words.length && !shellAt(at)) {
       if (ASSIGNMENT.test(words[at])) names.push(words[at].slice(0, words[at].indexOf('=')));
       at++;
     }
     const shown = names.slice(0, 50).map((n) => `${n}=***`).join(' ');
-    const rest = at < words.length ? ` ${words.slice(at).join(' ')}` : ' [command hidden: it could not be told apart from the build arguments]';
+    const rest = at < words.length ? ` ${scrubSecrets(words.slice(at).join(' '))}` : ' [command hidden: it could not be told apart from the build arguments]';
     return `${args[1] ?? ''}|${args[2]}${shown ? ` ${shown}` : ''}${rest}`;
   }
-  const kv = /^(?:\/bin\/sh -c #\(nop\) +)?(ENV|ARG|LABEL) /.exec(text);
+  const kv = /^(?:\/bin\/sh -c #\(nop\) +)?(?:ONBUILD +)?(ENV|ARG|LABEL) +/.exec(text);
   if (kv) {
     const words = text.slice(kv[0].length).split(' ');
     // The legacy `ENV KEY value` form has no `=`: the first word is the key.
-    if (!ASSIGNMENT.test(words[0])) return SECRET_KEY.test(words[0]) ? `${kv[0]}${words[0]} ***` : text;
+    if (!ASSIGNMENT.test(words[0])) return SECRET_KEY.test(words[0]) ? `${kv[0]}${words[0]} ***` : scrubSecrets(text);
     const out = [];
     let hiding = false;
     for (const word of words) {
@@ -75,9 +98,9 @@ export function redactCreatedBy(createdBy) {
         out.push(hiding ? `${key}=***` : word);
       } else if (!hiding) out.push(word); // the rest of a hidden value that holds spaces is dropped
     }
-    return kv[0] + out.join(' ');
+    return scrubSecrets(kv[0] + out.join(' '));
   }
-  return text;
+  return scrubSecrets(text);
 }
 
 function bucket(index, layers) {
@@ -127,7 +150,7 @@ function headline(recommendations, totals) {
     reviewExactBytes,
     reviewRange,
     structuralCount,
-    // CONTRACTS names, kept for consumers of the original shape.
+    // Original names, kept for consumers of the original shape.
     tier1Bytes: safeBytes,
     tier2ExactBytes: reviewExactBytes,
     tier2Range: reviewRange,

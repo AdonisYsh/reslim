@@ -1,0 +1,13 @@
+{
+  "summary": "pip install --upgrade pip without --no-cache-dir caches pip itself in /root/.cache/pip",
+  "safe": [
+    "pip-no-cache-dir"
+  ],
+  "absent": [
+    "base-swap-slim",
+    "base-swap-distroless",
+    "multi-stage-split"
+  ],
+  "minSavingsBytes": 500000,
+  "maxSavingsBytes": 10000000
+}

@@ -1,0 +1,8 @@
+{
+  "summary": "go module cache, build cache and toolchain left in the runtime image; binary unstripped",
+  "any": [
+    "multi-stage-split",
+    "cache-mount"
+  ],
+  "minSavingsBytes": 150000000
+}

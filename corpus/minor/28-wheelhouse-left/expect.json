@@ -1,0 +1,11 @@
+{
+  "summary": "the downloaded wheels in /wheels stay in the image after being installed (about 0.5 MB); remove them in the same RUN (no rule)",
+  "absent": [
+    "base-swap-slim",
+    "base-swap-distroless",
+    "multi-stage-split",
+    "pip-no-cache-dir"
+  ],
+  "minSavingsBytes": 300000,
+  "maxSavingsBytes": 3000000
+}

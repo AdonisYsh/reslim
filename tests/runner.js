@@ -8,8 +8,8 @@
 // exception that nobody handled is charged to the test running at that moment
 // via reportUnhandled(); one that arrives with no test running is recorded in
 // summary.stray. The Node entry point (node.js) forwards process-level events
-// to reportUnhandled(); in a browser, run() listens for 'unhandledrejection'
-// and 'error' itself. This file stays free of Node-only APIs.
+// to reportUnhandled(); run() also listens for 'unhandledrejection' and 'error'
+// when a browser-style global scope is present. This file stays free of Node-only APIs.
 
 export const DEFAULT_TIMEOUT_MS = 30_000;
 
@@ -255,7 +255,7 @@ export async function run(opts = {}) {
   };
 }
 
-/** In a browser, route unhandled rejections and uncaught errors to reportUnhandled(). Node does this in node.js. */
+/** Where the global scope has addEventListener, route unhandled rejections and uncaught errors to reportUnhandled(). Node does this in node.js. */
 function listenInBrowser() {
   if (typeof globalThis.addEventListener !== 'function') return null;
   const onRejection = (ev) => { reportUnhandled(ev.reason ?? new Error('unhandled rejection')); };

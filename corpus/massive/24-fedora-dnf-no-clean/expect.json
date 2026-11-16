@@ -1,0 +1,4 @@
+{
+  "summary": "dnf update and install without dnf clean all: package metadata and downloaded rpms stay in the image",
+  "minSavingsBytes": 80000000
+}

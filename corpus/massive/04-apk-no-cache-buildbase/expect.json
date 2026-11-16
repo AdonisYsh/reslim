@@ -1,0 +1,10 @@
+{
+  "summary": "apk add without --no-cache leaves the index cache, and build-base is left in a runtime image",
+  "safe": [
+    "clean-apk-cache"
+  ],
+  "any": [
+    "remove-compilers"
+  ],
+  "minSavingsBytes": 100000000
+}

@@ -12,6 +12,8 @@ import { randomBytes } from 'node:crypto';
 import { appendFile, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { InputError } from '../cli/acquire.mjs';
+import { guardWrite } from '../cli/plan.mjs';
 import { MARKDOWN_MARKER, renderMarkdown } from '../cli/render.mjs';
 import { visible } from '../cli/safe-text.mjs';
 
@@ -118,9 +120,19 @@ async function main() {
     annotate('error', 'the `image` input is required');
     return 2;
   }
-  const reportDir = input('report-dir') || join(process.env.RUNNER_TEMP || process.cwd(), 'reslim');
+  // The checkout may hold a link where the reports go: they are written, and old ones removed, where
+  // the path really leads, and not at all when that is out of the working directory.
+  let reportDir;
+  try {
+    reportDir = await guardWrite(input('report-dir') || join(process.env.RUNNER_TEMP || process.cwd(), 'reslim'), 'report-dir');
+    await mkdir(reportDir, { recursive: true });
+    for (const name of ['report.json', 'report.md', 'report.sarif']) await guardWrite(join(reportDir, name), 'report-dir');
+  } catch (e) {
+    if (!(e instanceof InputError)) throw e;
+    annotate('error', e.message);
+    return 2;
+  }
   const paths = { json: join(reportDir, 'report.json'), markdown: join(reportDir, 'report.md'), sarif: join(reportDir, 'report.sarif') };
-  await mkdir(reportDir, { recursive: true });
   // A report left by an earlier step or run must not be taken for this run's.
   for (const p of Object.values(paths)) await rm(p, { force: true });
 

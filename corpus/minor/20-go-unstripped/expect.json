@@ -1,0 +1,14 @@
+{
+  "summary": "otherwise ideal multi-stage scratch image, but the Go binary is built without -ldflags=\"-s -w\" (about 0.6 MB of symbols and DWARF)",
+  "any": [
+    "strip-binaries"
+  ],
+  "absent": [
+    "multi-stage-split",
+    "remove-compilers",
+    "base-swap-slim",
+    "base-swap-distroless"
+  ],
+  "minSavingsBytes": 300000,
+  "maxSavingsBytes": 3000000
+}

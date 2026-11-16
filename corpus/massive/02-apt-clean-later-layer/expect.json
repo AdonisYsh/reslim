@@ -1,0 +1,10 @@
+{
+  "summary": "apt cleanup in a later layer removes nothing from the image: it must be in the install RUN",
+  "safe": [
+    "merge-create-delete"
+  ],
+  "any": [
+    "no-install-recommends"
+  ],
+  "minSavingsBytes": 30000000
+}

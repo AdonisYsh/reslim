@@ -1,4 +1,4 @@
-// base-inspect.js — base image `docker inspect` JSON → BaseImageRef (CONTRACTS §2.3, §6 step 6).
+// base-inspect.js — base image `docker inspect` JSON → BaseImageRef.
 //
 // parseBaseInspect(text) accepts the output of `docker inspect <image>` /
 // `docker image inspect <image>`: a JSON array holding one object, or that
@@ -6,7 +6,7 @@
 // order) and `.Config.Shell` are read; no sizes are. `historyCount` is not in
 // an inspect: the pipeline sets it when the caller knows it (`docker history`). `.RootFS.Type` must be 'layers'.
 //
-// Throws BASE_INSPECT_INVALID (§7) when the input is not a string, is not JSON,
+// Throws BASE_INSPECT_INVALID when the input is not a string, is not JSON,
 // is not an array of exactly one object or a bare object, lacks `.RootFS`, has a
 // `.RootFS.Type` other than 'layers', or has a `.RootFS.Layers` that is not an
 // array of strings. No warnings are produced today (`warnings` is always []).

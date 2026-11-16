@@ -1,0 +1,7 @@
+{
+  "summary": "pip install without --no-cache-dir keeps the wheel cache of pandas and numpy",
+  "safe": [
+    "pip-no-cache-dir"
+  ],
+  "minSavingsBytes": 30000000
+}

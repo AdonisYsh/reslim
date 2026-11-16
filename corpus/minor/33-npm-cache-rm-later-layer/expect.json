@@ -1,0 +1,14 @@
+{
+  "summary": "npm cache removed in the NEXT layer so it stays in the install layer; merge into one RUN",
+  "safe": [
+    "merge-create-delete"
+  ],
+  "absent": [
+    "base-swap-slim",
+    "base-swap-distroless",
+    "multi-stage-split",
+    "remove-dev-deps"
+  ],
+  "minSavingsBytes": 500000,
+  "maxSavingsBytes": 10000000
+}

@@ -1,5 +1,5 @@
 // synthetic-image.js — small ImageIndex / DockerfileModel / Alignment /
-// PackageInventory builders for the ATTRIBUTION-SPEC §10 shorthand, shared by
+// PackageInventory builders for the test-vector shorthand (tests/vectors/), shared by
 // the attribute, packages and junk tests.
 
 import { assignOwnership } from '../../engine/packages.js';

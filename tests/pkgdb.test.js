@@ -1,4 +1,4 @@
-// pkgdb readers (CONTRACTS §2.11): dpkg status and lists, apk installed and
+// pkgdb readers: dpkg status and lists, apk installed and
 // world, pip RECORD, package.json, apt history.
 //
 // Real data: fixtures/captured/<name>.json holds the retained captured copies

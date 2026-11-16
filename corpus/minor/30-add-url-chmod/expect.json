@@ -1,0 +1,10 @@
+{
+  "summary": "ADD of a 870 kB binary then chmod +x in a separate layer copies it twice; use ADD --chmod=755 (no rule)",
+  "minSavingsBytes": 700000,
+  "maxSavingsBytes": 3000000,
+  "absent": [
+    "base-swap-slim",
+    "base-swap-distroless",
+    "multi-stage-split"
+  ]
+}

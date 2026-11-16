@@ -1,0 +1,10 @@
+{
+  "summary": "apt lists left, composer cache and phpunit dev dependencies shipped in the runtime image",
+  "safe": [
+    "clean-apt-same-run"
+  ],
+  "any": [
+    "no-install-recommends"
+  ],
+  "minSavingsBytes": 30000000
+}

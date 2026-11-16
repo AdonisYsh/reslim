@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // attribution-report.mjs — dev only: where each fixture's bytes went, per
-// Dockerfile line → command → owner → MB → confidence (ATTRIBUTION-SPEC.md).
+// Dockerfile line → command → owner → MB → confidence.
 //
 //   node tools/attribution-report.mjs NAME [--owners N] [--junk] [--no-base]
 //

@@ -1,4 +1,4 @@
-// elf-probe.js — entry body chunks → ElfInfo | null (CONTRACTS §2.1).
+// elf-probe.js — entry body chunks → ElfInfo | null.
 //
 // The ELF header is read as soon as its bytes arrive. Its e_shoff,
 // e_shentsize and e_shnum say where the section header table is, and the
@@ -13,7 +13,7 @@
 // The program header table (e_phoff, e_phentsize, e_phnum) is copied the same
 // way, and ElfInfo.loadSegmentEnd is the largest p_offset + p_filesz of its
 // PT_LOAD entries: where the file's loaded content ends, which strip never
-// moves back (CONTRACTS §2.8).
+// moves back.
 // Retained per file: the header, and at most `elfTableLimit` bytes each of
 // section table, ring buffer, `.shstrtab` and program header table. The
 // probe never seeks and never retains the whole file.

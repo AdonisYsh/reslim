@@ -72,7 +72,12 @@ test('cli: checks pass and fail on the limits, and say why', () => {
   assert.deepEqual([estimated.ok, estimated.actual], [true, 400]);
   assert.match(estimated.message, /about 400 B is within.*gzip estimate/);
 
-  const comparison = compare(report, { totals: { contentBytes: 500e6 } });
+  const earlier = { schemaVersion: 1, tool: { name: 'reslim' }, totals: { contentBytes: 500e6 } };
+  const comparison = compare(report, earlier);
+  // Not a report of this tool, or a size no image has: no baseline, so no growth check can pass on it.
+  assert.equal(compare(report, { totals: { contentBytes: 500e6 } }), null);
+  assert.equal(compare(report, { ...earlier, totals: { contentBytes: 1e300 } }), null);
+  assert.equal(compare(report, { ...earlier, totals: { contentBytes: -1 } }), null);
   assert.deepEqual(comparison, { baselineBytes: 500e6, deltaBytes: 100e6, deltaPercent: 20 });
   assert.equal(compare(report, { nothing: true }), null);
   assert.equal(evaluateGates(report, { maxGrowth: { percent: 25 }, comparison })[0].ok, true);

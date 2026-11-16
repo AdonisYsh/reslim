@@ -1,0 +1,7 @@
+{
+  "summary": "Go binary built and run in the golang image with the whole toolchain and build cache",
+  "any": [
+    "multi-stage-split"
+  ],
+  "minSavingsBytes": 150000000
+}

@@ -1,0 +1,10 @@
+{
+  "summary": "apt-get update in its own layer and no list cleanup: the package index ships in the image",
+  "safe": [
+    "clean-apt-same-run"
+  ],
+  "any": [
+    "no-install-recommends"
+  ],
+  "minSavingsBytes": 30000000
+}

@@ -1,4 +1,4 @@
-// dockerfile: Dockerfile text → DockerfileModel (CONTRACTS §2.2, build step 4).
+// dockerfile: Dockerfile text → DockerfileModel.
 
 import { test, assert } from './runner.js';
 import { readText } from './env.js';
@@ -11,7 +11,7 @@ const lines = (...l) => `${l.join('\n')}\n`;
 const SH = ['/bin/sh', '-c'];
 const PIPEFAIL = ['/bin/sh', '-o', 'pipefail', '-c'];
 
-/** CONTRACTS §2.2: commands:null on a shell-form RUN is never silent. */
+/** commands:null on a shell-form RUN is never silent. */
 function assertGiveUpsReported(model) {
   for (const ins of model.instructions) {
     if (ins.keyword !== 'RUN' || ins.form !== 'shell' || ins.commands !== null) continue;

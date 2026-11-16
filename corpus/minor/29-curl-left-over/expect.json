@@ -1,0 +1,8 @@
+{
+  "summary": "Known limit (needs to know what the image is for): curl was installed only to fetch one file at build time and stays in the image with its libraries (a few MB); purge it or fetch in a builder stage",
+  "absent": [
+    "clean-apt-same-run",
+    "no-install-recommends"
+  ],
+  "maxSavingsBytes": 20000000
+}

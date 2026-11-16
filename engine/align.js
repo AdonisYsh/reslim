@@ -1,4 +1,4 @@
-// align.js — ImageIndex + DockerfileModel + BaseImageRef → Alignment (CONTRACTS §2.3).
+// align.js — ImageIndex + DockerfileModel + BaseImageRef → Alignment.
 //
 // Pairs every history entry with the Dockerfile instruction that produced it,
 // or says that it cannot. A wrong silent pair is the worst outcome, so the
@@ -18,7 +18,7 @@
 //      (empty entries between it and the first user layer are included; their
 //      owner cannot be read from the layers). Without one: the whole history.
 //   4. Anchors. The longest order-preserving matching between instructions
-//      and region entries on `normalized` equality (CONTRACTS §2.3: same
+//      and region entries on `normalized` equality (same
 //      keyword, same normalized text, `text` strategy). Ties prefer later
 //      entries because the Dockerfile's instructions are the history's tail.
 //      Only text-strategy instructions (RUN, BuildKit COPY/ADD) anchor.
@@ -29,18 +29,18 @@
 //      entries are `base` (below the boundary, or before the aligned region
 //      when the boundary is unknown). With a boundary, an unclaimed entry that
 //      is or follows a user layer is `none`, never base.
-//   6. Status (binding rules of §2.3). Unreconciled history (every
+//   6. Status. Unreconciled history (every
 //      LayerInfo.history null) forces `mismatch`.
 //
 // Confidence: `normalized` is a text match; `positional` is order only (a
 // position-only keyword, or a text-strategy instruction whose text differs);
 // `base` precedes the aligned region; `none` is unmatched.
 //
-// baseHistoryCount: the smallest i whose entry is a user layer (§2.3), moved
+// baseHistoryCount: the smallest i whose entry is a user layer, moved
 // down over the empty entries that the leading gap paired with the
 // Dockerfile's leading position-only instructions (ARG, ENV, …), so that the
 // pairs below it are exactly the `base` ones. It never moves a byte;
-// baseLayerCount alone drives size accounting (§3 rule 5).
+// baseLayerCount alone drives size accounting.
 //
 // Warning codes (module 'align'):
 //   BASE_BOUNDARY_UNKNOWN       info  no baseRef, or the image has no diff IDs
@@ -265,7 +265,7 @@ function markBase(p, method) {
 }
 
 /**
- * §2.3 base boundary. Returns null (and pushes the warning) when no exact
+ * The base boundary. Returns null (and pushes the warning) when no exact
  * boundary exists.
  * @returns {{ k: number, hardStart: number, layerRule: number }|null}
  *   k: base layer count; hardStart: index after the last base layer's entry;
@@ -313,7 +313,7 @@ function findBaseBoundary(index, baseRef, warnings) {
 
 /**
  * The final stage's instructions after those of the stages it derives from,
- * FROM excluded. Exported for attribute.js (ATTRIBUTION-SPEC §4.1 lineage).
+ * FROM excluded. Exported for attribute.js (lineage).
  */
 export function lineageInstructions(model, finalStage) {
   const chain = [];

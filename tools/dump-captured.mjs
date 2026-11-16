@@ -8,7 +8,7 @@
 // OUT-DIR/NAME.json: { schemaVersion, fixture, imageId, captured }, where
 // captured is ImageIndex.captured (the highest-layer copy of each path, as
 // packages sees it) in CapturedFile fixture form, bytes under `bytesBase64`
-// (CONTRACTS §2.1). One array element per line. Existing files are not replaced unless --force is given (exit 2 before writing).
+// One array element per line. Existing files are not replaced unless --force is given (exit 2 before writing).
 // These are the only committed file contents; the index dumps carry none.
 
 import { existsSync } from 'node:fs';

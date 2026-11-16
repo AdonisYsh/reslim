@@ -1,0 +1,12 @@
+{
+  "summary": "C program built and run in the image that carries gcc, make and the apt lists",
+  "safe": [
+    "clean-apt-same-run"
+  ],
+  "any": [
+    "multi-stage-split",
+    "remove-compilers",
+    "no-install-recommends"
+  ],
+  "minSavingsBytes": 150000000
+}

@@ -1,27 +1,26 @@
-// junk.js — build junk visible in the final filesystem (CONTRACTS §2.8,
-// JUNK-RULES.md; that file wins where it is stricter). Pure and synchronous.
+// junk.js — build junk visible in the final filesystem. Pure and synchronous.
 //
-// Every visible `file` entry is tested once: the never-junk list (§5) first,
-// then the table rows in category order (§3); the first match decides. Package
+// Every visible `file` entry is tested once: the never-junk list first,
+// then the table rows in category order; the first match decides. Package
 // rows (compiler-toolchain, dev-dependencies, recommends-only) match through the
 // file's `certain` owner in the attribution of the layer that stores it.
 // Findings are keyed by (category, layer, packageId, partial) and ordered by
 // category, layer, packageId (null first), partial (false first); ids J1, J2, …
 //
 // debug-symbols has two rows: whole files under usr/lib/debug (exact bytes),
-// and unstripped ET_EXEC/ET_DYN ELF files, whose bytes are the CONTRACTS §2.8
+// and unstripped ET_EXEC/ET_DYN ELF files, whose bytes are the
 // strip range (`bytes` lower bound, `bytesMax` upper bound, `partial` true).
 //
 // `leaf` (recommends-only only): the package is one no package installed by
-// the same RUN or present before it names in a Depends clause (§4).
+// the same RUN or present before it names in a Depends clause.
 
 import { presentBefore } from './packages.js';
 import { nameMatcher, pathMatcher } from './path-glob.js';
 import { installCommand, runSegments } from './shell-words.js';
 
-export const CATEGORY_ORDER = ['apt-lists', 'apt-cache', 'apk-cache', 'pip-cache', 'npm-cache', 'build-cache', 'pycache',
+export const CATEGORY_ORDER = ['apt-lists', 'apt-cache', 'apk-cache', 'rpm-cache', 'pip-cache', 'npm-cache', 'build-cache', 'pycache',
   'docs', 'man', 'locale', 'headers', 'static-libs', 'compiler-toolchain', 'dev-dependencies', 'recommends-only',
-  'git-dir', 'debug-symbols', 'source-archives', 'test-dirs', 'logs', 'tmp'];
+  'jdk-only', 'git-dir', 'debug-symbols', 'source-archives', 'test-dirs', 'logs', 'tmp'];
 const CATEGORY_RANK = Object.fromEntries(CATEGORY_ORDER.map((c, i) => [c, i]));
 
 const NEVER = pathMatcher(['usr/lib/locale/**', 'usr/share/zoneinfo/**', 'usr/share/ca-certificates/**', 'etc/**',
@@ -34,6 +33,7 @@ const PATH_ROWS = {
   'apt-lists': pathMatcher(['var/lib/apt/lists/**']),
   'apt-cache': pathMatcher(['var/cache/apt/**']),
   'apk-cache': pathMatcher(['var/cache/apk/**', 'etc/apk/cache/**']),
+  'rpm-cache': pathMatcher(['var/cache/dnf/**', 'var/cache/yum/**', 'var/cache/libdnf5/**', 'var/cache/zypp/**', 'var/cache/PackageKit/**']),
   'pip-cache': pathMatcher(['**/.cache/pip/**', '**/.cache/uv/**', '**/.cache/pypoetry/**', '**/.cache/pipx/**', 'tmp/pip-*/**']),
   'npm-cache': pathMatcher(['**/.npm/**', '**/.cache/yarn/**', '**/.yarn/cache/**', '**/.pnpm-store/**',
     '**/.local/share/pnpm/store/**', '**/.cache/node/**', 'tmp/node-compile-cache/**', 'tmp/npm-*/**', 'tmp/yarn-*/**']),
@@ -50,6 +50,8 @@ const PATH_ROWS = {
     'usr/lib/cmake/**', 'usr/local/lib/cmake/**']),
   'static-libs': pathMatcher(['usr/lib/**/*.a', 'usr/lib/**/*.la', 'usr/local/lib/**/*.a', 'usr/local/lib/**/*.la',
     '**/site-packages/**/*.a', '**/dist-packages/**/*.a']),
+  // What a JDK holds and a JRE does not: the modules to link new runtimes from, and javac's symbol table.
+  'jdk-only': pathMatcher(['**/jmods/*.jmod', '**/lib/ct.sym', '**/lib/src.zip']),
   'git-dir': pathMatcher(['**/.git/**', '**/.git', '**/.svn/**', '**/.hg/**', '**/.bzr/**']),
   'source-archives': pathMatcher(['**/*.tar', '**/*.tar.gz', '**/*.tgz', '**/*.tar.xz', '**/*.txz', '**/*.tar.bz2',
     '**/*.tbz2', '**/*.tar.zst', '**/*.deb', '**/*.rpm', '**/*.apk', '**/*.whl', '**/*.gem', '**/*.crate']),
@@ -79,7 +81,7 @@ const DEBUG_FILES = pathMatcher(['usr/lib/debug/**']);
 const DEBUG_NAME = /^(?:\.debug|\.zdebug|\.gnu\.debuglto_)/;
 
 /**
- * CONTRACTS §2.8: the strippable-bytes range of one ELF file.
+ * The strippable-bytes range of one ELF file.
  * @param {import('./types.js').ElfInfo} elf
  * @param {number} fileSize
  * @returns {{ bytes: number, bytesMax: number }}
@@ -97,7 +99,7 @@ export function stripRange(elf, fileSize) {
   return { bytes: Math.max(0, symbols - rewrite), bytesMax: fileSize - allocated };
 }
 
-/** JUNK-RULES row 18: an unstripped executable or shared library with a positive range, or null. */
+/** An unstripped executable or shared library with a positive range, or null. */
 function unstrippedRange(e) {
   const elf = e.elf;
   if (!elf || elf.truncated || (elf.type !== 2 && elf.type !== 3)) return null;
@@ -151,6 +153,9 @@ export function classifyJunk(ctx) {
         if (pkg && pkg.manager === 'dpkg' && set?.R.has(pid)) return { category, packageId: pid, leaf: set.leaf.has(pid) };
       } else if (category === 'debug-symbols') {
         if (DEBUG_FILES(path)) return { category, packageId: null };
+        // A binary a package manager installed is the distribution's to strip: the next upgrade
+        // would put the symbols back, and the package's checksums no longer match meanwhile.
+        if (pkg && ['dpkg', 'apk', 'rpm'].includes(pkg.manager)) continue;
         const range = unstrippedRange(e);
         if (range) return { category, packageId: null, range };
       }
@@ -158,6 +163,13 @@ export function classifyJunk(ctx) {
     return null;
   };
 
+  // The visible hard links to each file. Its bytes leave the image only when every name for
+  // them does: a cache whose files are also linked into site-packages or node_modules (uv,
+  // pnpm) frees nothing when the cache directory is removed.
+  const linksOf = new Map();
+  for (const g of fs.hardlinks ?? []) {
+    linksOf.set(g.target, g.links.filter((l) => fs.visible.get(files[l].path) === l));
+  }
   const buckets = new Map();
   const bucketOf = new Map();
   for (const [path, i] of fs.visible) {
@@ -172,6 +184,8 @@ export function classifyJunk(ctx) {
       hit = { category: 'dev-dependencies', packageId: pid };
     } else hit = classify(path, e, i);
     if (hit === null) continue;
+    const { category } = hit;
+    if ((linksOf.get(i) ?? []).some((l) => NEVER(files[l].path) || classify(files[l].path, e, l)?.category !== category)) continue;
     const partial = hit.range !== undefined;
     const key = JSON.stringify([hit.category, e.layer, hit.packageId, partial]);
     let b = buckets.get(key);
@@ -217,7 +231,7 @@ export function classifyJunk(ctx) {
   return out;
 }
 
-/** JUNK-RULES §4: per RUN layer, the packages --no-install-recommends would have left out. */
+/** Per RUN layer, the packages --no-install-recommends would have left out. */
 function recommendsOnlySets(ctx, pkgs) {
   const out = new Map();
   const model = ctx.model ?? null;

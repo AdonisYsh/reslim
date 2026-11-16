@@ -1,0 +1,7 @@
+{
+  "summary": "the pnpm store and the npm cache stay in the image; the store is hard-linked into node_modules, so only what is not linked is freed",
+  "any": [
+    "cache-mount"
+  ],
+  "minSavingsBytes": 10000000
+}

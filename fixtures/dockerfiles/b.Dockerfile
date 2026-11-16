@@ -1,5 +1,5 @@
 # Fixture b: Node app.
-# Deliberate problems: no .dockerignore, so COPY . . brings in .git (fixtures.sh
+# Deliberate problems: no .dockerignore, so COPY . . brings in .git (fixtures/build-fixtures.sh
 # creates one in the build context); npm ci installs devDependencies and
 # leaves its cache in /root/.npm; the later chown -R rewrites every file under
 # the app directory into a new layer.

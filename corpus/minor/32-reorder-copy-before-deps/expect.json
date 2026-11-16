@@ -1,0 +1,13 @@
+{
+  "summary": "COPY . . before pip install busts the dependency layer cache on every source change (no size cost, but a reviewer flags it)",
+  "any": [
+    "reorder-instructions"
+  ],
+  "absent": [
+    "base-swap-slim",
+    "base-swap-distroless",
+    "multi-stage-split",
+    "pip-no-cache-dir"
+  ],
+  "maxSavingsBytes": 100000
+}

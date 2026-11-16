@@ -1,0 +1,14 @@
+{
+  "summary": "yarn install leaves its cache in /usr/local/share/.cache/yarn; run yarn cache clean in the same RUN or use a cache mount",
+  "any": [
+    "cache-mount"
+  ],
+  "absent": [
+    "base-swap-slim",
+    "base-swap-distroless",
+    "multi-stage-split",
+    "remove-dev-deps"
+  ],
+  "minSavingsBytes": 500000,
+  "maxSavingsBytes": 10000000
+}

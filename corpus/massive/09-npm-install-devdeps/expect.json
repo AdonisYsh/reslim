@@ -1,0 +1,8 @@
+{
+  "summary": "npm install pulls typescript and eslint dev dependencies and keeps the ~/.npm cache in a production image",
+  "any": [
+    "remove-dev-deps",
+    "cache-mount"
+  ],
+  "minSavingsBytes": 40000000
+}

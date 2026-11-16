@@ -1,0 +1,8 @@
+{
+  "summary": "Maven, the ~/.m2 repository and the JDK ship in the runtime image of a small jar",
+  "any": [
+    "multi-stage-split",
+    "cache-mount"
+  ],
+  "minSavingsBytes": 50000000
+}

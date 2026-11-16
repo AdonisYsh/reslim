@@ -1,6 +1,6 @@
 // history-json: config history → HistoryEntry[], and `docker history` JSON → degraded ImageIndex.
 // Real inputs: fixtures/history/<name>.json (--human=false) and <name>.human.json,
-// copied from the fixtures.sh output, checked against fixtures/index/<name>.json.
+// copied from the fixtures/build-fixtures.sh output, checked against fixtures/index/<name>.json.
 
 import { test, assert } from './runner.js';
 import { FIXTURE_NAMES, loadIndexDump, readText } from './env.js';
@@ -81,7 +81,7 @@ for (const name of FIXTURE_NAMES) {
   });
 
   test(`history-json fixture ${name}: history sizes are 0.08 % to 540 % above the real layer tar`, async () => {
-    // Measured fact (CONTRACTS §5): SIZE is disk usage in 4 KiB blocks. The
+    // Measured fact: SIZE is disk usage in 4 KiB blocks. The
     // real length comes from the saved layer (image-reader, layers.tsv).
     const history = parseHistoryJson(await readText(`fixtures/history/${name}.json`));
     const real = await loadIndexDump(name);

@@ -1,4 +1,4 @@
-// align: history entries ↔ Dockerfile instructions (CONTRACTS §2.3, §6 step 7).
+// align: history entries ↔ Dockerfile instructions.
 //
 // Fixture assertions read fixtures/expected/<name>.json (hand-verified) and
 // fixtures/base-inspect/<name>.json (docker inspect of the base image).
@@ -151,7 +151,7 @@ for (const name of FIXTURE_NAMES) {
   });
 }
 
-// ---- specific fixture facts (CONTRACTS §6 step 7)
+// ---- specific fixture facts
 
 test('align fixture a-legacy: legacy builder, CMD by position, RUN by text', async () => {
   const f = await loadFixture('a-legacy');

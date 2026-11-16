@@ -1,0 +1,9 @@
+{
+  "summary": "cargo registry, target/ build tree and the Rust toolchain stay in the final image",
+  "any": [
+    "multi-stage-split",
+    "remove-compilers",
+    "cache-mount"
+  ],
+  "minSavingsBytes": 200000000
+}

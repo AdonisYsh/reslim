@@ -1,0 +1,5 @@
+{
+  "summary": "the .tar.gz stays next to its extracted contents; remove it in the same RUN (a download-and-extract left behind)",
+  "minSavingsBytes": 500000,
+  "maxSavingsBytes": 10000000
+}

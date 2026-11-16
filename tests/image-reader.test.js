@@ -509,7 +509,7 @@ test('image-reader: NOT_A_TAR, NO_MANIFEST, TRUNCATED_TAR and UNSUPPORTED_LAYOUT
   assert.equal(err.details.offset, blobAt - 512);
 });
 
-test('image-reader: unreconciled history nulls every link; diff_id count mismatch warns', async () => {
+test('image-reader: unreconciled history nulls every link; a diff_id count mismatch is refused', async () => {
   const layers = [tar((t) => t.file('a', 'a')), tar((t) => t.file('b', 'b'))];
   const built = await buildImage({
     layers,
@@ -523,10 +523,9 @@ test('image-reader: unreconciled history nulls every link; diff_id count mismatc
   assert.deepEqual(index.warnings[0].details, { nonEmptyHistory: 1, layers: 2 });
 
   const noHistory = await buildImage({ layers, history: undefined, config: { history: undefined, rootfs: { type: 'layers', diff_ids: ['sha256:x'] } } });
-  const idx2 = await indexImage(bytesToSource(noHistory.tar), {});
-  assert.deepEqual(codes(idx2), ['LAYER_COUNT_MISMATCH', 'HISTORY_UNRECONCILED']);
-  assert.deepEqual(idx2.layers.map((l) => l.diffId), ['sha256:x', null]);
-  assert.deepEqual(idx2.history, []);
+  // The layers listed are not the layers of the image the config describes: nothing is measured.
+  const mismatch = await indexImage(bytesToSource(noHistory.tar), {}).then(() => null, (e) => e);
+  assert.equal(mismatch?.code, 'INCONSISTENT_IMAGE');
 });
 
 test('image-reader: progress reports, corrupt gzip, and an empty layer', async () => {
@@ -554,4 +553,35 @@ test('image-reader: normalizePath', () => {
     'a/.': 'a', '../x': '../x', '.wh..wh..opq': '.wh..wh..opq', './.hidden': '.hidden',
   };
   for (const [input, want] of Object.entries(cases)) assert.equal(normalizePath(input), want, input);
+});
+
+test('image-reader: files kept from pass 1 hash to what a second read of their layer gives', async () => {
+  const data = new Uint8Array(70000).map((_, i) => i % 251);
+  const layers = [
+    new TarBuilder().file('etc/app.conf', 'one\n').file('var/lib/dpkg/status', data).file('opt/big.bin', data).file('var/lib/dpkg/lock', '').bytes(),
+    new TarBuilder().file('etc/app.conf', 'one\n', { uid: 7 }).file('var/lib/dpkg/status', data, { uid: 7 }).file('opt/big.bin', data, { uid: 7 })
+      .file('var/lib/dpkg/lock', '', { uid: 7 }).bytes(),
+  ];
+  const built = await buildImage({ layers, history: [{ created_by: 'a' }, { created_by: 'b' }] });
+  const hashes = async (opts) => {
+    const source = bytesToSource(built.tar);
+    const opened = [];
+    const index = await indexImage(source, opts);
+    const counting = { ...source, open: (start, end) => { opened.push(start); return source.open(start, end); } };
+    const files = index.files.map((e, i) => (e.type === 'file' ? i : -1)).filter((i) => i >= 0);
+    return { result: (await hashEntries(counting, index, files)).map((r) => r.hash), opened: opened.length };
+  };
+  const reread = await hashes({ keepTotalLimit: 0 });
+  const kept = await hashes({});
+  assert.deepEqual(kept.result, reread.result);
+  assert.ok(kept.result.every((h) => typeof h === 'string'));
+  // opt/big.bin is outside the kept directories and over the small-file size: its layers are read again, the others' are not.
+  assert.equal(reread.opened, 2);
+  assert.equal(kept.opened, 2);
+  const small = await buildImage({ layers: layers.map(() => new TarBuilder().file('etc/app.conf', 'one\n').file('var/lib/dpkg/lock', '').bytes()), history: [{ created_by: 'a' }, { created_by: 'b' }] });
+  const source = bytesToSource(small.tar);
+  const index = await indexImage(source, {});
+  let opens = 0;
+  await hashEntries({ ...source, open: (s, e) => { opens++; return source.open(s, e); } }, index, index.files.map((_, i) => i));
+  assert.equal(opens, 0, 'nothing is read a second time');
 });

@@ -1,4 +1,4 @@
-// pkgdb/apk.js — apk database readers (CONTRACTS §2.11): `lib/apk/db/installed`
+// pkgdb/apk.js — apk database readers: `lib/apk/db/installed`
 // and `etc/apk/world`.
 //
 // readApkInstalled follows apk-tools' installed-database reader

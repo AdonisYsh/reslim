@@ -1,0 +1,12 @@
+{
+  "summary": "gcc toolchain and apt index left in a runtime image, binary built with debug info",
+  "safe": [
+    "clean-apt-same-run"
+  ],
+  "any": [
+    "multi-stage-split",
+    "remove-compilers",
+    "no-install-recommends"
+  ],
+  "minSavingsBytes": 100000000
+}

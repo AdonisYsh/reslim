@@ -1,7 +1,7 @@
-// resolve-fs.js — ImageIndex → ResolvedFs (CONTRACTS §2.4, WASTE-SPEC.md §1–§2).
+// resolve-fs.js — ImageIndex → ResolvedFs.
 //
 // Replays the layers bottom to top over a path tree T (path → entry index).
-// Each layer runs in two phases (WASTE-SPEC §1):
+// Each layer runs in two phases:
 //   A. Markers, in tar order, against T as it stood at the end of the layer
 //      below. A whiteout of P hides T[P] and everything under P; an opaque
 //      marker on D hides everything under D but not T[D]. Markers never touch
@@ -16,13 +16,12 @@
 // other content entry in ascending index order. `hiddenInLayer` is the layer
 // being replayed when the entry was hidden.
 //
-// Hard links (WASTE-SPEC §2). A `hardlink` entry joins the group of the
+// Hard links. A `hardlink` entry joins the group of the
 // entry its target path named at that point of the same layer's tar order,
 // which is the entry a tar extractor links to, when that entry is a `file`.
 // Otherwise it is in no group and carries no bytes. `hardlinks` lists only
 // groups with at least one link, ascending by target. `visibleBytes` counts a
 // `file` entry that is visible or whose group has a visible member; this is
-// WASTE-SPEC §2, stricter than the CONTRACTS §2.4 comment (WASTE-SPEC §8.1).
 //
 // Layer membership and tar order come from FileEntry.layer and the order of
 // `index.files`; no LayerInfo field is read. Pure. Throws a TypeError only for

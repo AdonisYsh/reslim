@@ -1,0 +1,13 @@
+{
+  "summary": "devDependencies (chai, mocha) are installed into the runtime node_modules; npm install --omit=dev",
+  "any": [
+    "remove-dev-deps"
+  ],
+  "absent": [
+    "base-swap-slim",
+    "base-swap-distroless",
+    "multi-stage-split"
+  ],
+  "minSavingsBytes": 2000000,
+  "maxSavingsBytes": 20000000
+}

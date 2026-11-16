@@ -1,4 +1,4 @@
-// pkgdb/dpkg.js — dpkg database readers (CONTRACTS §2.11): the `status` file and
+// pkgdb/dpkg.js — dpkg database readers: the `status` file and
 // `info/<package>.list` files.
 //
 // Rule for every reader in pkgdb/: input that breaks the format is
@@ -26,7 +26,7 @@
 //   Relations are `name[:arch] [(op version)]` alternatives joined by '|',
 //   in clauses joined by ','. dpkg refuses architecture restrictions and
 //   build profiles in binary packages, and so does this reader. Provides is
-//   read with the same grammar (ATTRIBUTION-SPEC §9: one clause per name).
+//   read with the same grammar (one clause per name).
 //   listName is the base name of the package's info files: dpkg arch-qualifies
 //   it (`name:arch`) exactly when the package is Multi-Arch: same.
 //

@@ -1,0 +1,5 @@
+{
+  "summary": "chmod +x in its own layer copies the whole script again; use COPY --chmod=755 (no rule exists for it)",
+  "minSavingsBytes": 30000,
+  "maxSavingsBytes": 1000000
+}

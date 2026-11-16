@@ -1,7 +1,6 @@
-// attribute + packages (CONTRACTS §2.6, §2.7, §6 steps 9–10; ATTRIBUTION-SPEC.md).
+// attribute + packages.
 //
-// The §10 vectors are read from ATTRIBUTION-SPEC.md itself, so the spec stays
-// the single source. Real-data checks compare the engine with numbers read
+// The test vectors are read from tests/vectors/attribution.json. Real-data checks compare the engine with numbers read
 // independently of it: the .list and RECORD files through the pkgdb readers,
 // and the layer entries of the index dumps.
 
@@ -15,13 +14,9 @@ import { buildAlignment, buildIndex, buildModel, buildPackages } from './helpers
 import { loadImage, runPipeline } from './helpers/fixture-pipeline.js';
 
 async function loadVectors() {
-  const md = await readText('ATTRIBUTION-SPEC.md');
-  assert.ok(md, 'ATTRIBUTION-SPEC.md is readable');
-  const section = md.slice(md.indexOf('## 10. Test vectors'));
-  const open = section.indexOf('```json');
-  const close = section.indexOf('```', open + 7);
-  assert.ok(open >= 0 && close > open, 'ATTRIBUTION-SPEC.md §10 has a ```json block');
-  return JSON.parse(section.slice(open + 7, close));
+  const text = await readText('tests/vectors/attribution.json');
+  assert.ok(text, 'tests/vectors/attribution.json is readable');
+  return JSON.parse(text);
 }
 
 function runVector(v) {
@@ -35,7 +30,7 @@ function runVector(v) {
 
 const ownerKey = (g) => (g.owner.kind === 'package' ? g.owner.packageId : g.owner.rule);
 
-/** Invariants of ATTRIBUTION-SPEC §5, §7 and CONTRACTS §2.7 that hold on every input. */
+/** Invariants that hold on every input. */
 function checkInvariants(index, attribution, label) {
   assert.equal(attribution.layers.length, index.layers.length, `${label}: one LayerAttribution per layer`);
   const seen = new Set();
@@ -80,15 +75,15 @@ function checkInvariants(index, attribution, label) {
 }
 
 let vectors = [];
-test('attribute: load ATTRIBUTION-SPEC.md §10', async () => {
+test('attribute: load the test vectors', async () => {
   vectors = await loadVectors();
 });
 
-test('attribute: ATTRIBUTION-SPEC.md §10 holds the 20 vectors this file was written against', () => {
+test('attribute: tests/vectors/attribution.json holds the 20 vectors this file was written against', () => {
   assert.deepEqual(vectors.map((v) => v.name.split(' ')[0]), Array.from({ length: 20 }, (_, i) => `A${i + 1}`));
 });
 
-test('attribute: every §10 vector gives its expected groups, unattributed bytes and top directories', () => {
+test('attribute: every vector gives its expected groups, unattributed bytes and top directories', () => {
   assert.ok(vectors.length > 0, 'vectors loaded');
   for (const v of vectors) {
     const { index, attribution } = runVector(v);
@@ -152,13 +147,13 @@ test('attribute: command-text rules recognise the listed forms and skip the rest
   assert.deepEqual(rules('gzip -dc x.gz', ['work/x']), []);
   assert.deepEqual(rules('7z x /tmp/a.7z -o/opt/s', ['opt/s/f']), ['unpack:7z -o/opt/s']);
   assert.deepEqual(rules('wget -q https://h/dl/tool-1.0.tgz', ['work/tool-1.0.tgz']), ['output-flag:wget (/work/tool-1.0.tgz)']);
-  // §4.1: a `?` makes the word unresolvable, quoted or not.
+  // A `?` makes the word unresolvable, quoted or not.
   assert.deepEqual(rules('wget -q "https://h/dl/tool-1.0.tgz?sig=1"', ['work/tool-1.0.tgz']), []);
   assert.deepEqual(rules('wget -qO- https://h/x | tar -xz -C /opt/w', ['opt/w/f']), ['tar-extract:tar -C /opt/w']);
   assert.deepEqual(rules('wget -P /downloads https://h/x.bin', ['downloads/x.bin']), ['output-flag:wget -P /downloads']);
   assert.deepEqual(rules('curl -fsSLo /usr/local/bin/k https://h/k', ['usr/local/bin/k']), ['output-flag:curl -fsSLo /usr/local/bin/k']);
   assert.deepEqual(rules('curl -H "Accept: x" -O https://h/a/b.deb', ['work/b.deb']), ['output-flag:curl (/work/b.deb)']);
-  // §4.3 as written: -O names the URL's basename even with -J (the server's name is unknown).
+  // -O names the URL's basename even with -J (the server's name is unknown).
   // -J: the server names the file, so the URL claims nothing.
   assert.deepEqual(rules('curl -OJ https://h/a/b.deb', ['work/b.deb']), []);
   assert.deepEqual(rules('curl --remote-name --remote-header-name https://h/a/b.deb', ['work/b.deb']), []);
@@ -198,7 +193,7 @@ test('attribute: command-text rules recognise the listed forms and skip the rest
   assert.deepEqual(rules('cp /a /dev/null', ['dev/null']), []);
 });
 
-test('attribute: variables, WORKDIR and cd follow §4.1', () => {
+test('attribute: variables, WORKDIR and cd are followed', () => {
   const run = (instructions, files, config) => runVector({
     layers: 1, base: null, files: files.map((f) => [0, f, 'file', 1]), config, instructions,
     pairs: [[0, instructions.length - 1]],
@@ -247,7 +242,7 @@ test('attribute: apt history maps an event by sub-command when no command is equ
   assert.deepEqual(all.attribution.layers[0].groups.map((g) => g.commandEvidence), ['apt-history']);
 });
 
-test('attribute: without the log, apk provides and pip names resolve through §3.4', () => {
+test('attribute: without the log, apk provides and pip names resolve', () => {
   const v = {
     layers: 1, base: null,
     files: [[0, 'usr/bin/curl', 'file', 5], [0, 'usr/lib/libcurl.so.4', 'file', 4], [0, 'site/flask/app.py', 'file', 3],

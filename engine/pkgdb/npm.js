@@ -1,4 +1,4 @@
-// pkgdb/npm.js — `package.json` reader (CONTRACTS §2.11).
+// pkgdb/npm.js — `package.json` reader.
 //
 // Reads the dependency sections npm installs from: dependencies,
 // devDependencies, optionalDependencies and peerDependencies, each as
@@ -102,8 +102,7 @@ const LOCK_FORMAT = 'package-lock';
 const LOCK_KEY_LIMIT = 4096;
 
 /**
- * `package-lock.json` or `node_modules/.package-lock.json` (ATTRIBUTION-SPEC
- * §2.4, §9 delta 2). Only what dev resolution needs: every installed
+ * `package-lock.json` or `node_modules/.package-lock.json`. Only what dev resolution needs: every installed
  * package's lockfile key (`node_modules/a`, `node_modules/a/node_modules/b`)
  * and whether it is dev-only. lockfileVersion 2 and 3 carry a flat
  * `packages` object, which is read when present; lockfileVersion 1 has only

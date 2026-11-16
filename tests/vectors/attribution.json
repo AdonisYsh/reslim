@@ -1,0 +1,2266 @@
+[
+ {
+  "name": "A1 package database owns files; the rest is unattributed by top directory",
+  "layers": 2,
+  "base": 1,
+  "files": [
+   [
+    0,
+    "bin/sh",
+    "file",
+    100
+   ],
+   [
+    1,
+    "usr/bin/curl",
+    "file",
+    300
+   ],
+   [
+    1,
+    "usr/lib/x/libcurl.so",
+    "file",
+    700
+   ],
+   [
+    1,
+    "var/lib/apt/lists/deb",
+    "file",
+    50
+   ],
+   [
+    1,
+    "opt/app/a.bin",
+    "file",
+    20
+   ],
+   [
+    1,
+    "opt/app/b.bin",
+    "file",
+    30
+   ]
+  ],
+  "instructions": [
+   [
+    0,
+    "FROM",
+    1,
+    "debian",
+    null
+   ],
+   [
+    1,
+    "RUN",
+    2,
+    "apt-get install -y curl && ./build.sh",
+    [
+     "apt-get install -y curl",
+     "./build.sh"
+    ]
+   ]
+  ],
+  "pairs": [
+   [
+    1,
+    1
+   ]
+  ],
+  "packages": [
+   {
+    "id": "dpkg:curl:amd64",
+    "manager": "dpkg",
+    "paths": [
+     "usr/bin/curl"
+    ],
+    "changedLayers": [
+     1
+    ]
+   },
+   {
+    "id": "dpkg:libcurl4t64:amd64",
+    "manager": "dpkg",
+    "paths": [
+     "usr/lib/x/libcurl.so"
+    ],
+    "changedLayers": [
+     1
+    ]
+   }
+  ],
+  "expected": {
+   "1": {
+    "groups": [
+     [
+      "dpkg:libcurl4t64:amd64",
+      700,
+      "certain",
+      0,
+      "order"
+     ],
+     [
+      "dpkg:curl:amd64",
+      300,
+      "certain",
+      0,
+      "order"
+     ],
+     [
+      "program-cache",
+      50,
+      "probable",
+      0,
+      "path-match"
+     ]
+    ],
+    "unattributed": 50,
+    "top": [
+     [
+      "opt/app",
+      50
+     ]
+    ]
+   }
+  }
+ },
+ {
+  "name": "A2 apt history maps each package, dependencies included, to its command",
+  "layers": 2,
+  "base": 1,
+  "files": [
+   [
+    0,
+    "bin/sh",
+    "file",
+    1
+   ],
+   [
+    1,
+    "usr/bin/gcc",
+    "file",
+    500
+   ],
+   [
+    1,
+    "usr/lib/libgomp.so",
+    "file",
+    200
+   ],
+   [
+    1,
+    "usr/bin/git",
+    "file",
+    400
+   ],
+   [
+    1,
+    "usr/lib/git-core/x",
+    "file",
+    100
+   ]
+  ],
+  "instructions": [
+   [
+    0,
+    "FROM",
+    1,
+    "debian",
+    null
+   ],
+   [
+    1,
+    "RUN",
+    2,
+    "apt-get update && apt-get install -y build-essential && apt-get install -y git",
+    [
+     "apt-get update",
+     "apt-get install -y build-essential",
+     "apt-get install -y git"
+    ]
+   ]
+  ],
+  "pairs": [
+   [
+    1,
+    1
+   ]
+  ],
+  "packages": [
+   {
+    "id": "dpkg:gcc:amd64",
+    "manager": "dpkg",
+    "paths": [
+     "usr/bin/gcc"
+    ],
+    "changedLayers": [
+     1
+    ],
+    "versions": [
+     [
+      1,
+      "4:14"
+     ]
+    ]
+   },
+   {
+    "id": "dpkg:libgomp1:amd64",
+    "manager": "dpkg",
+    "paths": [
+     "usr/lib/libgomp.so"
+    ],
+    "changedLayers": [
+     1
+    ],
+    "versions": [
+     [
+      1,
+      "14.2"
+     ]
+    ]
+   },
+   {
+    "id": "dpkg:git:amd64",
+    "manager": "dpkg",
+    "paths": [
+     "usr/bin/git",
+     "usr/lib/git-core/x"
+    ],
+    "changedLayers": [
+     1
+    ],
+    "versions": [
+     [
+      1,
+      "1:2.47"
+     ]
+    ]
+   }
+  ],
+  "events": [
+   {
+    "changeLayer": 1,
+    "commandLine": "apt-get install -y build-essential",
+    "install": [
+     [
+      "gcc",
+      "4:14",
+      true
+     ],
+     [
+      "libgomp1",
+      "14.2",
+      true
+     ],
+     [
+      "build-essential",
+      "12.12",
+      false
+     ]
+    ]
+   },
+   {
+    "changeLayer": 1,
+    "commandLine": "apt-get install -y git",
+    "install": [
+     [
+      "git",
+      "1:2.47",
+      false
+     ]
+    ]
+   }
+  ],
+  "expected": {
+   "1": {
+    "groups": [
+     [
+      "dpkg:gcc:amd64",
+      500,
+      "certain",
+      1,
+      "apt-history"
+     ],
+     [
+      "dpkg:git:amd64",
+      500,
+      "certain",
+      2,
+      "apt-history"
+     ],
+     [
+      "dpkg:libgomp1:amd64",
+      200,
+      "certain",
+      1,
+      "apt-history"
+     ]
+    ],
+    "unattributed": 0,
+    "top": []
+   }
+  }
+ },
+ {
+  "name": "A3 no log: named packages by command, dependencies by the Depends walk, the rest by the single-command rule",
+  "layers": 1,
+  "base": null,
+  "files": [
+   [
+    0,
+    "usr/bin/curl",
+    "file",
+    300
+   ],
+   [
+    0,
+    "usr/lib/libcurl.so",
+    "file",
+    700
+   ],
+   [
+    0,
+    "usr/lib/libssl.so",
+    "file",
+    900
+   ],
+   [
+    0,
+    "usr/bin/jq",
+    "file",
+    100
+   ],
+   [
+    0,
+    "usr/lib/libonig.so",
+    "file",
+    60
+   ]
+  ],
+  "instructions": [
+   [
+    0,
+    "FROM",
+    1,
+    "debian",
+    null
+   ],
+   [
+    1,
+    "RUN",
+    2,
+    "apt-get install -y curl && apt-get install -y jq",
+    [
+     "apt-get install -y curl",
+     "apt-get install -y jq"
+    ]
+   ]
+  ],
+  "pairs": [
+   [
+    0,
+    1
+   ]
+  ],
+  "packages": [
+   {
+    "id": "dpkg:curl",
+    "manager": "dpkg",
+    "paths": [
+     "usr/bin/curl"
+    ],
+    "changedLayers": [
+     0
+    ],
+    "depends": [
+     [
+      "libcurl4"
+     ]
+    ]
+   },
+   {
+    "id": "dpkg:libcurl4",
+    "manager": "dpkg",
+    "paths": [
+     "usr/lib/libcurl.so"
+    ],
+    "changedLayers": [
+     0
+    ],
+    "depends": [
+     [
+      "libssl3"
+     ]
+    ]
+   },
+   {
+    "id": "dpkg:libssl3",
+    "manager": "dpkg",
+    "paths": [
+     "usr/lib/libssl.so"
+    ],
+    "changedLayers": [
+     0
+    ]
+   },
+   {
+    "id": "dpkg:jq",
+    "manager": "dpkg",
+    "paths": [
+     "usr/bin/jq"
+    ],
+    "changedLayers": [
+     0
+    ],
+    "depends": [
+     [
+      "libjq1"
+     ]
+    ]
+   },
+   {
+    "id": "dpkg:libonig5",
+    "manager": "dpkg",
+    "paths": [
+     "usr/lib/libonig.so"
+    ],
+    "changedLayers": [
+     0
+    ]
+   }
+  ],
+  "expected": {
+   "0": {
+    "groups": [
+     [
+      "dpkg:libssl3",
+      900,
+      "certain",
+      0,
+      "order"
+     ],
+     [
+      "dpkg:libcurl4",
+      700,
+      "certain",
+      0,
+      "order"
+     ],
+     [
+      "dpkg:curl",
+      300,
+      "certain",
+      0,
+      "order"
+     ],
+     [
+      "dpkg:jq",
+      100,
+      "certain",
+      1,
+      "order"
+     ],
+     [
+      "dpkg:libonig5",
+      60,
+      "certain",
+      null,
+      null
+     ]
+    ],
+    "unattributed": 0,
+    "top": []
+   }
+  }
+ },
+ {
+  "name": "A4 installed in one layer, purged in a later one: the bytes stay with the package in the install layer",
+  "layers": 3,
+  "base": null,
+  "files": [
+   [
+    0,
+    "usr/bin/make",
+    "file",
+    400
+   ],
+   [
+    1,
+    "usr/bin/make",
+    "whiteout",
+    0
+   ],
+   [
+    1,
+    "var/lib/dpkg/status",
+    "file",
+    10
+   ],
+   [
+    2,
+    "app/x",
+    "file",
+    5
+   ]
+  ],
+  "instructions": [
+   [
+    0,
+    "FROM",
+    1,
+    "debian",
+    null
+   ],
+   [
+    1,
+    "RUN",
+    2,
+    "apt-get install -y make",
+    [
+     "apt-get install -y make"
+    ]
+   ],
+   [
+    2,
+    "RUN",
+    3,
+    "apt-get purge -y make",
+    [
+     "apt-get purge -y make"
+    ]
+   ],
+   [
+    3,
+    "COPY",
+    4,
+    ". /app",
+    null
+   ]
+  ],
+  "pairs": [
+   [
+    0,
+    1
+   ],
+   [
+    1,
+    2
+   ],
+   [
+    2,
+    3
+   ]
+  ],
+  "packages": [
+   {
+    "id": "dpkg:make",
+    "manager": "dpkg",
+    "paths": [
+     "usr/bin/make"
+    ],
+    "changedLayers": [
+     0
+    ],
+    "removedLayer": 1
+   }
+  ],
+  "expected": {
+   "0": {
+    "groups": [
+     [
+      "dpkg:make",
+      400,
+      "certain",
+      0,
+      "order"
+     ]
+    ],
+    "unattributed": 0,
+    "top": []
+   },
+   "1": {
+    "groups": [
+     [
+      "program-cache",
+      10,
+      "probable",
+      0,
+      "path-match"
+     ]
+    ],
+    "unattributed": 0,
+    "top": []
+   },
+   "2": {
+    "groups": [
+     [
+      "copy-dest",
+      5,
+      "probable",
+      null,
+      null
+     ]
+    ],
+    "unattributed": 0,
+    "top": []
+   }
+  }
+ },
+ {
+  "name": "A5 upgraded across layers: both copies belong to the package; the upgrade layer says so",
+  "layers": 2,
+  "base": 1,
+  "files": [
+   [
+    0,
+    "lib/libc.so.6",
+    "file",
+    1000
+   ],
+   [
+    1,
+    "lib/libc.so.6",
+    "file",
+    1010
+   ]
+  ],
+  "instructions": [
+   [
+    0,
+    "FROM",
+    1,
+    "debian",
+    null
+   ],
+   [
+    1,
+    "RUN",
+    2,
+    "apt-get install -y curl",
+    [
+     "apt-get install -y curl"
+    ]
+   ]
+  ],
+  "pairs": [
+   [
+    1,
+    1
+   ]
+  ],
+  "packages": [
+   {
+    "id": "dpkg:libc6:amd64",
+    "manager": "dpkg",
+    "paths": [
+     "lib/libc.so.6"
+    ],
+    "changedLayers": [
+     0,
+     1
+    ],
+    "versions": [
+     [
+      0,
+      "2.41-3"
+     ],
+     [
+      1,
+      "2.41-4"
+     ]
+    ]
+   }
+  ],
+  "events": [
+   {
+    "changeLayer": 1,
+    "commandLine": "apt-get install -y curl",
+    "install": [
+     [
+      "curl",
+      "8.14",
+      false
+     ]
+    ],
+    "upgrade": [
+     [
+      "libc6",
+      "2.41-3",
+      "2.41-4"
+     ]
+    ]
+   }
+  ],
+  "expected": {
+   "0": {
+    "groups": [
+     [
+      "dpkg:libc6:amd64",
+      1000,
+      "certain",
+      null,
+      null
+     ]
+    ],
+    "unattributed": 0,
+    "top": []
+   },
+   "1": {
+    "groups": [
+     [
+      "dpkg:libc6:amd64",
+      1010,
+      "certain",
+      0,
+      "apt-history"
+     ]
+    ],
+    "unattributed": 0,
+    "top": []
+   }
+  },
+  "evidence": {
+   "1": {
+    "dpkg:libc6:amd64": "upgraded 2.41-3 → 2.41-4"
+   }
+  }
+ },
+ {
+  "name": "A6 tar -C claims the extraction directory; the download is claimed by wget -O",
+  "layers": 1,
+  "base": null,
+  "files": [
+   [
+    0,
+    "tmp/m.tar.gz",
+    "file",
+    9000
+   ],
+   [
+    0,
+    "opt/maven/bin/mvn",
+    "file",
+    100
+   ],
+   [
+    0,
+    "opt/maven/lib/a.jar",
+    "file",
+    600
+   ],
+   [
+    0,
+    "opt/other/x",
+    "file",
+    7
+   ]
+  ],
+  "instructions": [
+   [
+    0,
+    "FROM",
+    1,
+    "alpine",
+    null
+   ],
+   [
+    1,
+    "RUN",
+    2,
+    "wget -q -O /tmp/m.tar.gz https://x/m.tar.gz && mkdir -p /opt/maven && tar -xzf /tmp/m.tar.gz -C /opt/maven --strip-components=1",
+    [
+     "wget -q -O /tmp/m.tar.gz https://x/m.tar.gz",
+     "mkdir -p /opt/maven",
+     "tar -xzf /tmp/m.tar.gz -C /opt/maven --strip-components=1"
+    ]
+   ]
+  ],
+  "pairs": [
+   [
+    0,
+    1
+   ]
+  ],
+  "expected": {
+   "0": {
+    "groups": [
+     [
+      "output-flag",
+      9000,
+      "probable",
+      0,
+      "path-match"
+     ],
+     [
+      "tar-extract",
+      700,
+      "probable",
+      2,
+      "path-match"
+     ]
+    ],
+    "unattributed": 7,
+    "top": [
+     [
+      "opt/other",
+      7
+     ]
+    ]
+   }
+  }
+ },
+ {
+  "name": "A7 curl -o, cp target, redirect and make install prefix",
+  "layers": 1,
+  "base": null,
+  "files": [
+   [
+    0,
+    "src/app.tgz",
+    "file",
+    50
+   ],
+   [
+    0,
+    "usr/local/bin/app",
+    "file",
+    800
+   ],
+   [
+    0,
+    "usr/local/share/app/data",
+    "file",
+    40
+   ],
+   [
+    0,
+    "etc/app.conf",
+    "file",
+    9
+   ],
+   [
+    0,
+    "opt/copy/f",
+    "file",
+    30
+   ],
+   [
+    0,
+    "root/.cache/pip/wheels/w.whl",
+    "file",
+    11
+   ]
+  ],
+  "instructions": [
+   [
+    0,
+    "FROM",
+    1,
+    "debian",
+    null
+   ],
+   [
+    1,
+    "WORKDIR",
+    2,
+    "/src",
+    null
+   ],
+   [
+    2,
+    "RUN",
+    3,
+    "curl -sSL -o app.tgz https://x/app.tgz && ./configure --prefix=/usr/local && make && make install && printf 'a=1\\n' > /etc/app.conf && cp -r /src/extra /opt/copy && pip install .",
+    [
+     "curl -sSL -o app.tgz https://x/app.tgz",
+     "./configure --prefix=/usr/local",
+     "make",
+     "make install",
+     "printf 'a=1\\n' > /etc/app.conf",
+     "cp -r /src/extra /opt/copy",
+     "pip install ."
+    ]
+   ]
+  ],
+  "pairs": [
+   [
+    0,
+    2
+   ]
+  ],
+  "expected": {
+   "0": {
+    "groups": [
+     [
+      "make-install",
+      840,
+      "probable",
+      3,
+      "path-match"
+     ],
+     [
+      "output-flag",
+      50,
+      "probable",
+      0,
+      "path-match"
+     ],
+     [
+      "cp-mv-target",
+      30,
+      "probable",
+      5,
+      "path-match"
+     ],
+     [
+      "program-cache",
+      11,
+      "probable",
+      6,
+      "path-match"
+     ],
+     [
+      "redirect",
+      9,
+      "probable",
+      4,
+      "path-match"
+     ]
+    ],
+    "unattributed": 0,
+    "top": []
+   }
+  }
+ },
+ {
+  "name": "A8 the same file claimed by two commands: the mtime window decides, at weak",
+  "layers": 1,
+  "base": null,
+  "files": [
+   [
+    0,
+    "opt/x/a",
+    "file",
+    10,
+    100
+   ],
+   [
+    0,
+    "opt/x/b",
+    "file",
+    20,
+    101
+   ],
+   [
+    0,
+    "opt/x/c",
+    "file",
+    30,
+    500
+   ],
+   [
+    0,
+    "opt/x/shared",
+    "file",
+    40,
+    499
+   ]
+  ],
+  "instructions": [
+   [
+    0,
+    "FROM",
+    1,
+    "alpine",
+    null
+   ],
+   [
+    1,
+    "RUN",
+    2,
+    "tar -xf /tmp/1.tar -C /opt/x && cp /tmp/c /opt/x/c && cp /tmp/s /opt/x/shared",
+    [
+     "tar -xf /tmp/1.tar -C /opt/x",
+     "cp /tmp/c /opt/x/c",
+     "cp /tmp/s /opt/x/shared"
+    ]
+   ]
+  ],
+  "pairs": [
+   [
+    0,
+    1
+   ]
+  ],
+  "expected": {
+   "0": {
+    "groups": [
+     [
+      "cp-mv-target",
+      40,
+      "weak",
+      2,
+      "path-match"
+     ],
+     [
+      "cp-mv-target",
+      30,
+      "weak",
+      1,
+      "path-match"
+     ],
+     [
+      "tar-extract",
+      30,
+      "probable",
+      0,
+      "path-match"
+     ]
+    ],
+    "unattributed": 0,
+    "top": []
+   }
+  },
+  "note": "a and b are tar's alone (mtimes 100–101); c is contested by tar and cp #1, mtime 500 is outside tar's window and cp #1 has no uncontested files, so order picks the later command (cp #1); shared is contested by tar and cp #2, its mtime 499 is in no window, order picks cp #2. The two 30-byte groups tie on bytes and sort by owner key, cp-mv-target before tar-extract."
+ },
+ {
+  "name": "A9 commands null: packages still certain with no command; heuristics search the whole text",
+  "layers": 1,
+  "base": null,
+  "files": [
+   [
+    0,
+    "usr/bin/jq",
+    "file",
+    100
+   ],
+   [
+    0,
+    "opt/out/x",
+    "file",
+    5
+   ],
+   [
+    0,
+    "var/cache/apk/APKINDEX.tar.gz",
+    "file",
+    7
+   ]
+  ],
+  "instructions": [
+   [
+    0,
+    "FROM",
+    1,
+    "alpine",
+    null
+   ],
+   [
+    1,
+    "RUN",
+    2,
+    "if true; then apk add jq; fi && tar -xf /tmp/a.tar -C /opt/out",
+    null
+   ]
+  ],
+  "pairs": [
+   [
+    0,
+    1
+   ]
+  ],
+  "packages": [
+   {
+    "id": "apk:jq",
+    "manager": "apk",
+    "paths": [
+     "usr/bin/jq"
+    ],
+    "changedLayers": [
+     0
+    ]
+   }
+  ],
+  "expected": {
+   "0": {
+    "groups": [
+     [
+      "apk:jq",
+      100,
+      "certain",
+      null,
+      null
+     ],
+     [
+      "program-cache",
+      7,
+      "probable",
+      null,
+      null
+     ],
+     [
+      "tar-extract",
+      5,
+      "probable",
+      null,
+      null
+     ]
+    ],
+    "unattributed": 0,
+    "top": []
+   }
+  }
+ },
+ {
+  "name": "A10 mismatch: packages only, no heuristics, everything else unattributed",
+  "layers": 1,
+  "base": null,
+  "status": "mismatch",
+  "files": [
+   [
+    0,
+    "usr/bin/jq",
+    "file",
+    100
+   ],
+   [
+    0,
+    "opt/out/x",
+    "file",
+    5
+   ]
+  ],
+  "instructions": [
+   [
+    0,
+    "FROM",
+    1,
+    "alpine",
+    null
+   ],
+   [
+    1,
+    "RUN",
+    2,
+    "tar -xf /tmp/a.tar -C /opt/out",
+    [
+     "tar -xf /tmp/a.tar -C /opt/out"
+    ]
+   ]
+  ],
+  "pairs": [],
+  "packages": [
+   {
+    "id": "apk:jq",
+    "manager": "apk",
+    "paths": [
+     "usr/bin/jq"
+    ],
+    "changedLayers": [
+     0
+    ]
+   }
+  ],
+  "expected": {
+   "0": {
+    "groups": [
+     [
+      "apk:jq",
+      100,
+      "certain",
+      null,
+      null
+     ]
+    ],
+    "unattributed": 5,
+    "top": [
+     [
+      "opt/out",
+      5
+     ]
+    ]
+   }
+  }
+ },
+ {
+  "name": "A11 COPY layer: every byte is copy-dest, probable",
+  "layers": 2,
+  "base": 1,
+  "files": [
+   [
+    0,
+    "bin/sh",
+    "file",
+    1
+   ],
+   [
+    1,
+    "usr/src/app/.git/objects/x",
+    "file",
+    900
+   ],
+   [
+    1,
+    "usr/src/app/src/server.js",
+    "file",
+    100
+   ]
+  ],
+  "instructions": [
+   [
+    0,
+    "FROM",
+    1,
+    "node",
+    null
+   ],
+   [
+    1,
+    "WORKDIR",
+    2,
+    "/usr/src/app",
+    null
+   ],
+   [
+    2,
+    "COPY",
+    3,
+    ". .",
+    null
+   ]
+  ],
+  "pairs": [
+   [
+    1,
+    2
+   ]
+  ],
+  "expected": {
+   "1": {
+    "groups": [
+     [
+      "copy-dest",
+      1000,
+      "probable",
+      null,
+      null
+     ]
+    ],
+    "unattributed": 0,
+    "top": []
+   }
+  }
+ },
+ {
+  "name": "A12 postinst outputs: pycache siblings and ssl certs go to their packages at probable",
+  "layers": 1,
+  "base": null,
+  "files": [
+   [
+    0,
+    "usr/lib/python3/dist-packages/six.py",
+    "file",
+    50
+   ],
+   [
+    0,
+    "usr/lib/python3/dist-packages/__pycache__/six.cpython-313.pyc",
+    "file",
+    40
+   ],
+   [
+    0,
+    "usr/share/ca-certificates/mozilla/A.crt",
+    "file",
+    30
+   ],
+   [
+    0,
+    "etc/ssl/certs/ca-certificates.crt",
+    "file",
+    60
+   ],
+   [
+    0,
+    "etc/ssl/certs/A.pem",
+    "file",
+    0
+   ]
+  ],
+  "instructions": [
+   [
+    0,
+    "FROM",
+    1,
+    "debian",
+    null
+   ],
+   [
+    1,
+    "RUN",
+    2,
+    "apt-get install -y python3-six ca-certificates",
+    [
+     "apt-get install -y python3-six ca-certificates"
+    ]
+   ]
+  ],
+  "pairs": [
+   [
+    0,
+    1
+   ]
+  ],
+  "packages": [
+   {
+    "id": "dpkg:python3-six",
+    "manager": "dpkg",
+    "paths": [
+     "usr/lib/python3/dist-packages/six.py"
+    ],
+    "changedLayers": [
+     0
+    ]
+   },
+   {
+    "id": "dpkg:ca-certificates",
+    "manager": "dpkg",
+    "paths": [
+     "usr/share/ca-certificates/mozilla/A.crt"
+    ],
+    "changedLayers": [
+     0
+    ]
+   }
+  ],
+  "expected": {
+   "0": {
+    "groups": [
+     [
+      "dpkg:ca-certificates",
+      60,
+      "probable",
+      null,
+      null
+     ],
+     [
+      "dpkg:python3-six",
+      50,
+      "certain",
+      0,
+      "order"
+     ],
+     [
+      "dpkg:python3-six",
+      40,
+      "probable",
+      null,
+      null
+     ],
+     [
+      "dpkg:ca-certificates",
+      30,
+      "certain",
+      0,
+      "order"
+     ]
+    ],
+    "unattributed": 0,
+    "top": []
+   }
+  }
+ },
+ {
+  "name": "A13 hard links count once, at the target's owner; a redirect inside a pipeline segment still counts",
+  "layers": 1,
+  "base": null,
+  "files": [
+   [
+    0,
+    "usr/bin/a",
+    "file",
+    100
+   ],
+   [
+    0,
+    "usr/bin/b",
+    "hardlink",
+    0,
+    0,
+    "usr/bin/a"
+   ],
+   [
+    0,
+    "out/log",
+    "file",
+    8
+   ]
+  ],
+  "instructions": [
+   [
+    0,
+    "FROM",
+    1,
+    "alpine",
+    null
+   ],
+   [
+    1,
+    "RUN",
+    2,
+    "apk add a && a --version | tee /out/log",
+    [
+     "apk add a",
+     "a --version | tee /out/log"
+    ]
+   ]
+  ],
+  "pairs": [
+   [
+    0,
+    1
+   ]
+  ],
+  "packages": [
+   {
+    "id": "apk:a",
+    "manager": "apk",
+    "paths": [
+     "usr/bin/a",
+     "usr/bin/b"
+    ],
+    "changedLayers": [
+     0
+    ]
+   }
+  ],
+  "expected": {
+   "0": {
+    "groups": [
+     [
+      "apk:a",
+      100,
+      "certain",
+      0,
+      "order"
+     ],
+     [
+      "redirect",
+      8,
+      "probable",
+      1,
+      "path-match"
+     ]
+    ],
+    "unattributed": 0,
+    "top": []
+   }
+  }
+ },
+ {
+  "name": "A14 npm packages are directories; the cache is the program's; a global install names nothing",
+  "layers": 1,
+  "base": null,
+  "files": [
+   [
+    0,
+    "app/node_modules/express/package.json",
+    "file",
+    10
+   ],
+   [
+    0,
+    "app/node_modules/express/index.js",
+    "file",
+    90
+   ],
+   [
+    0,
+    "app/node_modules/express/node_modules/debug/package.json",
+    "file",
+    5
+   ],
+   [
+    0,
+    "app/node_modules/express/node_modules/debug/d.js",
+    "file",
+    15
+   ],
+   [
+    0,
+    "root/.npm/_cacache/c",
+    "file",
+    70
+   ],
+   [
+    0,
+    "app/package-lock.json",
+    "file",
+    3
+   ]
+  ],
+  "instructions": [
+   [
+    0,
+    "FROM",
+    1,
+    "node",
+    null
+   ],
+   [
+    1,
+    "WORKDIR",
+    2,
+    "/app",
+    null
+   ],
+   [
+    2,
+    "RUN",
+    3,
+    "npm ci && npm install -g serve",
+    [
+     "npm ci",
+     "npm install -g serve"
+    ]
+   ]
+  ],
+  "pairs": [
+   [
+    0,
+    2
+   ]
+  ],
+  "packages": [
+   {
+    "id": "npm:express@app",
+    "manager": "npm",
+    "paths": [
+     "app/node_modules/express/package.json",
+     "app/node_modules/express/index.js"
+    ],
+    "changedLayers": [
+     0
+    ]
+   },
+   {
+    "id": "npm:debug@app/node_modules/express",
+    "manager": "npm",
+    "paths": [
+     "app/node_modules/express/node_modules/debug/package.json",
+     "app/node_modules/express/node_modules/debug/d.js"
+    ],
+    "changedLayers": [
+     0
+    ]
+   }
+  ],
+  "expected": {
+   "0": {
+    "groups": [
+     [
+      "npm:express@app",
+      100,
+      "certain",
+      null,
+      null
+     ],
+     [
+      "program-cache",
+      70,
+      "probable",
+      1,
+      "path-match"
+     ],
+     [
+      "npm:debug@app/node_modules/express",
+      20,
+      "certain",
+      null,
+      null
+     ]
+    ],
+    "unattributed": 3,
+    "top": [
+     [
+      "app",
+      3
+     ]
+    ]
+   }
+  },
+  "note": "two npm install commands, express is named by neither (ci names nothing, -g names nothing), so command is null; the cache goes to the last npm command."
+ },
+ {
+  "name": "A15 variables from ENV/ARG resolve; an unknown variable skips the word; cd changes the cwd",
+  "layers": 1,
+  "base": null,
+  "files": [
+   [
+    0,
+    "opt/tool/bin/t",
+    "file",
+    300
+   ],
+   [
+    0,
+    "build/out.bin",
+    "file",
+    200
+   ],
+   [
+    0,
+    "srv/x",
+    "file",
+    1
+   ]
+  ],
+  "instructions": [
+   [
+    0,
+    "FROM",
+    1,
+    "alpine",
+    null
+   ],
+   [
+    1,
+    "ENV",
+    2,
+    "TOOL_HOME=/opt/tool",
+    null
+   ],
+   [
+    2,
+    "WORKDIR",
+    3,
+    "/build",
+    null
+   ],
+   [
+    3,
+    "RUN",
+    4,
+    "tar -xf t.tar -C $TOOL_HOME && cc -o out.bin main.c && cd /srv && cp $UNKNOWN/x .",
+    [
+     "tar -xf t.tar -C $TOOL_HOME",
+     "cc -o out.bin main.c",
+     "cd /srv",
+     "cp $UNKNOWN/x ."
+    ]
+   ]
+  ],
+  "pairs": [
+   [
+    0,
+    3
+   ]
+  ],
+  "expected": {
+   "0": {
+    "groups": [
+     [
+      "tar-extract",
+      300,
+      "probable",
+      0,
+      "path-match"
+     ],
+     [
+      "output-flag",
+      200,
+      "probable",
+      1,
+      "path-match"
+     ],
+     [
+      "cp-mv-target",
+      1,
+      "probable",
+      3,
+      "path-match"
+     ]
+    ],
+    "unattributed": 0,
+    "top": []
+   }
+  },
+  "note": "cp's source word is unresolvable and skipped, but its target `.` resolves to /srv after the cd."
+ },
+ {
+  "name": "A16 base layers get package ownership only; unattributed base bytes are listed by directory",
+  "layers": 2,
+  "base": 1,
+  "files": [
+   [
+    0,
+    "usr/local/go/bin/go",
+    "file",
+    5000
+   ],
+   [
+    0,
+    "usr/local/go/src/a.go",
+    "file",
+    100
+   ],
+   [
+    0,
+    "bin/busybox",
+    "file",
+    800
+   ],
+   [
+    1,
+    "src/main.go",
+    "file",
+    20
+   ]
+  ],
+  "instructions": [
+   [
+    0,
+    "FROM",
+    1,
+    "golang",
+    null
+   ],
+   [
+    1,
+    "WORKDIR",
+    2,
+    "/src",
+    null
+   ],
+   [
+    2,
+    "COPY",
+    3,
+    ". .",
+    null
+   ]
+  ],
+  "pairs": [
+   [
+    1,
+    2
+   ]
+  ],
+  "packages": [
+   {
+    "id": "apk:busybox",
+    "manager": "apk",
+    "paths": [
+     "bin/busybox"
+    ],
+    "changedLayers": [
+     0
+    ]
+   }
+  ],
+  "expected": {
+   "0": {
+    "groups": [
+     [
+      "apk:busybox",
+      800,
+      "certain",
+      null,
+      null
+     ]
+    ],
+    "unattributed": 5100,
+    "top": [
+     [
+      "usr/local/go",
+      5100
+     ]
+    ]
+   },
+   "1": {
+    "groups": [
+     [
+      "copy-dest",
+      20,
+      "probable",
+      null,
+      null
+     ]
+    ],
+    "unattributed": 0,
+    "top": []
+   }
+  }
+ },
+ {
+  "name": "A17 ownership conflict: the claimant installed most recently at or below the layer wins",
+  "layers": 2,
+  "base": null,
+  "files": [
+   [
+    0,
+    "usr/share/doc/libc6/changelog",
+    "file",
+    7
+   ],
+   [
+    1,
+    "usr/share/doc/libc6/changelog",
+    "file",
+    7
+   ]
+  ],
+  "instructions": [
+   [
+    0,
+    "FROM",
+    1,
+    "debian",
+    null
+   ],
+   [
+    1,
+    "RUN",
+    2,
+    "true",
+    [
+     "true"
+    ]
+   ],
+   [
+    2,
+    "RUN",
+    3,
+    "true",
+    [
+     "true"
+    ]
+   ]
+  ],
+  "pairs": [
+   [
+    0,
+    1
+   ],
+   [
+    1,
+    2
+   ]
+  ],
+  "packages": [
+   {
+    "id": "dpkg:libc6:i386",
+    "manager": "dpkg",
+    "paths": [
+     "usr/share/doc/libc6/changelog"
+    ],
+    "changedLayers": [
+     1
+    ]
+   },
+   {
+    "id": "dpkg:libc6:amd64",
+    "manager": "dpkg",
+    "paths": [
+     "usr/share/doc/libc6/changelog"
+    ],
+    "changedLayers": [
+     0
+    ]
+   }
+  ],
+  "expected": {
+   "0": {
+    "groups": [
+     [
+      "dpkg:libc6:amd64",
+      7,
+      "certain",
+      null,
+      null
+     ]
+    ],
+    "unattributed": 0,
+    "top": []
+   },
+   "1": {
+    "groups": [
+     [
+      "dpkg:libc6:i386",
+      7,
+      "certain",
+      null,
+      null
+     ]
+    ],
+    "unattributed": 0,
+    "top": []
+   }
+  },
+  "note": "layer 0: only amd64 has a changed layer at or below 0; layer 1: i386 (changed at 1) is more recent than amd64 (changed at 0). No install command exists, so no command label."
+ },
+ {
+  "name": "A18 unattributedTop: depth-3 buckets, ten at most, bytes desc then path asc; root files bucket to ''",
+  "layers": 1,
+  "base": null,
+  "files": [
+   [
+    0,
+    "a/b/c/d/1",
+    "file",
+    5
+   ],
+   [
+    0,
+    "a/b/c/e/2",
+    "file",
+    5
+   ],
+   [
+    0,
+    "a/b/x/3",
+    "file",
+    4
+   ],
+   [
+    0,
+    "top",
+    "file",
+    3
+   ],
+   [
+    0,
+    "z/1",
+    "file",
+    3
+   ],
+   [
+    0,
+    "d1/f",
+    "file",
+    1
+   ],
+   [
+    0,
+    "d2/f",
+    "file",
+    1
+   ],
+   [
+    0,
+    "d3/f",
+    "file",
+    1
+   ],
+   [
+    0,
+    "d4/f",
+    "file",
+    1
+   ],
+   [
+    0,
+    "d5/f",
+    "file",
+    1
+   ],
+   [
+    0,
+    "d6/f",
+    "file",
+    1
+   ],
+   [
+    0,
+    "d7/f",
+    "file",
+    1
+   ]
+  ],
+  "instructions": [
+   [
+    0,
+    "FROM",
+    1,
+    "alpine",
+    null
+   ],
+   [
+    1,
+    "RUN",
+    2,
+    "./build.sh",
+    [
+     "./build.sh"
+    ]
+   ]
+  ],
+  "pairs": [
+   [
+    0,
+    1
+   ]
+  ],
+  "expected": {
+   "0": {
+    "groups": [],
+    "unattributed": 27,
+    "top": [
+     [
+      "a/b/c",
+      10
+     ],
+     [
+      "a/b/x",
+      4
+     ],
+     [
+      "",
+      3
+     ],
+     [
+      "z",
+      3
+     ],
+     [
+      "d1",
+      1
+     ],
+     [
+      "d2",
+      1
+     ],
+     [
+      "d3",
+      1
+     ],
+     [
+      "d4",
+      1
+     ],
+     [
+      "d5",
+      1
+     ],
+     [
+      "d6",
+      1
+     ]
+    ]
+   }
+  }
+ },
+ {
+  "name": "A19 no WORKDIR in the lineage: cwd and variables come from the image config; python writes bytecode",
+  "layers": 1,
+  "base": null,
+  "config": {
+   "workingDir": "/w",
+   "env": [
+    "PATH=/usr/bin",
+    "APP_HOME=/srv/app"
+   ]
+  },
+  "files": [
+   [
+    0,
+    "w/tool/a",
+    "file",
+    5
+   ],
+   [
+    0,
+    "srv/app/x",
+    "file",
+    2
+   ],
+   [
+    0,
+    "usr/lib/py/__pycache__/m.cpython-313.pyc",
+    "file",
+    3
+   ],
+   [
+    0,
+    "srv/other",
+    "file",
+    1
+   ]
+  ],
+  "instructions": [
+   [
+    0,
+    "FROM",
+    1,
+    "python",
+    null
+   ],
+   [
+    1,
+    "RUN",
+    2,
+    "tar -xf tool.tar && cp x $APP_HOME/ && python3 -c 'import m'",
+    [
+     "tar -xf tool.tar",
+     "cp x $APP_HOME/",
+     "python3 -c 'import m'"
+    ]
+   ]
+  ],
+  "pairs": [
+   [
+    0,
+    1
+   ]
+  ],
+  "expected": {
+   "0": {
+    "groups": [
+     [
+      "tar-extract",
+      5,
+      "probable",
+      0,
+      "path-match"
+     ],
+     [
+      "program-cache",
+      3,
+      "probable",
+      2,
+      "path-match"
+     ],
+     [
+      "cp-mv-target",
+      2,
+      "probable",
+      1,
+      "path-match"
+     ]
+    ],
+    "unattributed": 1,
+    "top": [
+     [
+      "srv",
+      1
+     ]
+    ]
+   }
+  },
+  "note": "tar without -C extracts into /w; APP_HOME is set by no lineage instruction, so the config value applies."
+ },
+ {
+  "name": "A20 a WORKDIR exists but the RUN comes before it: relative targets add nothing",
+  "layers": 2,
+  "base": null,
+  "config": {
+   "workingDir": "/app",
+   "env": []
+  },
+  "files": [
+   [
+    0,
+    "out",
+    "file",
+    4
+   ],
+   [
+    0,
+    "app/out",
+    "file",
+    3
+   ],
+   [
+    0,
+    "opt/abs",
+    "file",
+    6
+   ],
+   [
+    1,
+    "app/y",
+    "file",
+    1
+   ]
+  ],
+  "instructions": [
+   [
+    0,
+    "FROM",
+    1,
+    "alpine",
+    null
+   ],
+   [
+    1,
+    "RUN",
+    2,
+    "curl -o out https://x/out && curl -o /opt/abs https://x/abs",
+    [
+     "curl -o out https://x/out",
+     "curl -o /opt/abs https://x/abs"
+    ]
+   ],
+   [
+    2,
+    "WORKDIR",
+    3,
+    "/app",
+    null
+   ],
+   [
+    3,
+    "COPY",
+    4,
+    "y .",
+    null
+   ]
+  ],
+  "pairs": [
+   [
+    0,
+    1
+   ],
+   [
+    1,
+    3
+   ]
+  ],
+  "expected": {
+   "0": {
+    "groups": [
+     [
+      "output-flag",
+      6,
+      "probable",
+      1,
+      "path-match"
+     ]
+    ],
+    "unattributed": 7,
+    "top": [
+     [
+      "",
+      4
+     ],
+     [
+      "app",
+      3
+     ]
+    ]
+   },
+   "1": {
+    "groups": [
+     [
+      "copy-dest",
+      1,
+      "probable",
+      null,
+      null
+     ]
+    ],
+    "unattributed": 0,
+    "top": []
+   }
+  }
+ }
+]

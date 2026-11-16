@@ -40,11 +40,10 @@
 //
 // Warning codes (module 'image-reader'):
 //   HISTORY_UNRECONCILED, CAPTURE_BUDGET_EXCEEDED, AUFS_PLINK_IGNORED,
-//   SPARSE_ENTRY, LARGE_IMAGE, HASH_FAILED, SUBTLE_CRYPTO_UNAVAILABLE (§7), and
+//   SPARSE_ENTRY, LARGE_IMAGE, HASH_FAILED, SUBTLE_CRYPTO_UNAVAILABLE, and
 //   JSON_BLOB_TOO_LARGE   a manifest/index/config document exceeds jsonBlobLimit; treated as absent
 //   JSON_BLOB_INVALID     a manifest/index/config document is not valid JSON; treated as absent
 //   MANIFEST_ENTRY_INVALID  a manifest.json entry lacks Config or Layers; skipped
-//   LAYER_COUNT_MISMATCH  the image has a different number of layers than config.rootfs.diff_ids
 //   HARDLINK_TARGET_MISSING  a hard link names a path not earlier in the same layer
 //   WHITEOUT_INVALID      an entry named exactly `.wh.`; dropped
 //   ELF_BUDGET_EXCEEDED   elfTotalLimit reached; later ELF files are `truncated`
@@ -84,8 +83,15 @@ export const DEFAULT_READER_OPTIONS = Object.freeze({
   elfTableLimit: 1 * MiB,
   elfTotalLimit: 64 * MiB,
   jsonBlobLimit: 4 * MiB,
+  // Small files of the directories package managers rewrite are kept from pass 1, so that
+  // comparing them with a later layer's copy does not mean inflating their whole layer again.
+  keepFileLimit: 4 * MiB,
+  keepTotalLimit: 96 * MiB,
   maxEntries: 5_000_000,
   maxLayers: 1000,
+  // Linux's PATH_MAX: a longer name cannot be created when the layer is unpacked.
+  maxPathLength: 4096,
+  maxPathBytesTotal: 256 * MiB,
   hash: true,
   yieldEveryMs: 50,
 });
@@ -146,6 +152,7 @@ export async function indexImage(source, opts, hooks) {
   }
   run.progress('done');
 
+  KEPT.set(index, run.kept);
   reconcileHistory(index, run);
   index.captured = [...run.retained.values()];
   if (run.dropped.length > 0) {
@@ -173,6 +180,9 @@ class Run {
     this.retained = new Map();   // path → CapturedFile, ascending (layer, file) order
     this.retainedBytes = 0;
     this.dropped = [];
+    this.pathBytes = 0;
+    this.kept = new Map();       // file index → its bytes (see keepFileLimit)
+    this.keptBytes = 0;
     this.elfBytes = 0;
     this.elfBudgetWarned = false;
     this.largeWarned = false;
@@ -392,6 +402,12 @@ async function selectImage(run, outer) {
     }
   };
 
+  // One archive, read by two loaders: Docker's own reads manifest.json, containerd's reads
+  // index.json. When the two give one image different layers, what would be measured here is
+  // not what will be loaded there, so nothing is measured.
+  const inconsistent = (config) => new EngineError(ErrorCode.INCONSISTENT_IMAGE,
+    'This archive describes the same image twice, with different layers (manifest.json and index.json disagree).',
+    { config });
   const images = new Map();
   const hasManifestJson = outer.has('manifest.json');
   const hasIndexJson = outer.has('index.json');
@@ -412,6 +428,7 @@ async function selectImage(run, outer) {
       const key = digestFromPath(m.Config) ?? `path:${normalizePath(m.Config)}`;
       const found = images.get(key);
       if (found) {
+        if (!sameList(found.layerPaths.map(normalizePath), m.Layers.map(normalizePath))) throw inconsistent(m.Config);
         for (const t of Array.isArray(m.RepoTags) ? m.RepoTags : []) {
           if (typeof t === 'string' && !found.repoTags.includes(t)) found.repoTags.push(t);
         }
@@ -473,9 +490,8 @@ async function selectImage(run, outer) {
     const key = config.digest;
     const found = images.get(key);
     if (found) {
-      if (sameList(found.layerPaths.map(normalizePath), layerPaths)) {
-        found.layerDigests = layers.map((l) => l.digest);
-      }
+      if (!sameList(found.layerPaths.map(normalizePath), layerPaths.map(normalizePath))) throw inconsistent(config.digest);
+      found.layerDigests = layers.map((l) => l.digest);
       return;
     }
     images.set(key, {
@@ -522,8 +538,9 @@ async function selectImage(run, outer) {
 
 async function planLayers(run, outer, image) {
   const diffIds = Array.isArray(image.config.rootfs?.diff_ids) ? image.config.rootfs.diff_ids : [];
+  // No loader accepts this: the layers listed are not the layers of the image the config describes.
   if (diffIds.length !== image.layerPaths.length) {
-    run.warn('LAYER_COUNT_MISMATCH', 'warn',
+    throw new EngineError(ErrorCode.INCONSISTENT_IMAGE,
       `The image lists ${image.layerPaths.length} layer blobs but its config has ${diffIds.length} diff IDs.`,
       { layers: image.layerPaths.length, diffIds: diffIds.length });
   }
@@ -620,6 +637,17 @@ async function readLayer(run, plan) {
       ordinal++;
       if ((ordinal & 63) === 0) await run.tick();
       const h = entry.header;
+      if (h.name.length > run.opts.maxPathLength || h.linkname.length > run.opts.maxPathLength) {
+        throw new EngineError(ErrorCode.IMAGE_TOO_LARGE,
+          `Layer ${layer} has a file name of ${Math.max(h.name.length, h.linkname.length)} characters; the limit is ${run.opts.maxPathLength}.`,
+          { layer, limit: run.opts.maxPathLength });
+      }
+      run.pathBytes += h.name.length + h.linkname.length;
+      if (run.pathBytes > run.opts.maxPathBytesTotal) {
+        throw new EngineError(ErrorCode.IMAGE_TOO_LARGE,
+          `The file names of this image add up to more than ${run.opts.maxPathBytesTotal} characters, which is over the limit.`,
+          { limit: run.opts.maxPathBytesTotal });
+      }
       const name = normalizePath(h.name);
       let type = entryType(h.typeflag);
       let path = name;
@@ -737,8 +765,19 @@ function layerError(err, plan) {
   return err;
 }
 
+// Where one layer's file is most often written again by a later one: configuration, the
+// package managers' own state, logs. Elsewhere only very small files are kept.
+const REWRITTEN = /^(?:etc|var\/lib|var\/cache\/debconf|var\/log|lib\/apk|usr\/lib\/sysimage|usr\/local\/etc|run)\//;
+const KEEP_ANYWHERE = 16 * 1024;
+/** index → Map(file index → bytes) of the bodies pass 1 kept for pass 2. Not part of the index. */
+const KEPT = new WeakMap();
+
 async function readBody(run, entry, fe, fileIndex) {
   const { opts } = run;
+  const keep = fe.size <= (REWRITTEN.test(fe.path) ? opts.keepFileLimit : KEEP_ANYWHERE)
+    && run.keptBytes + fe.size <= opts.keepTotalLimit * (REWRITTEN.test(fe.path) ? 1 : 0.5)
+    ? new Uint8Array(fe.size) : null;
+  let keepLen = 0;
   const captureWanted = matchesCapture(fe.path);
   const capSize = captureWanted ? Math.min(fe.size, opts.captureFileLimit) : 0;
   const cap = captureWanted ? new Uint8Array(capSize) : null;
@@ -755,6 +794,11 @@ async function readBody(run, entry, fe, fileIndex) {
     const { done, value } = await reader.read();
     if (done) break;
     seen += value.length;
+    if (keep && keepLen < keep.length) {
+      const n = Math.min(keep.length - keepLen, value.length);
+      keep.set(value.subarray(0, n), keepLen);
+      keepLen += n;
+    }
     if (cap && capLen < capSize) {
       const n = Math.min(capSize - capLen, value.length);
       cap.set(value.subarray(0, n), capLen);
@@ -780,13 +824,17 @@ async function readBody(run, entry, fe, fileIndex) {
     } else if (probe && !elfHeaderOnly) {
       probe.push(value);
     }
-    const needMore = (probe && !elfHeaderOnly && seen < fe.size) || (cap && capLen < capSize);
+    const needMore = (probe && !elfHeaderOnly && seen < fe.size) || (cap && capLen < capSize) || (keep && keepLen < keep.length);
     if (!needMore) {
       if (seen < fe.size) await reader.cancel();
       break;
     }
   }
 
+  if (keep && keepLen === keep.length) {
+    run.kept.set(fileIndex, keep);
+    run.keptBytes += keep.length;
+  }
   if (probe) {
     let elf = probe.finish();
     if (elf && elfHeaderOnly) elf = { ...elf, sections: [], namesKnown: false, truncated: true };
@@ -800,7 +848,7 @@ async function readBody(run, entry, fe, fileIndex) {
 
 // ---------------------------------------------------------------- capture
 
-/** CONTRACTS §2.1 capture patterns. `path` is normalized. */
+/** Capture patterns. `path` is normalized. */
 export function matchesCapture(path) {
   const slash = path.lastIndexOf('/');
   const base = slash < 0 ? path : path.slice(slash + 1);
@@ -1002,9 +1050,10 @@ function macrotask() {
  * @param {import('./types.js').ImageIndex} index
  * @param {number[]} files
  * @param {import('./types.js').ProgressFn} [onProgress]
+ * @param {{ complete?: boolean }} [options]   hash every file to its end, also one no other file could equal
  * @returns {Promise<import('./types.js').HashResult[]>}
  */
-export async function hashEntries(source, index, files, onProgress) {
+export async function hashEntries(source, index, files, onProgress, options = {}) {
   const warnings = [];
   const order = [];
   const hashes = new Map();
@@ -1046,7 +1095,7 @@ export async function hashEntries(source, index, files, onProgress) {
     const key = `${fe.size}:${fe.path}`;
     let g = groups.get(key);
     if (!g) {
-      g = { members: [], firstSeen: new Map(), results: new Map(), failed: new Set() };
+      g = { members: [], firstSeen: new Map(), results: new Map(), failed: new Set(), complete: options.complete === true };
       groups.set(key, g);
     }
     g.members.push(file);
@@ -1055,6 +1104,29 @@ export async function hashEntries(source, index, files, onProgress) {
     byLayer.get(fe.layer).push({ file, ordinal: fe.ordinal });
   }
 
+  // What pass 1 kept is hashed from memory; a layer is read again only for the rest.
+  const kept = KEPT.get(index) ?? new Map();
+  for (const [layerIndex, targets] of byLayer) {
+    const rest = [];
+    for (const target of targets) {
+      const fe = index.files[target.file];
+      // An empty file has no body to keep, and none to read again.
+      const bytes = fe.size === 0 ? new Uint8Array(0) : kept.get(target.file);
+      if (!bytes || bytes.length !== fe.size) {
+        rest.push(target);
+        continue;
+      }
+      const body = new ReadableStream({
+        start(controller) {
+          controller.enqueue(bytes);
+          controller.close();
+        },
+      });
+      await hashOne(subtle, body, fe, target.file, groupOf.get(target.file));
+    }
+    if (rest.length === 0) byLayer.delete(layerIndex);
+    else byLayer.set(layerIndex, rest);
+  }
   const layerOrder = [...byLayer.keys()].sort((a, b) => a - b);
   const bytesTotal = layerOrder.reduce((n, l) => n + index.layers[l].blobLength, 0);
   let bytesDone = 0;
@@ -1121,7 +1193,7 @@ export async function hashEntries(source, index, files, onProgress) {
         continue;
       }
       const shared = g.members.some((o) => o !== file && !g.failed.has(o) && g.results.get(o)?.first === r.first);
-      hashes.set(file, shared && r.complete ? `sha256c4:${r.complete}` : `sha256c4p1:${r.first}`);
+      hashes.set(file, (shared || g.complete) && r.complete ? `sha256c4:${r.complete}` : `sha256c4p1:${r.first}`);
     }
   }
   return result();
@@ -1151,7 +1223,7 @@ async function hashOne(subtle, body, fe, file, g) {
         if (digests.length === 1 && fe.size > HASH_CHUNK) {
           const first = hex(digests[0]);
           g.firstSeen.set(file, first);
-          if (!mayMatch(g, file, first)) {
+          if (!g.complete && !mayMatch(g, file, first)) {
             stopped = true;
             break;
           }

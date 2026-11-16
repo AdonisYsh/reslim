@@ -1,4 +1,4 @@
-// pkgdb/pip.js — pip `*.dist-info/RECORD` reader (CONTRACTS §2.11).
+// pkgdb/pip.js — pip `*.dist-info/RECORD` reader.
 //
 // The package comes from the path: `<location>/<name>-<version>.dist-info/RECORD`
 // with <location> a `site-packages` or `dist-packages` directory. Installers

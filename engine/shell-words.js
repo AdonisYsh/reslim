@@ -1,13 +1,12 @@
-// shell-words.js — shell words of RUN commands, as ATTRIBUTION-SPEC §4.2 and
-// §3.3–§3.4 read them. Pure string functions shared by attribute, junk and the
+// shell-words.js — shell words of RUN commands, as attribute reads them. Pure string functions shared by attribute, junk and the
 // rules; no image or size knowledge.
 //
 //   tokenize(text, { pseudo })  → segments of words and redirect targets
 //   analyzeSegment(seg, pseudo) → leading assignments, wrappers, program, args
 //   runSegments(ins)            → every command (or pseudo-segment) of a RUN
 //   parseArgs(words, spec)      → options and operands
-//   installCommand(an)          → the §3.4 install command a segment is, or null
-//   aptNorm(an), aptEventNorm(commandLine), aptSubcommand(...)  → §3.3 matching
+//   installCommand(an)          → the install command a segment is, or null
+//   aptNorm(an), aptEventNorm(commandLine), aptSubcommand(...)  → apt history matching
 //   expandWord(word, lookup, from) → the word with variables replaced, or null
 //
 // A word is { chunks: [{ text, mode }], text }: `mode` is 'plain' (unquoted),
@@ -24,7 +23,7 @@
 // before `>`/`<` is a file-descriptor number and is dropped. In pseudo mode
 // (the text of a RUN whose splitter gave up) `&&`, `||`, `;`, `&`, `(`, `)`,
 // `{`, `}` and newline also end a segment, attached or not, and the shell
-// keywords of §4.2 at the start of a segment are dropped.
+// keywords at the start of a segment are dropped.
 
 const PSEUDO_KEYWORDS = new Set(['if', 'then', 'else', 'elif', 'fi', 'do', 'done', 'while', 'until', 'for', 'in',
   'case', 'esac', '!']);
@@ -297,7 +296,7 @@ export function analyzeSegment(seg, pseudo = false) {
 /**
  * Every command of a RUN instruction, in order. A split RUN gives one entry
  * per ShellCommand (its pipeline segments inside); a RUN whose `commands` is
- * null gives one entry per pseudo-segment of its text (§4.2), each with
+ * null gives one entry per pseudo-segment of its text, each with
  * `command: null`.
  * @param {import('./types.js').Instruction} ins
  * @returns {{ command: number|null, position: number, pipeline: ReturnType<typeof analyzeSegment>[] }[]}
@@ -387,7 +386,7 @@ const VAR_REF = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g;
 /**
  * The word's text from character `from` on, with `$NAME`/`${NAME}` replaced
  * through `lookup` (a string, or null when unknown) outside single quotes, or
- * null when the word is unresolvable (ATTRIBUTION-SPEC §4.1): an unknown
+ * null when the word is unresolvable: an unknown
  * variable; a `$` or backtick left after replacement outside single quotes;
  * an unquoted `*`, `?` or `[`; or an unquoted leading `~`.
  * @param {Word} word
@@ -429,8 +428,7 @@ export function expandWord(word, lookup, from = 0) {
 
 const pep503 = (name) => name.toLowerCase().replace(/[-_.]+/g, '-');
 
-// §3.4 step 2, as written: each reduction keeps what the spec keeps and drops
-// what it drops, nothing more (a word that names no package matches nothing).
+// Each reduction keeps exactly what it names and drops what it drops, nothing more (a word that names no package matches nothing).
 function reduceApt(word) {
   let t = word.text;
   if (t.endsWith('-')) return null; // `name-` asks apt to remove the package
@@ -470,7 +468,7 @@ const VERSIONED_COMPILER = /^(gcc|g\+\+|cc|c\+\+|cpp|clang|clang\+\+)-\d+(?:\.\d
 /**
  * A program's name without its version: `python3.13` and `pip3.13` are
  * `python3` and `pip3`, `python2.7` is `python`, `gcc-13` is `gcc`. Every
- * program list (§3.4, §4.4, the rules) names the unversioned forms.
+ * program list (attribute, the rules) names the unversioned forms.
  */
 export function canonicalProgram(name) {
   const py = VERSIONED_PYTHON.exec(name);
@@ -482,7 +480,7 @@ export function canonicalProgram(name) {
 /**
  * The pip sub-command words of a segment (`pip …`, `pip3 …`,
  * `python -m pip …`, `python3 -m pip …`, `uv pip …`), or null when the
- * segment does not run pip (§3.4 step 1).
+ * segment does not run pip.
  */
 export function pipArgs(an) {
   const p = an.programName;
@@ -493,7 +491,7 @@ export function pipArgs(an) {
 }
 
 /**
- * ATTRIBUTION-SPEC §3.4 steps 1–2: the install command a segment is.
+ * The install command a segment is.
  * @returns {{ manager: 'dpkg'|'apk'|'pip'|'npm', program: string, sub: string, named: string[],
  *             parsed: ReturnType<typeof parseArgs>, noInstallRecommends: boolean }|null}
  */
@@ -549,7 +547,7 @@ export function installCommand(an) {
   return null;
 }
 
-/** ATTRIBUTION-SPEC §3.3 norm(c) for an analyzed segment that runs apt; null otherwise. */
+/** norm(c) for an analyzed segment that runs apt; null otherwise. */
 export function aptNorm(an) {
   if (an.programName === null || !APT_PROGRAMS.has(an.programName)) return null;
   return [an.program, ...an.args].map((w) => w.text).join(' ');

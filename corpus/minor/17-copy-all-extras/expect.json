@@ -1,0 +1,5 @@
+{
+  "summary": "COPY . . also copies tests/, README and .env.example (~45 kB) that the runtime does not need; a .dockerignore would keep them out (no rule for it)",
+  "minSavingsBytes": 30000,
+  "maxSavingsBytes": 2000000
+}

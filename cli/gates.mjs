@@ -29,7 +29,9 @@ export function parseGrowth(text) {
 export function compare(report, baseline) {
   const totals = baseline !== null && typeof baseline === 'object' && Object.hasOwn(baseline, 'totals') ? baseline.totals : null;
   const baselineBytes = totals !== null && typeof totals === 'object' && Object.hasOwn(totals, 'contentBytes') ? totals.contentBytes : undefined;
-  if (typeof baselineBytes !== 'number' || !Number.isFinite(baselineBytes) || baselineBytes < 0) return null;
+  // A size no image has is not a baseline: with it, any growth would pass.
+  if (!Number.isSafeInteger(baselineBytes) || baselineBytes < 0) return null;
+  if (baseline.tool?.name !== 'reslim' || !Number.isInteger(baseline.schemaVersion)) return null;
   const deltaBytes = report.totals.contentBytes - baselineBytes;
   return { baselineBytes, deltaBytes, deltaPercent: baselineBytes === 0 ? 0 : (100 * deltaBytes) / baselineBytes };
 }

@@ -1,0 +1,7 @@
+{
+  "summary": "yarn install keeps the global yarn cache next to node_modules",
+  "any": [
+    "cache-mount"
+  ],
+  "minSavingsBytes": 20000000
+}

@@ -1,6 +1,4 @@
-// packages.js — ImageIndex + ResolvedFs → PackageInventory (CONTRACTS §2.6 with
-// the deltas of ATTRIBUTION-SPEC §9; the inventory rules are ATTRIBUTION-SPEC §2
-// and the owner rule §3.1).
+// packages.js — ImageIndex + ResolvedFs → PackageInventory.
 //
 //   dpkg  one package per (name, arch) any per-layer DpkgStatusSummary lists
 //         (not-installed excluded). changedLayers, versions and removedLayer
@@ -14,7 +12,7 @@
 //         the project's package.json.
 //   events  one InstallEvent per apt history event, with changeLayer.
 //
-// Owner rule (§3.1): a file entry whose path several packages claim belongs to
+// Owner rule: a file entry whose path several packages claim belongs to
 // the claimant whose latest changed layer at or below the entry's layer is
 // greatest; none → the lowest firstLayer; ties → the smaller id.
 // `Package.allFiles` publishes the result; attribute.js reads only that.
@@ -190,7 +188,7 @@ function dpkgDrafts(index, fs, reads, warnings) {
   return drafts;
 }
 
-/** §3.1: .list lines naming a directory own nothing. */
+/** .list lines naming a directory own nothing. */
 function withoutDirectories(paths, index, fs) {
   const parents = new Set();
   for (const p of paths) {
@@ -262,7 +260,7 @@ function pipDrafts(reads) {
 
 const NM = 'node_modules/';
 
-/** The package directory an npm path belongs to (§2.4), or null. `selfOk`: the directory itself counts. */
+/** The package directory an npm path belongs to, or null. `selfOk`: the directory itself counts. */
 function npmOwnerDir(path, selfOk = false) {
   let idx = path.lastIndexOf(NM);
   while (idx > 0 && path[idx - 1] !== '/') idx = path.lastIndexOf(NM, idx - 1);
@@ -361,7 +359,7 @@ function npmDrafts(index, reads) {
 // ---------------------------------------------------------------- ownership
 
 /**
- * §3.1 owner rule. `drafts`: [{ pkg, paths, dbLayer }]; a pkg whose
+ * Owner rule. `drafts`: [{ pkg, paths, dbLayer }]; a pkg whose
  * firstLayer is null gets the lowest layer holding one of its paths (else
  * dbLayer) and changedLayers [firstLayer]. Returns the packages sorted by id
  * with allFiles, files and measuredBytes filled in.
@@ -440,7 +438,7 @@ export function assignOwnership(index, fs, drafts) {
 
 // ---------------------------------------------------------------- apt history
 
-/** §2.5: a change matches a dpkg package by name and compatible architecture. */
+/** A change matches a dpkg package by name and compatible architecture. */
 export function changeMatches(change, pkg) {
   return change.name === pkg.name
     && (change.arch === pkg.arch || change.arch === null || pkg.arch === null || pkg.arch === 'all');
@@ -487,7 +485,7 @@ function aptEvents(reads, packages, warnings) {
   return events;
 }
 
-/** §2.5 changeLayer. */
+/** The layer a change lands in. */
 export function changeLayerOf(changes, byName) {
   for (const c of changes) {
     if (c.kind === 'remove' || c.kind === 'purge') continue;

@@ -1,0 +1,14 @@
+{
+  "summary": "apt install is right except the package lists are left: rm -rf /var/lib/apt/lists/* forgotten",
+  "safe": [
+    "clean-apt-same-run"
+  ],
+  "absent": [
+    "base-swap-slim",
+    "base-swap-distroless",
+    "multi-stage-split",
+    "no-install-recommends"
+  ],
+  "minSavingsBytes": 3000000,
+  "maxSavingsBytes": 30000000
+}

@@ -1,5 +1,4 @@
 // elf-sections.js — ELF section table → names, sizes and debug/symbol flags
-// (CONTRACTS §2.11).
 //
 // describeElfSections reads the ElfInfo that elf-probe captured in pass 1
 // (FileEntry.elf); readElfSections runs elf-probe over the bytes of a whole
@@ -27,7 +26,7 @@
 //              section (so the two totals never overlap). Any other section
 //              is null when section names were not captured (namesKnown false).
 // debugBytes is null when any section's debug flag is null. Neither total is a
-// strip prediction: strip savings are the §2.8 range.
+// strip prediction: strip savings are the range elf-probe/junk compute.
 
 import { createElfProbe } from './elf-probe.js';
 

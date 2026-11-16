@@ -1,0 +1,7 @@
+{
+  "summary": "pip's cache from installing uv, and uv's own cache: most of uv's cache is hard-linked into site-packages, so removing it frees only the few MB that are not",
+  "safe": [
+    "pip-no-cache-dir"
+  ],
+  "minSavingsBytes": 15000000
+}

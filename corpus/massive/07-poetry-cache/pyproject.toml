@@ -1,0 +1,14 @@
+[tool.poetry]
+name = "demo"
+version = "0.1.0"
+description = "demo"
+authors = ["a <a@example.com>"]
+
+[tool.poetry.dependencies]
+python = "^3.12"
+numpy = "^2.1"
+requests = "^2.32"
+
+[build-system]
+requires = ["poetry-core"]
+build-backend = "poetry.core.masonry.api"

@@ -67,12 +67,12 @@ async function sandbox() {
 }
 
 /** Runs a script of this repository as a child process. */
-async function spawnNode(script, args, { env = {}, stdin = 'ignore' } = {}) {
+async function spawnNode(script, args, { env = {}, stdin = 'ignore', ipc = false } = {}) {
   const { spawn } = await import('node:child_process');
   const { fileURLToPath } = await import('node:url');
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [fileURLToPath(new URL(`../${script}`, import.meta.url)), ...args], {
-      stdio: [stdin, 'pipe', 'pipe'],
+      stdio: [stdin, 'pipe', 'pipe', ...(ipc ? ['ipc'] : [])],
       env: { PATH: process.env.PATH ?? '', ...env },
     });
     let out = '';
@@ -352,14 +352,25 @@ test('cli: the supervised command ends on time and never exits 1 for a failure o
   assert.equal(stalled.code, 3);
   assert.match(stalled.err, /stopped after 1 s without a result/);
   assert.ok(Date.now() - started < 20000);
-  // A crash inside the analysis process is 3 as well. (Run without its supervisor, so it is lent a work directory.)
+  // A crash inside the analysis process is 3 as well. (Run without its supervisor, so it is lent a plan and a work directory.)
   const box = await sandbox();
   try {
-    const crashed = await spawnNode('cli/child.mjs', ['x.tar'], {
-      env: { RESLIM_WORKDIR: box.dir, NODE_OPTIONS: `--import=${new URL('./helpers/crash.mjs', import.meta.url).href}` },
+    const plan = {
+      version: '0', workdir: box.dir, image: { kind: 'stdin', name: 'stdin' }, dockerfile: null, baseFile: null, baseRef: null,
+      baseline: null, dockerignore: null, outputs: { json: null, sarif: null, markdown: null, markdownAppend: false, fix: null },
+      options: { image: '-', format: 'text', ignore: [], limits: {} },
+    };
+    const crashed = await spawnNode('cli/child.mjs', [], {
+      stdin: 'pipe',
+      ipc: true,
+      env: { RESLIM_PLAN: JSON.stringify(plan), NODE_OPTIONS: `--import=${new URL('./helpers/crash.mjs', import.meta.url).href}` },
     });
     assert.equal(crashed.code, 3, crashed.err);
     assert.match(crashed.err, /internal error/);
+    // Started by hand, without a plan, it does nothing.
+    const bare = await spawnNode('cli/child.mjs', ['x.tar']);
+    assert.equal(bare.code, 3);
+    assert.match(bare.err, /started by the reslim command/);
   } finally {
     await box.remove();
   }
@@ -420,7 +431,7 @@ test('action: publishes its own run only, fails on a missing baseline, and keeps
 
     // With the baseline in place the growth check runs.
     await mkdir(box.path('base'), { recursive: true });
-    await writeFile(box.path('base/report.json'), JSON.stringify({ totals: { contentBytes: 100 } }));
+    await writeFile(box.path('base/report.json'), JSON.stringify({ schemaVersion: 1, tool: { name: 'reslim' }, totals: { contentBytes: 100 } }));
     const grew = await action({ image, baseline: box.path('base/report.json'), 'max-growth': '5%', 'report-dir': reportDir });
     assert.equal(grew.code, 1);
     assert.match(grew.out, /image grew by/);

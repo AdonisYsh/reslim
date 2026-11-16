@@ -1,4 +1,4 @@
-// dpkg-status.js — dpkg status bytes → DpkgStatusSummary (CONTRACTS §2.1).
+// dpkg-status.js — dpkg status bytes → DpkgStatusSummary.
 //
 // Pure and synchronous. Reads Package, Architecture, Version, Installed-Size
 // and Status from each stanza (field names are case-insensitive); every other

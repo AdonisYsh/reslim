@@ -5,3 +5,5 @@ node_modules/
 .DS_Store
 # The real `docker save` archives the tests read.
 !fixtures/real/*.tar
+# Local agent instructions.
+CLAUDE.md

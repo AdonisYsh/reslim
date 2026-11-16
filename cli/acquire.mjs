@@ -3,10 +3,12 @@
 // file (the reader needs range reads), and the base image is inspected when it
 // is present locally. Nothing is pulled unless asked.
 //
-// The container engine is the only program this tool starts. It is started
-// without a shell, with a fixed argument list; an image reference is checked
-// against the reference grammar first and passed after `--`, so a name taken
-// from a Dockerfile's FROM line cannot be read as an option.
+// The container engine is the only program this tool starts, and only the
+// supervisor starts it (cli/host.mjs); the analysis process has no permission
+// to. It is started without a shell, with a fixed argument list; an image
+// reference is checked against the reference grammar first and passed after
+// `--`, so a name taken from a Dockerfile's FROM line cannot be read as an
+// option.
 
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -24,13 +26,26 @@ export class InputError extends Error {}
 const MiB = 1024 * 1024;
 const ENGINE_OUTPUT_LIMIT = 16 * MiB;
 // Spooling stops when the temporary directory has less than this left.
-const SPOOL_FREE_MARGIN = 256 * MiB;
+const SPOOL_FREE_MARGIN = 1024 * MiB;
+// A gzip'd archive may unpack to this much and this many times its size, and no further: an
+// archive of layers is a few times its gzip, a file made to fill the disk is a thousand times.
+const GUNZIP_FLOOR = 1024 * MiB;
+const GUNZIP_RATIO = 100;
 const SPOOL_CHECK_EVERY = 64 * MiB;
 
-/** zstd layers (containerd image store, registries) need Node's zlib; 22.15 and newer have it. */
+// zlib hands back its output in pieces of this size; its default, 16 KiB, makes a
+// gigabyte layer a hundred thousand trips to the thread pool.
+const INFLATE_CHUNK = 4 * MiB;
+
+/**
+ * Node's own decompressors for the layers: gzip with large output pieces
+ * (several times faster than the engine's portable default), and zstd
+ * (containerd image store, registries), which needs Node 22.15 or newer.
+ */
 export function enableZstd() {
+  registerLayerDecompressor('gzip', () => Duplex.toWeb(zlib.createGunzip({ chunkSize: INFLATE_CHUNK })));
   if (typeof zlib.createZstdDecompress === 'function') {
-    registerLayerDecompressor('zstd', () => Duplex.toWeb(zlib.createZstdDecompress()));
+    registerLayerDecompressor('zstd', () => Duplex.toWeb(zlib.createZstdDecompress({ chunkSize: INFLATE_CHUNK })));
   }
 }
 
@@ -41,6 +56,13 @@ const PLATFORM = /^[a-z0-9_]+(?:\/[a-z0-9_.]+){0,2}$/;
 /** True when `ref` is an image reference a container engine can be given. */
 export function isImageReference(ref) {
   return typeof ref === 'string' && ref.length <= 512 && IMAGE_REFERENCE.test(ref);
+}
+
+const running = new Set();
+
+/** Ends the container engine commands still running (the run was stopped). */
+export function stopEngines() {
+  for (const child of running) child.kill('SIGKILL');
 }
 
 function run(cmd, args) {
@@ -54,6 +76,9 @@ function run(cmd, args) {
       resolve({ code: 127, stdout, stderr: String(e.message) });
       return;
     }
+    running.add(child);
+    child.on('close', () => running.delete(child));
+    child.on('error', () => running.delete(child));
     child.stdout.on('data', (d) => {
       if (stdout.length < ENGINE_OUTPUT_LIMIT) stdout += d;
     });
@@ -73,13 +98,8 @@ export async function findEngine(preferred) {
   return null;
 }
 
-/**
- * The directory for spooled archives. Under the supervisor (bin/reslim.mjs)
- * it is the supervisor's, which removes it even when this process is killed.
- */
+/** A directory for spooled archives, for a run without the supervisor (which makes and removes its own). */
 export async function makeWorkdir() {
-  const given = process.env.RESLIM_WORKDIR;
-  if (given && (await stat(given).then((s) => s.isDirectory(), () => false))) return { dir: given, cleanup: async () => {} };
   const dir = await mkdtemp(join(tmpdir(), 'reslim-'));
   return { dir, cleanup: () => rm(dir, { recursive: true, force: true }) };
 }
@@ -102,11 +122,18 @@ async function gzipped(path) {
   }
 }
 
-/** Passes bytes through and stops when the directory being written to is nearly full. */
-function diskGuard(dir, what) {
+/** Passes bytes through and stops past `limit` bytes, or when the directory being written to is nearly full. */
+function diskGuard(dir, what, limit = Infinity) {
   let sinceCheck = 0;
+  let total = 0;
   return new Transform({
     transform(chunk, _enc, done) {
+      total += chunk.length;
+      if (total > limit) {
+        done(new InputError(`${what} is over ${Math.floor(limit / MiB)} MiB, more than ${GUNZIP_RATIO} times its compressed size; `
+          + 'unpack the archive yourself and pass the .tar if this is a real image'));
+        return;
+      }
       sinceCheck += chunk.length;
       if (sinceCheck < SPOOL_CHECK_EVERY) {
         done(null, chunk);
@@ -121,47 +148,48 @@ function diskGuard(dir, what) {
   });
 }
 
+/** Saves an image through the container engine to `tarPath`. */
+export async function saveImage(engine, ref, tarPath) {
+  if (!isImageReference(ref)) throw new InputError(`${ref}: not a valid image reference`);
+  const saved = await run(engine, ['save', '-o', tarPath, '--', ref]);
+  if (saved.code !== 0) {
+    throw new InputError(`${engine} save ${ref} failed: ${saved.stderr.trim().split('\n').pop() || `exit ${saved.code}`}`);
+  }
+}
+
 /**
- * @param {string} image   '-' (stdin), a path to a `docker save` archive, or an image reference
- * @returns {Promise<{ tarPath: string, name: string, ref: string|null }>}
+ * The archive to analyse, as a plain tar on disk.
+ * @param {{ kind: 'stdin'|'file'|'ref', path?: string, ref?: string, name: string }} image   from the plan
+ * @param {{ workdir: string, host: import('./host.mjs').Host, gunzipFloor?: number }} where
+ * @returns {Promise<{ tarPath: string, name: string }>}
  */
-export async function resolveImage(image, { engine, workdir }) {
+export async function resolveImage(image, { workdir, host, gunzipFloor = GUNZIP_FLOOR }) {
+  const { name } = image;
   let tarPath;
-  let name;
-  let ref = null;
-  if (image === '-') {
+  if (image.kind === 'stdin') {
     tarPath = join(workdir, 'stdin.tar');
     await pipeline(process.stdin, diskGuard(workdir, 'the archive on stdin'), createWriteStream(tarPath, { mode: 0o600 }));
-    name = 'stdin';
-  } else if (await isFile(image)) {
-    tarPath = image;
-    name = basename(image);
+  } else if (image.kind === 'file') {
+    tarPath = image.path;
   } else {
-    if (/[\\/]$|\.tar(\.gz)?$|\.tgz$/i.test(image)) throw new InputError(`${image}: no such file`);
-    if (!isImageReference(image)) throw new InputError(`${image}: neither a file nor a valid image reference`);
-    if (engine === null) {
-      throw new InputError(`${image} is not a file, and neither docker nor podman is available to save it as an image. `
+    if (await host.engine() === null) {
+      throw new InputError(`${image.ref} is not a file, and neither docker nor podman is available to save it as an image. `
         + 'Pass a `docker save` archive instead.');
     }
-    tarPath = join(workdir, 'image.tar');
-    const saved = await run(engine, ['save', '-o', tarPath, '--', image]);
-    if (saved.code !== 0) {
-      throw new InputError(`${engine} save ${image} failed: ${saved.stderr.trim().split('\n').pop() || `exit ${saved.code}`}`);
-    }
-    name = image;
-    ref = image;
+    tarPath = await host.saveImage();
   }
   if (await gzipped(tarPath)) {
     const plain = join(workdir, 'gunzipped.tar');
     try {
-      await pipeline(createReadStream(tarPath), zlib.createGunzip(), diskGuard(workdir, `${name} unpacked`), createWriteStream(plain, { mode: 0o600 }));
+      const limit = gunzipFloor + GUNZIP_RATIO * (await stat(tarPath)).size;
+      await pipeline(createReadStream(tarPath), zlib.createGunzip(), diskGuard(workdir, `${name} unpacked`, limit), createWriteStream(plain, { mode: 0o600 }));
     } catch (e) {
       if (e instanceof InputError) throw e;
       throw new InputError(`${name}: the gzip data is corrupt or truncated (${e.message})`);
     }
     tarPath = plain;
   }
-  return { tarPath, name, ref };
+  return { tarPath, name };
 }
 
 /**
@@ -199,21 +227,22 @@ export async function gzipSize(path, start, length) {
 
 /**
  * A text input file, read whole. Refuses anything that is not a regular file
- * (a FIFO or a device never ends) and anything over `limit` bytes.
+ * (a FIFO or a device never ends) and anything over `limit` bytes. `shown` is
+ * the path as the user gave it, for the messages.
  */
-export async function readTextFile(path, what, limit) {
+export async function readTextFile(path, what, limit, shown = path) {
   let info;
   try {
     info = await stat(path);
   } catch (e) {
-    throw new InputError(`${what} ${path}: ${e.code === 'ENOENT' ? 'no such file' : e.message}`);
+    throw new InputError(`${what} ${shown}: ${e.code === 'ENOENT' ? 'no such file' : e.message}`);
   }
-  if (!info.isFile()) throw new InputError(`${what} ${path}: not a regular file`);
-  if (info.size > limit) throw new InputError(`${what} ${path}: ${info.size} bytes, over the limit of ${limit}`);
+  if (!info.isFile()) throw new InputError(`${what} ${shown}: not a regular file`);
+  if (info.size > limit) throw new InputError(`${what} ${shown}: ${info.size} bytes, over the limit of ${limit}`);
   try {
     return await readFile(path, 'utf8');
   } catch (e) {
-    throw new InputError(`${what} ${path}: ${e.message}`);
+    throw new InputError(`${what} ${shown}: ${e.message}`);
   }
 }
 

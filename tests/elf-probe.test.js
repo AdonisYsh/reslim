@@ -278,12 +278,12 @@ test('elf-probe: retention stays bounded on a 512 MiB binary, table first or las
 });
 
 // Real `strip` saving for fixture c's binary: stripSavedBytes in
-// fixtures.sh's c/strip.json (fixtures.sh, measured with GNU strip in
+// fixtures/build-fixtures.sh's c/strip.json (fixtures/build-fixtures.sh, measured with GNU strip in
 // diet-fixture/a). Kept here until c has an expected.json.
 const C_BINARY = 'usr/local/bin/hello-api';
 const C_STRIP_SAVED = 3121212;
 
-/** CONTRACTS §2.8: the strippable-bytes range of one ELF file. */
+/** The strippable-bytes range of one ELF file. */
 function stripRange(elf, fileSize) {
   const sections = elf.sections.map((s, i) => ({ ...s, i }));
   const linked = new Set(sections.filter((s) => s.type === 2).map((s) => s.link));
@@ -310,7 +310,7 @@ test('elf-probe fixture c: the Go binary resolves and its strip range holds the 
   assert.ok(range.bytes <= C_STRIP_SAVED && C_STRIP_SAVED <= range.bytesMax);
 });
 
-test('elf-probe fixtures: 102 real strip results all lie inside the §2.8 range', async () => {
+test('elf-probe fixtures: 102 real strip results all lie inside the strip range', async () => {
   let checked = 0;
   for (const name of ['a', 'c', 'd']) {
     const index = await loadIndexDump(name);

@@ -1,4 +1,4 @@
-// junk (CONTRACTS §2.8, §6 step 11; JUNK-RULES.md).
+// junk: build junk found in the final filesystem.
 //
 // Synthetic cases cover every table row, the never-junk list, the category
 // order, the package rows and the recommends-only closure. Fixture checks use
@@ -143,7 +143,7 @@ const elfWith = (type, sections, extra = {}) => ({
 const UNSTRIPPED = [section('', 0, 0, 0), section('.text', 1, 6, 1000), section('.bss', 8, 3, 4096),
   section('.symtab', 2, 0, 500, 4), section('.strtab', 3, 0, 300), section('.shstrtab', 3, 0, 40)];
 
-test('junk: stripRange is the CONTRACTS §2.8 range', () => {
+test('junk: stripRange is the strip range', () => {
   // symbols 500 + 300; rewrite 40 + 6 × 64; allocated .text only (NOBITS never counts).
   assert.deepEqual(stripRange(elfWith(2, UNSTRIPPED), 2000), { bytes: 800 - (40 + 6 * 64), bytesMax: 1000 });
   assert.deepEqual(stripRange({ ...elfWith(3, UNSTRIPPED), class: 32 }, 2000), { bytes: 800 - (40 + 6 * 40), bytesMax: 1000 });

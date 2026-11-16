@@ -1,25 +1,24 @@
 // attribute.js — every stored byte of every layer gets an owner, with an honest
-// confidence (CONTRACTS §2.7, ATTRIBUTION-SPEC.md; the spec wins where it is
-// stricter). Pure and synchronous.
+// confidence. Pure and synchronous.
 //
 // Per layer, passes in this order; an entry claimed by one pass is not a
-// candidate for a later one (§5):
+// candidate for a later one:
 //   1. package database (`Package.allFiles`)             certain
-//   2. maintainer-script outputs (§4.5), every layer     probable, owner the package
+//   2. maintainer-script outputs, every layer     probable, owner the package
 //   3. COPY/ADD layers: every remaining byte (copy-dest)  probable
-//   4. RUN write targets named in the command text (§4.3) probable; weak after a tiebreak (§6)
-//   5. RUN program side-effect directories (§4.4)        probable
-//   6. the rest: unattributedBytes + unattributedTop (§7)
+//   4. RUN write targets named in the command text probable; weak after a tiebreak
+//   5. RUN program side-effect directories        probable
+//   6. the rest: unattributedBytes + unattributedTop
 // Passes 3–5 need a Dockerfile line: an aligned or partial alignment whose pair
 // for the layer is normalized or positional. `created_by` is never read.
 //
-// Command labels on package groups (§3.3, §3.4): the apt history log first
+// Command labels on package groups: the apt history log first
 // (`apt-history`), then order and the Depends graph (`order`), only for a RUN
 // whose splitter produced commands. Heuristic groups carry the command whose
 // text matched (`path-match`); a RUN whose `commands` is null has no labels.
 //
 // File timestamps are read in one place only: two different commands claimed
-// one entry in pass 4 (§6).
+// one entry in pass 4.
 
 import { historyBuildArgs } from './command-text.js';
 import { lineageInstructions } from './align.js';
@@ -35,7 +34,7 @@ const RULE_ORDER = ['copy-dest', 'tar-extract', 'unpack', 'output-flag', 'cp-mv-
 const RULE_POS = Object.fromEntries(RULE_ORDER.map((r, i) => [r, i]));
 const CONFIDENCE_RANK = { certain: 0, probable: 1, weak: 2 };
 
-// §4.4, table order.
+// Program side-effect directories, table order.
 const PROGRAM_CACHE_ROWS = [
   [['apt-get', 'apt', 'aptitude', 'apt-cache', 'dpkg', 'dpkg-reconfigure'],
     ['var/lib/apt/**', 'var/cache/apt/**', 'var/lib/dpkg/**', 'var/cache/debconf/**', 'var/log/apt/**', 'var/log/dpkg.log',
@@ -60,7 +59,7 @@ for (const [programs, patterns] of PROGRAM_CACHE_ROWS) {
   for (const p of programs) if (!PROGRAM_CACHE.has(p)) PROGRAM_CACHE.set(p, { match, order: PROGRAM_CACHE.size });
 }
 
-// §4.5, table order (the sibling rule follows).
+// Maintainer-script outputs, table order (the sibling rule follows).
 const POSTINST_ROWS = [
   { names: ['ca-certificates'], managers: ['dpkg', 'apk'], match: pathMatcher(['etc/ssl/certs/**']) },
   { names: ['libc-bin', 'musl'], managers: ['dpkg', 'apk'], match: pathMatcher(['etc/ld.so.cache', 'etc/ld-musl-*.path']) },
@@ -75,7 +74,7 @@ const POSTINST_ROWS = [
 const PYCACHE_SIBLING = /^(?:(.*)\/)?__pycache__\/([^/.]+)\.[^/]+\.pyc$/;
 const PY_COMPILED = /^(.*)\.py[co]$/;
 
-// §4.3 option tables.
+// Option tables.
 const TAR_SPEC = {
   short: 'fCbHKLNTVXgI',
   long: ['file', 'directory', 'exclude', 'exclude-from', 'files-from', 'transform', 'xform', 'use-compress-program',
@@ -274,7 +273,7 @@ function attributeLayer(env, layer, ins, instruction) {
   };
 }
 
-/** §7: the parent directory cut to its first three segments; '' for a root-level file. */
+/** The parent directory cut to its first three segments; '' for a root-level file. */
 export function dirKey(path) {
   const segs = path.split('/');
   segs.pop();
@@ -297,7 +296,7 @@ function push(map, key, value) {
 
 const pep503 = (name) => name.toLowerCase().replace(/[-_.]+/g, '-');
 
-// ---------------------------------------------------------------- §4.5
+// ---------------------------------------------------------------- maintainer-script outputs
 
 function postinstPass(env, L, entries, claimed, add) {
   const { files, pkgs } = env;
@@ -337,7 +336,7 @@ function postinstPass(env, L, entries, claimed, add) {
   }
 }
 
-// ---------------------------------------------------------------- §3.3, §3.4
+// ---------------------------------------------------------------- command labels
 
 function packageLabels(env, L, segs, present) {
   const { pkgs } = env;
@@ -347,7 +346,7 @@ function packageLabels(env, L, segs, present) {
     if (p.changedLayers.includes(L)) S.push(pi);
   });
 
-  // §3.3: the apt history log.
+  // The apt history log.
   const events = env.eventsByLayer.get(L) ?? [];
   if (events.length > 0) {
     const cmds = [];
@@ -377,7 +376,7 @@ function packageLabels(env, L, segs, present) {
     }
   }
 
-  // §3.4: order and the Depends graph.
+  // Order and the Depends graph.
   const installs = [];
   for (const s of segs) {
     for (const an of s.pipeline) {
@@ -437,7 +436,7 @@ function packageLabels(env, L, segs, present) {
   return labels;
 }
 
-// ---------------------------------------------------------------- §4.1 lineage state
+// ---------------------------------------------------------------- lineage state
 
 function lineageStates(index, model, alignment) {
   const states = new Map();
@@ -548,7 +547,7 @@ function argPairs(ins) {
   });
 }
 
-/** §4.1 resolve(): an expanded word → { path, dirIntent } or null. */
+/** resolve(): an expanded word → { path, dirIntent } or null. */
 function resolvePath(text, cwd) {
   if (text === '' || text === '-') return null;
   const dirIntent = text.length > 1 && text.endsWith('/');
@@ -663,7 +662,7 @@ function targetPass(files, entries, claimed, segs, state, add) {
   }
 }
 
-/** §4.3 rules for one analyzed pipeline segment. */
+/** Rules for one analyzed pipeline segment. */
 function collect(an, ctx) {
   const { lookup, push: claim } = ctx;
   const prog = an.program?.text ?? null;

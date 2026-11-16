@@ -1,0 +1,7 @@
+{
+  "summary": "a 50 MB build tree is created in one layer and rm -rf'd in a later one, so it still ships",
+  "safe": [
+    "merge-create-delete"
+  ],
+  "minSavingsBytes": 45000000
+}

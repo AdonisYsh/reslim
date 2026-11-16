@@ -1,0 +1,12 @@
+{
+  "summary": "full git clone leaves the history in /app/.git; git and apt lists stay too; pip cache kept",
+  "safe": [
+    "clean-apt-same-run",
+    "pip-no-cache-dir"
+  ],
+  "any": [
+    "dockerignore-git",
+    "no-install-recommends"
+  ],
+  "minSavingsBytes": 40000000
+}

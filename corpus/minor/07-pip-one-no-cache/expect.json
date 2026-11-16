@@ -1,0 +1,13 @@
+{
+  "summary": "requirements installed with --no-cache-dir but a later pip install gunicorn leaves the pip cache",
+  "safe": [
+    "pip-no-cache-dir"
+  ],
+  "absent": [
+    "base-swap-slim",
+    "base-swap-distroless",
+    "multi-stage-split"
+  ],
+  "minSavingsBytes": 200000,
+  "maxSavingsBytes": 10000000
+}

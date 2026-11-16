@@ -1,0 +1,9 @@
+{
+  "summary": "COPY . . before npm install busts the dependency cache, dev deps and npm cache shipped",
+  "any": [
+    "reorder-instructions",
+    "remove-dev-deps",
+    "cache-mount"
+  ],
+  "minSavingsBytes": 30000000
+}

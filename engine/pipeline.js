@@ -1,5 +1,4 @@
-// pipeline.js — the one entry point that chains every engine module (CONTRACTS §1,
-// "Pipeline run order").
+// pipeline.js — the one entry point that chains every engine module.
 //
 // It returns the `AnalysisResult` below: the accumulated `AnalysisContext` plus
 // the warnings and the `ReportMeta` fields; engine/report.js turns it into the
@@ -86,14 +85,14 @@ const ENGINE_VERSION = '0.1.0';
  * @param {AnalyzeRequest} input
  * @returns {Promise<AnalysisResult>}
  * @throws {EngineError} NO_INPUT when neither `source` nor `historyJson` is given; the
- *         reader, history-json and base-inspect errors (§7) from their stages
+ *         reader, history-json and base-inspect errors from their stages
  */
 export async function analyze(input) {
   const { source, historyJson, dockerfile, baseInspect, baseHistoryCount, options, onProgress, signal } = input ?? {};
   signal?.throwIfAborted();
   let index;
   if (source != null) {
-    // The pipeline's onCapture hook discards (CONTRACTS); only the index's retained copies matter.
+    // The pipeline's onCapture hook discards; only the index's retained copies matter.
     index = await indexImage(source, options, { onProgress, onCapture() {} });
   } else if (historyJson != null) {
     index = parseHistoryJson(historyJson);

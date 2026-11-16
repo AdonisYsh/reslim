@@ -1,7 +1,6 @@
-// resolve-fs + waste (CONTRACTS §2.4, §2.5, §6 step 8; WASTE-SPEC.md).
+// resolve-fs + waste.
 //
-// The §7 test vectors are read from WASTE-SPEC.md itself, so the spec stays
-// the only copy. Fixture tests use the committed index dumps (no hashes).
+// The test vectors are read from tests/vectors/waste.json. Fixture tests use the committed index dumps (no hashes).
 
 import { test, assert } from './runner.js';
 import { FIXTURE_NAMES, loadExpected, loadIndexDump, readText } from './env.js';
@@ -17,20 +16,16 @@ const PROOF_RANK = { 'n/a': 0, hash: 1, unproven: 2 };
 
 // ---- helpers
 
-/** The JSON block of WASTE-SPEC.md §7. */
+/** The test vectors. */
 async function loadVectors() {
-  const md = await readText('WASTE-SPEC.md');
-  assert.ok(md, 'WASTE-SPEC.md is readable');
-  const section = md.slice(md.indexOf('## 7. Test vectors'));
-  const open = section.indexOf('```json');
-  const close = section.indexOf('```', open + 7);
-  assert.ok(open >= 0 && close > open, 'WASTE-SPEC.md §7 has a ```json block');
-  return JSON.parse(section.slice(open + 7, close));
+  const text = await readText('tests/vectors/waste.json');
+  assert.ok(text, 'tests/vectors/waste.json is readable');
+  return JSON.parse(text);
 }
 
 const COLUMN_DEFAULTS = [420, 0, 0, 0, null, null];
 
-/** §7 shorthand → ImageIndex (only the fields the shorthand defines). */
+/** Vector shorthand → ImageIndex (only the fields the shorthand defines). */
 function vectorIndex(v) {
   const ordinals = new Map();
   const files = v.files.map((row) => {
@@ -64,7 +59,7 @@ function alignmentFor(base, status = 'no-dockerfile', pairs = []) {
 const tuple = (f) => [f.kind, f.proof, f.bytes, f.storedIn, f.hiddenBy, f.scope, f.files, f.directory];
 
 /**
- * Invariants of WASTE-SPEC §1, §2 and §4 that hold on every input.
+ * Invariants that hold on every input.
  * Returns Σ finding bytes.
  */
 function checkInvariants(index, fs, findings, label) {
@@ -117,7 +112,7 @@ function checkInvariants(index, fs, findings, label) {
     }
   }
 
-  // Identity (WASTE-SPEC §2).
+  // Identity.
   const contentBytes = index.layers.reduce((s, l) => s + l.contentBytes, 0);
   const wasteBytes = findings.reduce((s, f) => s + f.bytes, 0);
   assert.equal(fs.visibleBytes + wasteBytes, contentBytes, `${label}: Σ contentBytes = visibleBytes + Σ finding.bytes`);
@@ -150,7 +145,7 @@ function deepFreeze(o) {
   return o;
 }
 
-// ---- WASTE-SPEC §7 vectors
+// ---- test vectors
 
 let vectors = [];
 let vectorError = null;
@@ -160,7 +155,7 @@ try {
   vectorError = e;
 }
 
-test('waste: WASTE-SPEC.md §7 holds the 23 vectors this file was written against', () => {
+test('waste: tests/vectors/waste.json holds the 23 vectors this file was written against', () => {
   if (vectorError) throw vectorError;
   assert.ok(vectors.length >= 23, `found ${vectors.length} vectors`);
   const names = vectors.map((v) => v.name.split(' ')[0]);
@@ -192,8 +187,7 @@ for (const v of vectors) {
 }
 
 // Complete hidden lists [file, by, hider, hiddenInLayer] for every vector,
-// worked out by hand from WASTE-SPEC §1 (the spec lists them only where it
-// matters), plus the visible map.
+// worked out by hand, plus the visible map.
 const FULL_HIDDEN = {
   V1: [[[0, 'whiteout', 2, 1], [1, 'whiteout', 3, 1]], []],
   V2: [[[0, 'whiteout', 4, 1], [1, 'whiteout', 4, 1], [2, 'whiteout', 4, 1], [3, 'whiteout', 4, 1]], []],
@@ -220,7 +214,7 @@ const FULL_HIDDEN = {
   V23: [[[0, 'type-change', 1, 1], [2, 'whiteout', 3, 2]], [['p', 1]]],
 };
 
-test('resolve-fs: complete hidden lists and visible maps of every §7 vector', () => {
+test('resolve-fs: complete hidden lists and visible maps of every vector', () => {
   for (const v of vectors) {
     const id = v.name.split(' ')[0];
     if (!FULL_HIDDEN[id]) continue;
@@ -240,7 +234,7 @@ test('resolve-fs: hard-link groups of V10/V11 and none elsewhere', () => {
   }
 });
 
-// ---- synthetic cases beyond §7
+// ---- synthetic cases beyond the vectors
 
 /** rows: [layer, path, type, size?, {mode, uid, gid, mtime, linkTarget, hash}?] */
 function makeIndex(layerCount, rows) {

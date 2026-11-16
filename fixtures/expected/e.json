@@ -15,8 +15,8 @@
   ],
   "mustNotRecommend": [
     "clean-apt-same-run",
-    "base-swap-alpine",
-    "merge-create-delete"
+    "merge-create-delete",
+    "base-swap-slim"
   ],
   "safeBytes": 3045116
 }

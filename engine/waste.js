@@ -1,8 +1,7 @@
 // waste.js — ImageIndex + ResolvedFs (+ Alignment) → WasteFinding[]; hash candidates
-// (CONTRACTS §2.5, WASTE-SPEC.md §2–§4; WASTE-SPEC wins where it is stricter).
 //
 // Members are the hidden entries of type `file` or `hardlink`. Each member
-// gets a kind and proof from how it was hidden (WASTE-SPEC §3):
+// gets a kind and proof from how it was hidden:
 //   whiteout                 → deleted / n/a
 //   opaque                   → opaque / n/a
 //   parent-hidden, type-change → overwritten / n/a
@@ -19,7 +18,7 @@
 // starts with 'sha256c4p1:'. Only the prefix and string equality are used; any
 // other value counts as no usable hash, like null.
 //
-// Bytes (WASTE-SPEC §2): a member outside every hard-link group contributes
+// Bytes: a member outside every hard-link group contributes
 // its size (0 for a hardlink). A group's bytes (its target's size) go to one
 // member only, and only when every member is hidden: the member hidden last
 // (greatest hiddenInLayer, tie → greatest entry index). Every other member
@@ -189,7 +188,7 @@ function lastHidden(members, hiddenOf) {
   return best;
 }
 
-/** layer → Instruction index, or null (WASTE-SPEC §4). */
+/** layer → Instruction index, or null. */
 function instructionLookup(alignment) {
   const byLayer = new Map();
   if (alignment && alignment.status !== 'mismatch' && alignment.status !== 'no-dockerfile') {

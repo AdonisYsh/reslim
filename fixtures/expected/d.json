@@ -1,0 +1,44 @@
+{
+  "alignmentStatus": "aligned",
+  "baseHistoryCount": 9,
+  "baseLayerCount": 4,
+  "baseBoundaryMethod": "diff-id-prefix",
+  "builder": "buildkit",
+  "checks": {
+    "attribution": {
+      "pipLayer6": {
+        "certainBytes": 81830566,
+        "programCacheBytes": 23757374,
+        "pipCacheDirBytes": 19441374
+      },
+      "copyDest": {
+        "5": {
+          "evidence": "COPY requirements.txt .",
+          "bytes": 227
+        },
+        "7": {
+          "evidence": "COPY . .",
+          "bytes": 1256
+        }
+      }
+    },
+    "junk": {
+      "pipCacheLayer6Bytes": 19441374,
+      "pycacheLayer6Bytes": 24716314
+    }
+  },
+  "mustRecommend": [
+    "pip-no-cache-dir",
+    "remove-pycache",
+    "base-swap-alpine"
+  ],
+  "mustNotRecommend": [
+    "clean-apt-same-run",
+    "reorder-instructions",
+    "multi-stage-split",
+    "remove-compilers",
+    "no-install-recommends",
+    "merge-create-delete"
+  ],
+  "safeBytes": 19441374
+}

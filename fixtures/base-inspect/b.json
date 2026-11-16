@@ -1,0 +1,54 @@
+[
+    {
+        "Id": "sha256:db3ae80f5d8df06e04dabdf7b44cbf008d32de168205fa0294444aabbc08c590",
+        "RepoTags": [
+            "node:24.21.0-trixie-slim"
+        ],
+        "RepoDigests": [
+            "node@sha256:db3ae80f5d8df06e04dabdf7b44cbf008d32de168205fa0294444aabbc08c590"
+        ],
+        "Comment": "buildkit.dockerfile.v0",
+        "Created": "2026-09-09T18:47:50.923369118Z",
+        "Config": {
+            "Env": [
+                "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                "NODE_VERSION=24.21.0",
+                "YARN_VERSION=1.22.22"
+            ],
+            "Entrypoint": [
+                "docker-entrypoint.sh"
+            ],
+            "Cmd": [
+                "node"
+            ]
+        },
+        "Architecture": "amd64",
+        "Os": "linux",
+        "Size": 85390384,
+        "RootFS": {
+            "Type": "layers",
+            "Layers": [
+                "sha256:411a86676185cb54d695a805b238194a64e9b77e0c723f3802fbb87d333ea0b3",
+                "sha256:16cbed810e6050583fbf9b58c88088610791019495a8dad5a34e3710cdf3280f",
+                "sha256:55e3bc65bf312534696432ee1a503d9bcfa6a507cdb6545e57d0f1c62ef08caf",
+                "sha256:57ce2dcd45ab584a5fcc8cd668a7b460d385801f73bbdef769cbcbd2d075947d",
+                "sha256:de0ffd5fef90dd6e1bafccb1c863ab9a31e431f96a858ffad162bc44f32c1da0"
+            ]
+        },
+        "Metadata": {
+            "LastTagTime": "2026-09-16T12:06:38.761860439Z"
+        },
+        "Descriptor": {
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "digest": "sha256:db3ae80f5d8df06e04dabdf7b44cbf008d32de168205fa0294444aabbc08c590",
+            "size": 3911
+        },
+        "Identity": {
+            "Pull": [
+                {
+                    "Repository": "docker.io/library/node"
+                }
+            ]
+        }
+    }
+]

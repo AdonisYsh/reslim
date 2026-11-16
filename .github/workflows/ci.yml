@@ -1,0 +1,53 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Nothing here needs more than to read the repository. Third-party actions are
+# pinned to a commit; the tool itself has no dependencies to install.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: ${{ matrix.node }}
+      - run: node tests/node.js
+      - run: node tools/check-types.mjs
+
+  action:
+    # The action on the tool's own image, as a user would run it.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - run: docker build --tag reslim:ci .
+      - id: diet
+        uses: ./
+        with:
+          image: reslim:ci
+          dockerfile: Dockerfile
+          max-size: 500MB
+      - run: test -s "$REPORT" && test "$SIZE" -gt 0
+        env:
+          REPORT: ${{ steps.diet.outputs.json }}
+          SIZE: ${{ steps.diet.outputs.size }}

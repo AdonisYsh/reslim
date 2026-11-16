@@ -1,0 +1,310 @@
+// report.js — the JSON-safe Report of one analysis (CONTRACTS §2.10), built from
+// the pipeline's AnalysisResult. Pure and synchronous.
+//
+//   buildReport(result, { ignore, now }) → { report, ops }
+//
+// `ops` (recommendation id → edit operations) is for engine/dockerfile-edit.js and is not
+// part of the report. The report holds no Map, typed array or FileEntry index:
+// file lists become `{ count, paths }` with the first PATH_CAP paths.
+//
+// Sizes. `contentBytes` is the sum of the regular files' sizes over all layers
+// (what the layers hold uncompressed); `visibleBytes` what the final filesystem
+// shows; their difference is `wasteBytes`, bytes shipped but hidden by a later
+// layer. `compressedBytes` is the sum of the stored layer blobs when every
+// non-empty layer in the archive is compressed (what a registry transfers),
+// else null. All predictions are uncompressed bytes.
+//
+// Secrets. A history entry records the values of the build arguments in scope
+// (`RUN |1 TOKEN=… /bin/sh -c …`) and the expanded values of ENV, ARG and
+// LABEL. The report goes into CI logs and pull request comments, so
+// `redactCreatedBy` replaces every build-argument value, and the value of any
+// ENV/ARG/LABEL key that looks like a credential, with `***`.
+
+import { RULE_ORDER, fmt, runRules } from './rules.js';
+
+export const REPORT_SCHEMA_VERSION = 1;
+const PATH_CAP = 20;
+const OWNER_CAP = 8;
+const TEXT_CAP = 2000;
+const sum = (xs) => xs.reduce((s, x) => s + x, 0);
+
+function filesOf(index, files) {
+  return { count: files.length, paths: files.slice(0, PATH_CAP).map((i) => `/${index.files[i].path}`) };
+}
+
+const SECRET_KEY = /pass(?:word|wd|phrase)?|secret|token|credential|api[-_.]?key|private[-_.]?key|access[-_.]?key|auth|cookie|session|signature|dsn|npmrc|netrc|pypirc/i;
+const SHELL_WORD = /^(?:\/[^\s=]*|[A-Za-z]:\\[^\s=]*|cmd|powershell|pwsh)$/;
+const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_.-]*=/;
+const cap = (text) => (text.length > TEXT_CAP ? `${text.slice(0, TEXT_CAP)}…` : text);
+
+/**
+ * A history entry's `created_by` with the values of build arguments, and of
+ * credential-looking ENV/ARG/LABEL keys, replaced by `***`.
+ * @param {string|null} createdBy
+ * @returns {string|null}
+ */
+export function redactCreatedBy(createdBy) {
+  if (typeof createdBy !== 'string') return null;
+  const text = cap(createdBy);
+  const args = /^(RUN )?\|(\d+) /.exec(text);
+  if (args) {
+    // `|N K=V … shell -c command`: values may hold spaces, so everything up to
+    // the shell word is the arguments. No shell word found: nothing after is shown.
+    const words = text.slice(args[0].length).split(' ');
+    const names = [];
+    let at = 0;
+    while (at < words.length && !(SHELL_WORD.test(words[at]) && names.length >= Number(args[2]))) {
+      if (ASSIGNMENT.test(words[at])) names.push(words[at].slice(0, words[at].indexOf('=')));
+      at++;
+    }
+    const shown = names.slice(0, 50).map((n) => `${n}=***`).join(' ');
+    const rest = at < words.length ? ` ${words.slice(at).join(' ')}` : ' [command hidden: it could not be told apart from the build arguments]';
+    return `${args[1] ?? ''}|${args[2]}${shown ? ` ${shown}` : ''}${rest}`;
+  }
+  const kv = /^(?:\/bin\/sh -c #\(nop\) +)?(ENV|ARG|LABEL) /.exec(text);
+  if (kv) {
+    const words = text.slice(kv[0].length).split(' ');
+    // The legacy `ENV KEY value` form has no `=`: the first word is the key.
+    if (!ASSIGNMENT.test(words[0])) return SECRET_KEY.test(words[0]) ? `${kv[0]}${words[0]} ***` : text;
+    const out = [];
+    let hiding = false;
+    for (const word of words) {
+      if (ASSIGNMENT.test(word)) {
+        const key = word.slice(0, word.indexOf('='));
+        hiding = SECRET_KEY.test(key);
+        out.push(hiding ? `${key}=***` : word);
+      } else if (!hiding) out.push(word); // the rest of a hidden value that holds spaces is dropped
+    }
+    return kv[0] + out.join(' ');
+  }
+  return text;
+}
+
+function bucket(index, layers) {
+  return {
+    contentBytes: sum(layers.map((l) => l.contentBytes)),
+    tarBytes: sum(layers.map((l) => l.tarBytes)),
+    layerCount: layers.length,
+    fileCount: sum(layers.map((l) => l.fileEnd - l.fileStart)),
+  };
+}
+
+/** Largest directories of one layer, at most `depth` segments deep. */
+function topDirs(index, layer, depth = 3, limit = 5) {
+  const dirs = new Map();
+  for (let i = layer.fileStart; i < layer.fileEnd; i++) {
+    const e = index.files[i];
+    if (e.type !== 'file' || e.size === 0) continue;
+    const parts = e.path.split('/');
+    const dir = parts.slice(0, Math.min(depth, parts.length - 1)).join('/');
+    dirs.set(dir, (dirs.get(dir) ?? 0) + e.size);
+  }
+  return [...dirs].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)).slice(0, limit)
+    .map(([path, bytes]) => ({ path: `/${path}`, bytes }));
+}
+
+function headline(recommendations, totals) {
+  const counted = recommendations.filter((r) => r.countsTowardTotal);
+  const exact = (tier) => sum(counted.filter((r) => r.tier === tier && r.prediction.kind === 'exact').map((r) => r.prediction.bytes));
+  const ranges = counted.filter((r) => r.tier === 2 && r.prediction.kind === 'range');
+  const safeBytes = exact(1);
+  const reviewExactBytes = exact(2);
+  const reviewRange = { min: sum(ranges.map((r) => r.prediction.min)), max: sum(ranges.map((r) => r.prediction.max)) };
+  const structuralCount = recommendations.filter((r) => r.tier === 3).length;
+  const share = totals.contentBytes > 0 ? (100 * safeBytes) / totals.contentBytes : 0;
+  const reviewMin = reviewExactBytes + reviewRange.min;
+  const reviewMax = reviewExactBytes + reviewRange.max;
+  const parts = [];
+  if (safeBytes > 0) parts.push(`${fmt(safeBytes)} (${share.toFixed(1)}%) can be removed with no change in behaviour.`);
+  else parts.push('No risk-free saving was found.');
+  if (reviewMax > 0) {
+    parts.push(`A further ${reviewMin === reviewMax ? fmt(reviewMin) : `${fmt(reviewMin)} to ${fmt(reviewMax)}`} is possible with trade-offs to review.`);
+  }
+  if (structuralCount > 0) parts.push(`${structuralCount} structural ${structuralCount === 1 ? 'idea needs' : 'ideas need'} your own testing.`);
+  return {
+    safeBytes,
+    safeShare: Number(share.toFixed(2)),
+    reviewExactBytes,
+    reviewRange,
+    structuralCount,
+    // CONTRACTS names, kept for consumers of the original shape.
+    tier1Bytes: safeBytes,
+    tier2ExactBytes: reviewExactBytes,
+    tier2Range: reviewRange,
+    tier3Count: structuralCount,
+    text: parts.join(' '),
+  };
+}
+
+/**
+ * Where each layer's stored bytes come from, by the Dockerfile line that wrote
+ * the layer: the largest owners (a package, or a path rule such as a cache
+ * directory) with the confidence of the label. Base layers are one row each.
+ */
+function lineAttribution(ctx, k) {
+  const { index, model, attribution, packages } = ctx;
+  const byId = new Map((packages?.packages ?? []).map((p) => [p.id, p]));
+  return (attribution?.layers ?? []).map((la) => {
+    const ins = la.instruction === null || !model ? null : model.instructions[la.instruction] ?? null;
+    const commands = ins !== null && Array.isArray(ins.commands) ? ins.commands : null;
+    const byConfidence = { certain: 0, probable: 0, weak: 0, none: la.unattributedBytes };
+    for (const g of la.groups) byConfidence[g.confidence] += g.bytes;
+    const groups = [...la.groups].sort((a, b) => b.bytes - a.bytes);
+    return {
+      layer: la.layer,
+      isBase: k === null ? null : la.layer < k,
+      line: ins === null ? null : ins.lineStart,
+      lineEnd: ins === null ? null : ins.lineEnd,
+      keyword: ins === null ? null : ins.keyword,
+      totalBytes: la.totalBytes,
+      unattributedBytes: la.unattributedBytes,
+      byConfidence,
+      ownerCount: groups.length,
+      owners: groups.slice(0, OWNER_CAP).map((g) => {
+        const pkg = g.owner.kind === 'package' ? byId.get(g.owner.packageId) ?? null : null;
+        return {
+          kind: g.owner.kind,
+          name: g.owner.kind === 'package' ? g.owner.packageId : g.owner.rule,
+          detail: g.owner.kind === 'package' ? pkg?.version ?? null : g.owner.evidence,
+          bytes: g.bytes,
+          fileCount: g.files.length,
+          confidence: g.confidence,
+          command: g.command === null || commands === null ? null : cap(commands[g.command]?.text ?? '') || null,
+        };
+      }),
+      unattributedTop: la.unattributedTop.slice(0, 5).map((d) => ({ path: `/${d.path}`, bytes: d.bytes })),
+    };
+  });
+}
+
+/**
+ * @param {import('./pipeline.js').AnalysisResult} result
+ * @param {{ ignore?: Iterable<string>, now?: Date, toolVersion?: string }} [options]
+ */
+export function buildReport(result, options = {}) {
+  const { mode, meta, ctx, warnings } = result;
+  const { index, alignment, fs, model } = ctx;
+  const { recommendations, ops, edited } = runRules(ctx, { ignore: options.ignore });
+
+  const pairOfLayer = new Map();
+  for (const p of alignment.pairs) if (p.layer !== null) pairOfLayer.set(p.layer, p);
+  const k = alignment.baseLayerCount;
+  const wastedHere = new Map();
+  for (const w of ctx.waste) wastedHere.set(w.storedIn, (wastedHere.get(w.storedIn) ?? 0) + w.bytes);
+
+  const compressedKnown = index.sourceKind === 'tar' && index.layers.length > 0
+    && index.layers.every((l) => l.compression !== 'none' || l.tarBytes <= 1024);
+  const layers = index.layers.map((l) => {
+    const pair = pairOfLayer.get(l.index) ?? null;
+    const ins = pair !== null && pair.instruction !== null && model ? model.instructions[pair.instruction] ?? null : null;
+    const h = l.history === null ? null : index.history[l.history] ?? null;
+    return {
+      layer: l.index,
+      isBase: k === null ? null : l.index < k,
+      contentBytes: l.contentBytes,
+      tarBytes: l.tarBytes,
+      compressedBytes: compressedKnown ? l.blobLength : null,
+      sizePrecision: l.sizePrecision,
+      wastedHere: wastedHere.get(l.index) ?? 0,
+      entryCount: l.fileEnd - l.fileStart,
+      createdBy: h === null ? null : redactCreatedBy(h.createdBy),
+      instruction: ins === null ? null : ins.index,
+      line: ins === null ? null : ins.lineStart,
+      lineEnd: ins === null ? null : ins.lineEnd,
+      keyword: ins === null ? null : ins.keyword,
+      alignConfidence: pair === null ? null : pair.confidence,
+      topDirs: topDirs(index, l),
+    };
+  });
+
+  const all = bucket(index, index.layers);
+  const wasteBytes = sum(ctx.waste.map((w) => w.bytes));
+  const totals = {
+    ...all,
+    compressedBytes: compressedKnown ? sum(index.layers.map((l) => l.blobLength)) : null,
+    // Set by the CLI when a compressed-size check runs on an archive of uncompressed layers.
+    compressedEstimateBytes: null,
+    visibleBytes: fs.visibleBytes,
+    wasteBytes,
+    boundaryKnown: k !== null,
+    base: k === null ? null : bucket(index, index.layers.slice(0, k)),
+    user: k === null ? null : bucket(index, index.layers.slice(k)),
+  };
+
+  const byScope = { user: 0, baseByUser: 0, base: 0 };
+  for (const w of ctx.waste) byScope[w.scope === 'base-by-user' ? 'baseByUser' : w.scope] += w.bytes;
+  const byCategory = {};
+  for (const j of ctx.junk) byCategory[j.category] = (byCategory[j.category] ?? 0) + j.bytes;
+
+  const largestFiles = [];
+  for (const [path, i] of fs.visible) {
+    const e = index.files[i];
+    if (e.type === 'file' && e.size >= 1e6) largestFiles.push({ path: `/${path}`, bytes: e.size, layer: e.layer });
+  }
+  largestFiles.sort((a, b) => b.bytes - a.bytes || (a.path < b.path ? -1 : 1));
+
+  const pkgs = ctx.packages?.packages ?? [];
+  const managers = {};
+  for (const p of pkgs) {
+    managers[p.manager] ??= { count: 0, bytes: 0 };
+    managers[p.manager].count++;
+    managers[p.manager].bytes += p.measuredBytes;
+  }
+
+  const sourceLines = model ? model.text.split('\n') : [];
+  const withOriginal = (rw) => (rw.file === 'Dockerfile'
+    ? { ...rw, original: sourceLines.slice(rw.lineStart - 1, rw.lineEnd).join('\n') } : rw);
+  const lineOf = (i) => (i === null || !model ? null : model.instructions[i]?.lineStart ?? null);
+  const report = {
+    schemaVersion: REPORT_SCHEMA_VERSION,
+    tool: { name: 'reslim', version: options.toolVersion ?? meta.engineVersion },
+    generatedAt: (options.now ?? new Date()).toISOString(),
+    meta,
+    mode,
+    lineAttribution: model !== null && (alignment.status === 'aligned' || alignment.status === 'partial'),
+    image: { id: index.imageId, tags: index.repoTags, architecture: index.architecture, os: index.os, layout: index.layout },
+    totals,
+    alignment: {
+      status: alignment.status,
+      builder: alignment.builder,
+      baseLayerCount: alignment.baseLayerCount,
+      baseBoundaryMethod: alignment.baseBoundaryMethod,
+      unmatchedInstructions: alignment.unmatchedInstructions,
+      editedLines: edited.map((i) => model.instructions[i].lineStart),
+    },
+    layers,
+    waste: {
+      total: wasteBytes,
+      byScope: k === null ? null : byScope,
+      findings: ctx.waste.map(({ files, ...w }) => ({
+        ...w,
+        storedLine: lineOf(w.storedInstruction),
+        hidingLine: lineOf(w.hidingInstruction),
+        directory: w.directory === null ? null : `/${w.directory}`,
+        files: filesOf(index, files),
+      })),
+    },
+    junk: {
+      total: sum(ctx.junk.map((j) => j.bytes)),
+      byCategory,
+      findings: ctx.junk.map(({ files, ...j }) => ({ ...j, line: lineOf(j.instruction), files: filesOf(index, files) })),
+    },
+    packages: {
+      managers,
+      largest: [...pkgs].sort((a, b) => b.measuredBytes - a.measuredBytes).slice(0, 25)
+        .map((p) => ({ id: p.id, manager: p.manager, name: p.name, version: p.version, bytes: p.measuredBytes, layer: p.firstLayer })),
+    },
+    attribution: lineAttribution(ctx, k),
+    largestFiles: largestFiles.slice(0, 15),
+    recommendations: recommendations.map((r) => ({
+      ...r,
+      rewrite: r.rewrite === null ? null : withOriginal(r.rewrite),
+      rewrites: r.rewrites.map(withOriginal),
+      lines: r.instructions.map((i) => model.instructions[i]).filter(Boolean).map((ins) => ({ start: ins.lineStart, end: ins.lineEnd })),
+    })),
+    headline: headline(recommendations, totals),
+    rules: RULE_ORDER,
+    warnings,
+  };
+  return { report, ops };
+}

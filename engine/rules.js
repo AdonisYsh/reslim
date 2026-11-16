@@ -1,0 +1,1279 @@
+// rules.js — turns the measured findings into recommendations (CONTRACTS §2.9,
+// RULES-CATALOGUE.md). Pure and synchronous.
+//
+//   runRules(ctx, { ignore }) → { recommendations, ops }
+//
+// `ops` maps a recommendation id to the edit operations behind its rewrite
+// (engine/dockerfile-edit.js), for `--fix`. Without an aligned Dockerfile no
+// rule fires: a recommendation always points at a line.
+//
+// Where this file is stricter than the catalogue, this file wins:
+//   - Tier 1 means "a verified mechanical rewrite that leaves the built
+//     filesystem and the run-time behaviour as they are, minus the claimed
+//     bytes". A catalogue tier-1 rule whose rewrite cannot be produced or
+//     verified here is reported in tier 2, with the reason in `evidence`.
+//   - clean-apt-same-run and clean-apk-cache give no rewrite when a later RUN
+//     installs packages without refreshing the index itself (it would fail).
+//   - cache-mount is tier 2 when the image's own CMD/ENTRYPOINT runs the tool
+//     that owns the cache, and uses `rm -rf` instead of a mount when the cache
+//     is not root-owned (a cache mount is created root-owned) or the build
+//     tool is not visible in the RUN.
+//   - merge-create-delete merges only RUNs that leave no shell state behind
+//     (`cd`, `export`, bare assignments, …) for the commands that follow.
+//   - copy-chown rewrites only when the chown layer holds nothing but copies
+//     of the COPY/ADD files; the recursive chown becomes a plain chown of the
+//     directory itself, which `COPY --chown` does not cover.
+//   - chown-before-run merges the chown into the RUN that creates the files
+//     when the two are adjacent (same commands, same order, one layer).
+//   - clean-apt-same-run, clean-apk-cache and pip-no-cache-dir fire on any RUN
+//     layer holding those files, whichever program wrote them.
+//   - dockerignore-git is tier 2: builds that read git metadata would change.
+//   - base-swap-distroless skips interpreters (node, python, java, …).
+//
+// Every recommendation also carries `level`: 'safe' (tier 1), 'review'
+// (tier 2) or 'structural' (tier 3), and `autoFix` (tier 1 with a rewrite).
+
+import { lineageInstructions, recordedShell, textMismatch } from './align.js';
+import { matchStrategy } from './command-text.js';
+import { editableRun, rewriteOf } from './dockerfile-edit.js';
+import { APT_PROGRAMS, hasOpt, installCommand, parseArgs, pipArgs, runSegments, tokenize } from './shell-words.js';
+
+export const RULE_ORDER = ['merge-create-delete', 'clean-apt-same-run', 'clean-apk-cache', 'pip-no-cache-dir',
+  'cache-mount', 'copy-chown', 'chown-before-run', 'dockerignore-git', 'no-install-recommends', 'remove-docs',
+  'strip-binaries', 'remove-dev-deps', 'remove-pycache', 'multi-stage-split', 'remove-compilers', 'base-swap-alpine',
+  'base-swap-distroless', 'reorder-instructions'];
+const RULE_POS = Object.fromEntries(RULE_ORDER.map((r, i) => [r, i]));
+const LEVELS = { 1: 'safe', 2: 'review', 3: 'structural' };
+
+/** Decimal units, as `docker images` prints them. */
+export function fmt(bytes) {
+  const a = Math.abs(bytes);
+  if (a < 1e3) return `${bytes} B`;
+  if (a < 1e6) return `${(bytes / 1e3).toFixed(1)} kB`;
+  if (a < 1e9) return `${(bytes / 1e6).toFixed(1)} MB`;
+  return `${(bytes / 1e9).toFixed(2)} GB`;
+}
+const sum = (xs) => xs.reduce((s, x) => s + x, 0);
+const lines = (ins) => (ins.lineStart === ins.lineEnd ? `line ${ins.lineStart}` : `lines ${ins.lineStart}–${ins.lineEnd}`);
+const quote = (path) => (/^[\w@%+=:,./*-]+$/.test(path) ? path : `'${path.replace(/'/g, `'\\''`)}'`);
+
+// Commands that leave state behind for the rest of a RUN.
+const STATEFUL = new Set(['cd', 'export', 'set', 'umask', 'pushd', 'popd', 'source', '.', 'alias', 'ulimit', 'trap',
+  'exec', 'exit', 'shopt', 'unset', 'read', 'eval']);
+const SHELLS = new Set(['sh', 'bash', 'dash', 'ash', 'zsh', 'busybox']);
+const INTERPRETERS = /^(?:node|nodejs|deno|bun|python[\d.]*|pypy[\d.]*|java|ruby|php[\d.]*|perl|dotnet|mono|lua[\d.]*|Rscript|erl|elixir|tini|dumb-init|gosu|su-exec)$/;
+
+// Longest first: the directory a cache lives in, as the path up to and including the marker.
+const CACHE_MARKERS = ['go/pkg/mod/cache/download', '.local/share/pnpm/store', '.gradle/wrapper/dists', '.cache/go-build',
+  '.cache/composer', '.cache/pypoetry', '.cargo/registry', '.composer/cache', '.gradle/caches', '.m2/repository',
+  '.cache/ccache', '.cache/yarn', '.cache/node', '.cache/pipx', '.yarn/cache', '.pnpm-store', '.cache/pip', '.cache/uv',
+  '.cargo/git', '.ccache', '.npm'];
+const CACHE_TOOLS = {
+  'npm-cache': ['npm', 'npx', 'node', 'corepack', 'yarn', 'pnpm'],
+  'build-cache': ['go', 'cargo', 'rustup', 'mvn', 'gradle', 'gradlew', 'composer', 'ccache', 'gcc', 'cc', 'g++', 'clang', 'make'],
+};
+const CACHE_RUNTIME_TOOLS = ['go', 'cargo', 'mvn', 'gradle', 'gradlew', 'composer'];
+const DOC_ROOTS = ['usr/local/share/locale', 'usr/local/share/doc', 'usr/local/share/info', 'usr/local/share/man',
+  'usr/share/doc-base', 'usr/share/gtk-doc', 'usr/share/lintian', 'usr/share/locale', 'usr/share/help', 'usr/share/info',
+  'usr/share/i18n', 'usr/share/doc', 'usr/share/man', 'usr/local/man'];
+const BUILD_WORDS = [['go', 'build'], ['go', 'install'], ['cargo', 'build'], ['cargo', 'install'], ['make'], ['cmake'],
+  ['ninja'], ['gcc'], ['cc'], ['g++'], ['c++'], ['clang'], ['clang++'], ['rustc'], ['javac'], ['mvn'], ['gradle'],
+  ['gradlew'], ['configure'], ['meson'], ['npm', 'run', 'build'], ['yarn', 'build'], ['pnpm', 'build'], ['tsc'],
+  ['webpack'], ['vite', 'build']];
+const ALPINE_FAMILIES = new Set(['python', 'node', 'golang', 'ruby', 'php', 'rust', 'haskell', 'elixir']);
+const MANIFESTS = [
+  { test: (p, sub, ic) => p === 'npm' && (sub === 'ci' || ((sub === 'install' || sub === 'i') && ic?.named.length === 0)), files: ['package.json', 'package-lock.json', 'npm-shrinkwrap.json'] },
+  { test: (p, sub, ic) => p === 'yarn' && (sub === undefined || sub === 'install') && (!ic || ic.named.length === 0), files: ['package.json', 'yarn.lock'] },
+  { test: (p, sub, ic) => p === 'pnpm' && (sub === 'install' || sub === 'i') && ic?.named.length === 0, files: ['package.json', 'pnpm-lock.yaml'] },
+  { test: (p, sub) => p === 'poetry' && sub === 'install', files: ['pyproject.toml', 'poetry.lock'] },
+  { test: (p, sub) => p === 'pipenv' && sub === 'install', files: ['Pipfile', 'Pipfile.lock'] },
+  { test: (p, sub) => (p === 'bundle' || p === 'bundler') && sub === 'install', files: ['Gemfile', 'Gemfile.lock'] },
+  { test: (p, sub, ic, words) => p === 'go' && sub === 'mod' && words[1] === 'download', files: ['go.mod', 'go.sum'] },
+  { test: (p, sub) => p === 'cargo' && sub === 'fetch', files: ['Cargo.toml', 'Cargo.lock'] },
+  { test: (p, sub) => p === 'composer' && sub === 'install', files: ['composer.json', 'composer.lock'] },
+];
+
+// ---------------------------------------------------------------- environment
+
+function makeEnv(ctx) {
+  const { index, model, alignment } = ctx;
+  const usable = model !== null && (alignment.status === 'aligned' || alignment.status === 'partial');
+  const targetByLayer = new Map();
+  const layerOf = new Map();
+  // Instructions whose text no longer says what the image history recorded: the line was
+  // edited after the build, so what was measured in its layer is not what it does now.
+  const stale = new Set();
+  if (usable) {
+    for (const p of alignment.pairs) {
+      if (p.instruction !== null && p.confidence === 'positional' && model.instructions[p.instruction]
+        && matchStrategy(model.instructions[p.instruction], index.history[p.history]?.createdBy ?? '') === 'text'
+        && textMismatch(model.instructions[p.instruction], index.history[p.history]?.createdBy ?? '') === 'edited') stale.add(p.instruction);
+      if (p.layer === null || p.instruction === null) continue;
+      if (p.confidence !== 'normalized' && p.confidence !== 'positional') continue;
+      const ins = model.instructions[p.instruction];
+      if (!ins) continue;
+      targetByLayer.set(p.layer, ins);
+      layerOf.set(ins.index, p.layer);
+    }
+  }
+  const finalStage = usable && alignment.finalStage !== null ? model.stages[alignment.finalStage] ?? null : null;
+  const lineage = finalStage ? lineageInstructions(model, finalStage) : [];
+  // RUNs recorded behind a shell that is not a POSIX one (a base image's PowerShell or cmd):
+  // their text is not shell syntax this file can edit. instruction index → the shell's name.
+  const foreign = new Map();
+  const shellName = (program) => String(program).split(/[\\/]/).pop().toLowerCase().replace(/\.exe$/, '');
+  if (usable) {
+    const base = alignment.baseShell ?? null;
+    if (base !== null && !SHELLS.has(shellName(base[0]))) {
+      for (const ins of lineage) {
+        if (ins.keyword === 'SHELL') break;
+        if (ins.keyword === 'RUN' && ins.form !== 'exec') foreign.set(ins.index, shellName(base[0]));
+      }
+    }
+    for (const p of alignment.pairs) {
+      const ins = p.instruction === null ? null : model.instructions[p.instruction];
+      if (!ins || ins.keyword !== 'RUN' || p.confidence !== 'positional') continue;
+      const program = recordedShell(ins, index.history[p.history]?.createdBy ?? '');
+      if (program !== null && !SHELLS.has(shellName(program))) foreign.set(ins.index, shellName(program));
+    }
+  }
+  const pos = new Map(lineage.map((ins, i) => [ins.index, i]));
+  const segCache = new Map();
+  const segments = (ins) => {
+    if (!segCache.has(ins.index)) segCache.set(ins.index, ins.keyword === 'RUN' ? runSegments(ins) : []);
+    return segCache.get(ins.index);
+  };
+  /** Every analyzed pipeline segment of a RUN, in order. */
+  const commands = (ins) => segments(ins).flatMap((s) => s.pipeline);
+  const programs = (ins) => commands(ins).map((an) => an.programName).filter((p) => p !== null);
+  const hasProgram = (ins, names) => programs(ins).some((p) => names.includes(p));
+  const junkIn = (layer, categories) => ctx.junk.filter((j) => j.layers[0] === layer && categories.includes(j.category));
+  const paths = (finding) => finding.files.map((f) => index.files[f].path);
+  const ctxJunkPartial = (layer) => ctx.junk.filter((j) => j.layers[0] === layer && j.category === 'debug-symbols' && j.partial);
+  return { ...ctx, usable, stale, foreign, targetByLayer, layerOf, finalStage, lineage, pos, segments, commands, programs, hasProgram, junkIn, paths, ctxJunkPartial };
+}
+
+const claim = (source, f) => ({ source, id: f.id, bytes: f.bytes });
+const exact = (claims) => ({ kind: 'exact', bytes: sum(claims.map((c) => c.bytes)) });
+
+/** RUN layers of the final image with their target instruction, in layer order. */
+function* runTargets(env) {
+  for (const [layer, ins] of [...env.targetByLayer].sort((a, b) => a[0] - b[0])) {
+    if (ins.keyword === 'RUN') yield [layer, ins];
+  }
+}
+
+/** A later RUN of the lineage that `test`s true, or null. */
+function laterRun(env, ins, test) {
+  const at = env.pos.get(ins.index);
+  if (at === undefined) return null;
+  for (let i = at + 1; i < env.lineage.length; i++) {
+    const other = env.lineage[i];
+    if (other.keyword === 'RUN' && test(other)) return other;
+  }
+  return null;
+}
+
+/** The cache directories holding these files, or null when one of them is in no known cache. */
+function cacheRoots(paths) {
+  const roots = new Set();
+  for (const p of paths) {
+    let root = null;
+    for (const marker of CACHE_MARKERS) {
+      const at = `/${p}`.indexOf(`/${marker}/`);
+      if (at >= 0) {
+        root = p.slice(0, at + marker.length);
+        break;
+      }
+    }
+    if (root === null) {
+      const m = /^((?:var\/)?tmp\/[^/]+)\//.exec(p);
+      if (m) root = m[1];
+    }
+    if (root === null) return null;
+    roots.add(root);
+  }
+  return [...roots].sort();
+}
+
+/** True when the image's own start command names one of these tools. */
+function runtimeUses(env, tools) {
+  const words = [...(env.index.config?.entrypoint ?? []), ...(env.index.config?.cmd ?? [])]
+    .flatMap((w) => String(w).split(/[\s;&|]+/)).map((w) => w.split('/').pop());
+  return words.find((w) => tools.includes(w)) ?? null;
+}
+
+const noState = (env, ins) => env.commands(ins).every((an) => an.programName !== null && !STATEFUL.has(an.programName)
+  && !(an.program === null && an.assignments.length > 0));
+
+/** Operations merging the lineage RUNs first..last, or the reason there are none. */
+function mergeOps(env, first, last) {
+  const from = env.pos.get(first.index);
+  const to = env.pos.get(last.index);
+  const span = env.lineage.slice(from, to + 1);
+  const other = span.find((ins) => ins.keyword !== 'RUN');
+  if (other) return { why: `a ${other.keyword} instruction sits between them (${lines(other)})` };
+  if (span.some((ins) => ins.stage !== first.stage)) return { why: 'the steps are in different build stages' };
+  const hard = span.find((ins) => !editableRun(env.model, ins) || Object.keys(ins.flags ?? {}).length > 0);
+  if (hard) return { why: `the RUN on ${lines(hard)} uses a form that is not merged mechanically` };
+  if (last.index - first.index !== span.length - 1) return { why: 'other instructions sit between them' };
+  const stateful = span.slice(0, -1).find((ins) => !noState(env, ins));
+  if (stateful) return { why: `the RUN on ${lines(stateful)} changes shell state (cd, export, …) that would leak into the next step` };
+  return { ops: [{ op: 'merge', from: first.index, to: last.index }] };
+}
+
+// ---------------------------------------------------------------- tier 1
+
+function mergeCreateDelete(env) {
+  const hits = env.waste.filter((w) => (w.kind === 'deleted' || w.kind === 'opaque') && w.scope === 'user'
+    && w.storedInstruction !== null && w.hidingInstruction !== null && w.storedInstruction !== w.hidingInstruction
+    && env.pos.has(w.storedInstruction) && env.pos.has(w.hidingInstruction)
+    && env.model.instructions[w.storedInstruction].keyword === 'RUN'
+    && env.model.instructions[w.hidingInstruction].keyword === 'RUN'
+    && env.pos.get(w.storedInstruction) < env.pos.get(w.hidingInstruction));
+  const intervals = [];
+  for (const w of hits.sort((a, b) => env.pos.get(a.storedInstruction) - env.pos.get(b.storedInstruction))) {
+    const a = env.pos.get(w.storedInstruction);
+    const b = env.pos.get(w.hidingInstruction);
+    const last = intervals[intervals.length - 1];
+    if (last && a <= last.to) {
+      last.to = Math.max(last.to, b);
+      last.findings.push(w);
+    } else intervals.push({ from: a, to: b, findings: [w] });
+  }
+  // One RUN stores only what it leaves behind: besides the deleted files, a merge also
+  // drops every file that one step of the span wrote and a later step of it replaced.
+  const inside = (iv, i) => env.pos.has(i) && env.pos.get(i) >= iv.from && env.pos.get(i) <= iv.to && env.model.instructions[i].keyword === 'RUN';
+  for (const iv of intervals) {
+    const deleted = new Set(iv.findings);
+    iv.replaced = env.waste.filter((w) => !deleted.has(w) && (w.kind === 'overwritten' || w.kind === 'modified-copy') && w.scope === 'user'
+      && w.storedInstruction !== null && w.hidingInstruction !== null && w.storedInstruction !== w.hidingInstruction
+      && inside(iv, w.storedInstruction) && inside(iv, w.hidingInstruction) && w.bytes > 0);
+  }
+  return intervals.map((iv) => {
+    const first = env.lineage[iv.from];
+    const last = env.lineage[iv.to];
+    const claims = [...iv.findings, ...iv.replaced].map((w) => claim('waste', w));
+    const merged = mergeOps(env, first, last);
+    return {
+      rule: 'merge-create-delete',
+      tier: 1,
+      title: `Merge the steps on lines ${first.lineStart}–${last.lineEnd} into one RUN so the files deleted on line ${last.lineStart} are never stored`,
+      instructions: env.lineage.slice(iv.from, iv.to + 1).map((i) => i.index),
+      layers: [...new Set([...iv.findings, ...iv.replaced].map((w) => w.storedIn))],
+      claims,
+      predict: exact,
+      cache: 'may-slow',
+      cacheReason: `lines ${first.lineStart}–${last.lineEnd} rebuild together whenever any of them changes`,
+      breakage: null,
+      evidence: [
+        ...iv.findings.map((w) => `${fmt(w.bytes)} stored by line ${env.model.instructions[w.storedInstruction].lineStart} `
+          + `${w.directory ? `under /${w.directory} ` : ''}is deleted by line ${env.model.instructions[w.hidingInstruction].lineStart} but still shipped in its layer.`),
+        ...iv.replaced.map((w) => `${fmt(w.bytes)} stored by line ${env.model.instructions[w.storedInstruction].lineStart} `
+          + `${w.directory ? `under /${w.directory} ` : ''}is written again by line ${env.model.instructions[w.hidingInstruction].lineStart}; one RUN stores only the last version.`),
+      ],
+      ops: merged.ops ?? null,
+      why: merged.why ?? null,
+    };
+  });
+}
+
+function cleanApt(env) {
+  const out = [];
+  for (const [layer, ins] of runTargets(env)) {
+    const found = env.junkIn(layer, ['apt-lists', 'apt-cache']);
+    if (found.length === 0) continue;
+    const listBytes = sum(found.filter((j) => j.category === 'apt-lists').map((j) => j.bytes));
+    const cacheBytes = sum(found.filter((j) => j.category === 'apt-cache').map((j) => j.bytes));
+    const ops = [];
+    if (cacheBytes > 0) ops.push({ op: 'append', ins: ins.index, command: 'apt-get clean' });
+    if (listBytes > 0) ops.push({ op: 'append', ins: ins.index, command: 'rm -rf /var/lib/apt/lists/*' });
+    const dependent = laterRun(env, ins, (other) => {
+      let updated = false;
+      for (const an of env.commands(other)) {
+        if (an.programName !== null && APT_PROGRAMS.has(an.programName)) {
+          if (parseArgs(an.args).operands[0]?.word.text === 'update') updated = true;
+          else if (installCommand(an) !== null && !updated) return true;
+        }
+      }
+      return false;
+    });
+    out.push({
+      rule: 'clean-apt-same-run',
+      tier: 1,
+      title: `Remove the apt package lists in the RUN that downloads them (${lines(ins)})`,
+      // The files are in this layer whoever ran apt (a wrapper script, `playwright install --with-deps`).
+      instructions: [ins.index],
+      layers: [layer],
+      claims: found.map((j) => claim('junk', j)),
+      predict: exact,
+      cache: 'none',
+      cacheReason: null,
+      breakage: null,
+      evidence: [
+        ...(listBytes > 0 ? [`${fmt(listBytes)} of package lists under /var/lib/apt/lists are stored in this layer.`] : []),
+        ...(cacheBytes > 0 ? [`${fmt(cacheBytes)} of downloaded packages under /var/cache/apt are stored in this layer.`] : []),
+        'The lists are only read by apt-get install; a later install must run apt-get update first.',
+        ...(env.alignment.builder === 'buildkit'
+          ? ['BuildKit can keep the lists between builds instead with --mount=type=cache,target=/var/lib/apt/lists.'] : []),
+      ],
+      ops: dependent ? null : ops,
+      why: dependent ? `the RUN on ${lines(dependent)} installs packages without running apt-get update itself and would fail` : null,
+    });
+  }
+  return out;
+}
+
+function cleanApk(env) {
+  const out = [];
+  for (const [layer, ins] of runTargets(env)) {
+    const found = env.junkIn(layer, ['apk-cache']);
+    if (found.length === 0) continue;
+    const dirs = [...new Set(found.flatMap((j) => env.paths(j)).map((p) => (p.startsWith('etc/apk/cache/') ? '/etc/apk/cache' : '/var/cache/apk')))].sort();
+    const dependent = laterRun(env, ins, (other) => {
+      let updated = false;
+      for (const an of env.commands(other)) {
+        if (an.programName !== 'apk') continue;
+        const parsed = parseArgs(an.args);
+        if (parsed.operands[0]?.word.text === 'update') updated = true;
+        const ic = installCommand(an);
+        if (ic !== null && !updated && !hasOpt(ic.parsed, 'no-cache', 'update-cache', 'U')) return true;
+      }
+      return false;
+    });
+    out.push({
+      rule: 'clean-apk-cache',
+      tier: 1,
+      title: `Remove the apk index cache in the RUN that downloads it (${lines(ins)})`,
+      instructions: [ins.index],
+      layers: [layer],
+      claims: found.map((j) => claim('junk', j)),
+      predict: exact,
+      cache: 'none',
+      cacheReason: null,
+      breakage: null,
+      evidence: [
+        `${fmt(sum(found.map((j) => j.bytes)))} of apk index files under ${dirs.join(' and ')} are stored in this layer.`,
+        'apk add --no-cache avoids writing the index at all; apk update writes it.',
+      ],
+      ops: dependent ? null : [{ op: 'append', ins: ins.index, command: `rm -rf ${dirs.map((d) => `${d}/*`).join(' ')}` }],
+      why: dependent ? `the RUN on ${lines(dependent)} runs apk add without --no-cache or apk update and would fail` : null,
+    });
+  }
+  return out;
+}
+
+const PIP_INSTALL = /((?:^|[\s;&|(])(?:pip[\d.]*|python[\d.]*[ \t]+-m[ \t]+pip)[ \t]+install)(?=[ \t\\]|$)/g;
+
+function pipNoCache(env) {
+  const out = [];
+  for (const [layer, ins] of runTargets(env)) {
+    const found = env.junkIn(layer, ['pip-cache']);
+    if (found.length === 0) continue;
+    const paths = found.flatMap((j) => env.paths(j));
+    const roots = cacheRoots(paths);
+    const options = [];
+    if (paths.every((p) => `/${p}`.includes('/.cache/pip/'))) {
+      options.push([{
+        op: 'sub', ins: ins.index, pattern: PIP_INSTALL, with: '$1 --no-cache-dir',
+        check: (next) => {
+          const installs = runSegments(next).flatMap((s) => s.pipeline).filter((an) => pipArgs(an) !== null)
+            .map((an) => installCommand(an)).filter((ic) => ic !== null);
+          return installs.length > 0 && installs.every((ic) => hasOpt(ic.parsed, 'no-cache-dir'));
+        },
+      }]);
+    }
+    if (roots !== null) options.push([{ op: 'append', ins: ins.index, command: `rm -rf ${roots.map((r) => quote(`/${r}`)).join(' ')}` }]);
+    out.push({
+      rule: 'pip-no-cache-dir',
+      tier: 1,
+      title: `Keep pip's download cache out of the layer (${lines(ins)})`,
+      instructions: [ins.index],
+      layers: [layer],
+      claims: found.map((j) => claim('junk', j)),
+      predict: exact,
+      cache: 'none',
+      cacheReason: null,
+      breakage: null,
+      evidence: [
+        `${fmt(sum(found.map((j) => j.bytes)))} of downloaded and built wheels${roots ? ` under ${roots.map((r) => `/${r}`).join(', ')}` : ''} are stored in this layer.`,
+        'The cache is only read by a later pip install, which downloads again without it.',
+      ],
+      options,
+      why: 'the cache directory could not be derived from the files',
+    });
+  }
+  return out;
+}
+
+function cacheMount(env) {
+  const out = [];
+  for (const [layer, ins] of runTargets(env)) {
+    const found = env.junkIn(layer, ['npm-cache', 'build-cache']);
+    if (found.length === 0) continue;
+    const files = found.flatMap((j) => j.files);
+    const roots = cacheRoots(files.map((f) => env.index.files[f].path));
+    const tools = [...new Set(found.flatMap((j) => CACHE_TOOLS[j.category]))];
+    const mountable = env.alignment.builder === 'buildkit' && env.hasProgram(ins, tools)
+      && files.every((f) => env.index.files[f].uid === 0) && roots !== null && roots.every((r) => /^[\w./-]+$/.test(r));
+    let ops = null;
+    if (roots !== null) {
+      ops = mountable
+        ? roots.map((r) => ({ op: 'mount', ins: ins.index, value: `type=cache,target=/${r}` }))
+        : [{ op: 'append', ins: ins.index, command: `rm -rf ${roots.map((r) => quote(`/${r}`)).join(' ')}` }];
+    }
+    const used = found.some((j) => j.category === 'build-cache') ? runtimeUses(env, CACHE_RUNTIME_TOOLS) : null;
+    // The rewrite takes the whole directories out of the layer: besides the cache files,
+    // whatever else this layer left in them (a tool's log files) goes too.
+    let beside = 0;
+    if (ops !== null) {
+      const counted = new Set(files);
+      const L = env.index.layers[layer];
+      for (let i = L.fileStart; i < L.fileEnd; i++) {
+        const e = env.index.files[i];
+        if (e.type !== 'file' || counted.has(i) || env.fs.visible.get(e.path) !== i) continue;
+        if (roots.some((r) => e.path.startsWith(`${r}/`))) beside += e.size;
+      }
+    }
+    out.push({
+      rule: 'cache-mount',
+      tier: used ? 2 : 1,
+      title: mountable
+        ? `Keep the build tool's cache in a BuildKit cache mount instead of the layer (${lines(ins)})`
+        : `Remove the build tool's cache in the RUN that fills it (${lines(ins)})`,
+      instructions: [ins.index],
+      layers: [layer],
+      claims: found.map((j) => claim('junk', j)),
+      predict: (claims) => ({ kind: 'exact', bytes: sum(claims.map((c) => c.bytes)) + beside }),
+      cache: mountable ? 'improves' : 'none',
+      cacheReason: null,
+      breakage: used ? `The image starts with \`${used}\`, which reads this cache at run time: without it the first start downloads or compiles again.` : null,
+      evidence: [
+        `${fmt(sum(found.map((j) => j.bytes)) + beside)} of cache files${roots ? ` under ${roots.map((r) => `/${r}`).join(', ')}` : ''} are stored in this layer.`,
+        ...(mountable ? ['A cache mount persists between builds on the same builder and is never part of the image.',
+          'RUN --mount is a BuildKit feature (docker build since 23.0, buildx); this image was built with BuildKit. A build with another tool (kaniko, an old buildah) may reject it.'] : []),
+      ],
+      ops,
+      why: 'the cache directory could not be derived from the files',
+    });
+  }
+  return out;
+}
+
+/** The single `chown -R OWNER DIR…` (or `chmod -R MODE DIR…`, octal mode) command of a RUN, or null. */
+function soleChown(env, ins) {
+  const cmds = env.commands(ins);
+  if (cmds.length !== 1 || !['chown', 'chgrp', 'chmod'].includes(cmds[0].programName)) return null;
+  const an = cmds[0];
+  if (an.assignments.length > 0 || an.redirects.length > 0) return null;
+  const parsed = parseArgs(an.args);
+  if (!hasOpt(parsed, 'R', 'recursive') || parsed.opts.some((o) => !['R', 'recursive', 'f', 'h', 'v', 'c'].includes(o.name))) return null;
+  const words = parsed.operands.map((o) => o.word.text);
+  if (words.length < 2 || words.some((w) => /[$`*?[\]{}~\s'"\\]/.test(w))) return null;
+  const targets = words.slice(1);
+  if (targets.some((t) => !t.startsWith('/'))) return null;
+  if (an.programName === 'chmod' && (!/^[0-7]{3,4}$/.test(words[0]) || hasOpt(parsed, 'h'))) return null;
+  return { program: an.programName, owner: words[0], targets };
+}
+
+const CHOWN_ONLY = new Set(['chown', 'chmod', 'chgrp', 'mkdir', 'cd', 'true']);
+
+function chownFindings(env, storedKeywords) {
+  const groups = new Map();
+  for (const w of env.waste) {
+    if (w.kind !== 'modified-copy' || w.scope !== 'user' || w.storedInstruction === null || w.hidingInstruction === null) continue;
+    const S = env.model.instructions[w.storedInstruction];
+    const H = env.model.instructions[w.hidingInstruction];
+    if (!storedKeywords.includes(S.keyword) || H.keyword !== 'RUN') continue;
+    const programs = env.programs(H);
+    if (!programs.some((p) => ['chown', 'chmod', 'chgrp'].includes(p))) continue;
+    if (w.proof === 'unproven' && !(programs.length === env.commands(H).length && programs.every((p) => CHOWN_ONLY.has(p)))) continue;
+    const key = storedKeywords.includes('RUN') ? `${S.index}/${H.index}` : `${H.index}`;
+    if (!groups.has(key)) groups.set(key, { H, findings: [] });
+    groups.get(key).findings.push(w);
+  }
+  return [...groups.values()];
+}
+
+function copyChown(env) {
+  return chownFindings(env, ['COPY', 'ADD']).map(({ H, findings }) => {
+    const stored = [...new Set(findings.map((w) => w.storedInstruction))].sort((a, b) => a - b).map((i) => env.model.instructions[i]);
+    const chown = soleChown(env, H);
+    const hLayer = env.layerOf.get(H.index);
+    let ops = null;
+    let why = 'the later RUN does more than one recursive chown';
+    const flag = chown && chown.program !== 'chgrp' ? chown.program : null; // the COPY flag that replaces it
+    if (flag === 'chmod' && env.alignment.builder !== 'buildkit') why = 'COPY --chmod needs BuildKit';
+    else if (flag !== null && hLayer !== undefined) {
+      const copyLayers = new Set(stored.map((s) => env.layerOf.get(s.index)));
+      const targets = chown.targets.map((t) => t.replace(/^\/+|\/+$/g, ''));
+      // Everything the chown layer holds must be a re-owned copy of a COPY/ADD file,
+      // or one of the chown's own target directories and their parents.
+      const previous = new Map();
+      for (const e of env.index.files) {
+        if (e.layer >= hLayer) break;
+        previous.set(e.path, e.layer);
+      }
+      const L = env.index.layers[hLayer];
+      let foreign = null;
+      for (let i = L.fileStart; i < L.fileEnd && foreign === null; i++) {
+        const e = env.index.files[i];
+        if (targets.some((t) => t === e.path || t.startsWith(`${e.path}/`))) continue;
+        if (!copyLayers.has(previous.get(e.path))) foreign = e.path;
+      }
+      // COPY --chown/--chmod applies to everything the COPY writes, the parent directories it
+      // creates included (measured on Docker 29). The rewrite is the same image only when the
+      // recursive command reached all of that too: every entry of the COPY layers is either
+      // stored again by this layer, or already had the owner (mode) the command gives.
+      const given = (e) => (flag === 'chown' ? `${e.uid}:${e.gid}` : String(e.mode & 0o7777));
+      const results = new Set();
+      const restored = new Set();
+      for (let i = L.fileStart; i < L.fileEnd; i++) {
+        const e = env.index.files[i];
+        // A parent of a target is in the layer only because a tar lists parents; it was not changed.
+        if (targets.some((t) => t.startsWith(`${e.path}/`))) continue;
+        restored.add(e.path);
+        if (copyLayers.has(previous.get(e.path)) && (flag === 'chown' || e.type === 'file' || e.type === 'dir')) results.add(given(e));
+      }
+      const result = results.size === 1 ? [...results][0] : null;
+      let missed = null;
+      if (result !== null) {
+        for (const layer of copyLayers) {
+          const C = env.index.layers[layer];
+          for (let i = C.fileStart; i < C.fileEnd && missed === null; i++) {
+            const e = env.index.files[i];
+            if (e.type === 'whiteout' || e.type === 'opaque' || restored.has(e.path)) continue;
+            if (flag === 'chmod' && e.type !== 'file' && e.type !== 'dir') continue; // a link has no mode of its own
+            if (given(e) !== result) missed = e.path;
+          }
+        }
+      }
+      if (stored.some((s) => s.flags?.[flag] !== undefined || s.heredocs.length > 0)) why = `the COPY already sets ${flag === 'chown' ? 'an owner' : 'a mode'}`;
+      else if (foreign !== null) why = `the ${flag} also changes files that no COPY created (for example /${foreign})`;
+      else if (result === null) why = `the files do not all end up with one ${flag === 'chown' ? 'owner' : 'mode'}`;
+      else if (flag === 'chmod' && result !== String(parseInt(chown.owner, 8))) why = 'the modes in the layer are not the mode the command names';
+      else if (missed !== null) why = `the COPY also writes /${missed}, which the recursive ${flag} does not change, and COPY --${flag} would`;
+      else {
+        ops = [
+          ...stored.map((s) => ({ op: 'flag', ins: s.index, value: `${flag}=${chown.owner}` })),
+          { op: 'body', ins: H.index, text: `${flag} ${chown.owner} ${chown.targets.join(' ')}` },
+        ];
+      }
+    }
+    return {
+      rule: 'copy-chown',
+      tier: 1,
+      title: flag === 'chmod'
+        ? `Set the mode with COPY --chmod instead of a recursive chmod in a later layer (line ${H.lineStart})`
+        : `Set the owner with COPY --chown instead of a recursive chown in a later layer (line ${H.lineStart})`,
+      instructions: [...stored.map((s) => s.index), H.index],
+      layers: [...new Set(findings.map((w) => w.storedIn))],
+      claims: findings.map((w) => claim('waste', w)),
+      predict: exact,
+      cache: 'none',
+      cacheReason: null,
+      breakage: null,
+      evidence: [
+        `The ${flag ?? 'chown'} on line ${H.lineStart} stores a second copy of ${fmt(sum(findings.map((w) => w.bytes)))} that `
+          + `${stored.map((s) => `line ${s.lineStart}`).join(', ')} already stored: changing a file's ${flag === 'chmod' ? 'mode' : 'owner'} rewrites the whole file into the new layer.`,
+        ...(findings.some((w) => w.proof === 'unproven') ? ['Content equality was not proven (hashing did not run).'] : []),
+      ],
+      ops,
+      why,
+    };
+  });
+}
+
+function chownBeforeRun(env) {
+  return chownFindings(env, ['RUN']).map(({ H, findings }) => {
+    const S = env.model.instructions[findings[0].storedInstruction];
+    const adjacent = env.pos.has(S.index) && env.pos.get(H.index) === env.pos.get(S.index) + 1;
+    const merged = adjacent ? mergeOps(env, S, H) : { why: `other steps sit between line ${S.lineStart} and line ${H.lineStart}` };
+    return {
+      rule: 'chown-before-run',
+      tier: 1,
+      title: `Change the owner in the RUN that creates the files (${lines(S)}), not in a later layer (line ${H.lineStart})`,
+      instructions: [S.index, H.index],
+      layers: [...new Set(findings.map((w) => w.storedIn))],
+      claims: findings.map((w) => claim('waste', w)),
+      predict: exact,
+      cache: merged.ops ? 'may-slow' : 'none',
+      cacheReason: merged.ops ? `lines ${S.lineStart}–${H.lineEnd} rebuild together whenever either changes` : null,
+      breakage: null,
+      evidence: [
+        `The files line ${S.lineStart} creates (${fmt(sum(findings.map((w) => w.bytes)))}) are stored a second time by the `
+          + `chown on line ${H.lineStart}: changing a file's owner rewrites the whole file into the new layer.`,
+        'Running both in one RUN stores each file once, with its final owner; running the step as that user (USER) does the same.',
+        ...(findings.some((w) => w.proof === 'unproven') ? ['Content equality was not proven (hashing did not run).'] : []),
+      ],
+      ops: merged.ops ?? null,
+      why: merged.why ?? null,
+    };
+  });
+}
+
+// ---------------------------------------------------------------- tier 2
+
+function dockerignoreGit(env) {
+  const byOrigin = new Map();
+  for (const j of env.junk) {
+    if (j.category !== 'git-dir') continue;
+    const layer = j.layers[0];
+    const target = env.targetByLayer.get(layer) ?? null;
+    let origin = null;
+    if (target && (target.keyword === 'COPY' || target.keyword === 'ADD')) origin = target;
+    else {
+      // The chown case: the visible copies were first stored by a COPY/ADD.
+      const wanted = new Set(env.paths(j));
+      let last = null;
+      let seen = 0;
+      for (const h of env.fs.hidden) {
+        const e = env.index.files[h.file];
+        if (e.type !== 'file' || !wanted.has(e.path)) continue;
+        const t = env.targetByLayer.get(e.layer);
+        if (!t || (t.keyword !== 'COPY' && t.keyword !== 'ADD')) continue;
+        seen++;
+        if (last === null || t.index > last.index) last = t;
+      }
+      if (last !== null && seen >= wanted.size) origin = last;
+      else if (target && target.keyword === 'RUN' && env.commands(target).some((an) => an.programName === 'git' && an.args.some((w) => w.text === 'clone'))) origin = target;
+    }
+    if (origin === null) continue;
+    if (!byOrigin.has(origin.index)) byOrigin.set(origin.index, { origin, findings: [] });
+    byOrigin.get(origin.index).findings.push(j);
+  }
+  return [...byOrigin.values()].map(({ origin, findings }) => {
+    const paths = findings.flatMap((j) => env.paths(j));
+    const kinds = ['.git', '.svn', '.hg', '.bzr'].filter((k) => paths.some((p) => `/${p}/`.includes(`/${k}/`)));
+    let ops;
+    if (origin.keyword === 'RUN') {
+      const dirs = [...new Set(paths.map((p) => {
+        const m = /^(.*?\/?\.(?:git|svn|hg|bzr))(?:\/|$)/.exec(p);
+        return m ? `/${m[1]}` : null;
+      }).filter((d) => d !== null))];
+      ops = dirs.length > 0 && dirs.length <= 5 ? [{ op: 'append', ins: origin.index, command: `rm -rf ${dirs.map(quote).join(' ')}` }] : null;
+    } else ops = [{ op: 'dockerignore', lines: kinds.map((k) => `**/${k}`) }];
+    return {
+      rule: 'dockerignore-git',
+      tier: 2,
+      title: origin.keyword === 'RUN'
+        ? `Delete the repository metadata after the clone (${lines(origin)})`
+        : `Keep ${kinds.join(', ')} out of the build context with .dockerignore (copied on line ${origin.lineStart})`,
+      instructions: [origin.index],
+      layers: [...new Set(findings.flatMap((j) => j.layers))],
+      claims: findings.map((j) => claim('junk', j)),
+      predict: exact,
+      cache: 'none',
+      cacheReason: null,
+      breakage: 'A build step or the app itself may read git metadata (git describe, setuptools-scm, go build -buildvcs, a version stamp): pass the revision as a build ARG instead.',
+      evidence: [`${fmt(sum(findings.map((j) => j.bytes)))} of version-control metadata is in the final filesystem.`],
+      ops,
+      why: 'the directories could not be listed',
+    };
+  });
+}
+
+const APT_INSTALL = /((?:^|[\s;&|(])(?:apt-get|apt|aptitude)(?:[ \t]+-[^\s\\]+)*[ \t]+install)(?=[ \t\\]|$)/g;
+
+function noInstallRecommends(env) {
+  const out = [];
+  const pkgs = env.packages?.packages ?? [];
+  const byId = new Map(pkgs.map((p) => [p.id, p]));
+  for (const [layer, ins] of runTargets(env)) {
+    const found = env.junkIn(layer, ['recommends-only']);
+    if (found.length === 0) continue;
+    const top = [...found].sort((a, b) => b.bytes - a.bytes).slice(0, 3).map((j) => byId.get(j.packageId)).filter(Boolean);
+    const notes = top.map((p) => {
+      const by = pkgs.find((q) => q.manager === 'dpkg' && q.id !== p.id
+        && q.recommends.some((clause) => clause.includes(p.name) || p.provides.some((v) => clause.includes(v))));
+      return by ? `\`${by.name}\` loses \`${p.name}\`` : `\`${p.name}\` is no longer installed`;
+    });
+    out.push({
+      rule: 'no-install-recommends',
+      tier: 2,
+      title: `Install only what is requested: add --no-install-recommends (${lines(ins)})`,
+      instructions: [ins.index],
+      layers: [layer],
+      claims: found.map((j) => claim('junk', j)),
+      predict: (claims, find) => ({
+        kind: 'range',
+        min: sum(claims.filter((c) => find(c).leaf === true).map((c) => c.bytes)),
+        max: sum(claims.map((c) => c.bytes)),
+        basis: 'visible bytes of the packages this RUN installed that no requested package depends on; the lower bound counts '
+          + 'only packages nothing depends on at all, the upper bound every package apt could have left out',
+      }),
+      cache: 'none',
+      cacheReason: null,
+      breakage: `${found.length} recommended packages would no longer be installed${notes.length ? ` (largest: ${notes.join('; ')})` : ''}. `
+        + 'Add the ones the image really needs to the install line.',
+      evidence: [`${found.length} packages (${fmt(sum(found.map((j) => j.bytes)))}) were installed only because another package recommends them.`],
+      ops: [{
+        op: 'sub', ins: ins.index, pattern: APT_INSTALL, with: '$1 --no-install-recommends',
+        check: (next) => {
+          const installs = runSegments(next).flatMap((s) => s.pipeline).map((an) => installCommand(an))
+            .filter((ic) => ic !== null && ic.manager === 'dpkg' && ic.sub === 'install');
+          return installs.length > 0 && installs.every((ic) => ic.noInstallRecommends);
+        },
+      }],
+      why: 'the install command could not be edited mechanically',
+    });
+  }
+  return out;
+}
+
+function removeDocs(env) {
+  const out = [];
+  for (const [layer, ins] of runTargets(env)) {
+    const found = env.junkIn(layer, ['docs', 'man', 'locale']);
+    if (found.length === 0) continue;
+    const roots = new Set();
+    let unknown = false;
+    for (const p of found.flatMap((j) => env.paths(j))) {
+      const root = DOC_ROOTS.find((r) => p.startsWith(`${r}/`));
+      if (root) roots.add(root);
+      else unknown = true;
+    }
+    const by = (c) => sum(found.filter((j) => j.category === c).map((j) => j.bytes));
+    out.push({
+      rule: 'remove-docs',
+      tier: 2,
+      title: `Remove documentation, man pages and translations this RUN installs (${lines(ins)})`,
+      instructions: [ins.index],
+      layers: [layer],
+      claims: found.map((j) => claim('junk', j)),
+      predict: exact,
+      cache: 'none',
+      cacheReason: null,
+      breakage: '/usr/share/doc/*/copyright holds the licence texts some organisations must ship with the image; translated program messages disappear.',
+      evidence: [
+        `This layer stores ${[['docs', 'documentation'], ['man', 'man pages'], ['locale', 'translations']].filter(([c]) => by(c) > 0)
+          .map(([c, label]) => `${fmt(by(c))} of ${label}`).join(', ')}.`,
+        'A dpkg path-exclude rule in /etc/dpkg/dpkg.cfg.d keeps later installs from writing them at all.',
+      ],
+      ops: unknown || roots.size === 0 ? null
+        : [{ op: 'append', ins: ins.index, command: `rm -rf ${[...roots].sort().map((r) => `/${r}/*`).join(' ')}` }],
+      why: 'the files are spread over directories that are not removed as a whole',
+    });
+  }
+  return out;
+}
+
+const GO_BUILD = /((?:^|[\s;&|(])go[ \t]+build)(?=[ \t\\]|$)/g;
+
+function stripBinaries(env) {
+  const out = [];
+  for (const [layer, ins] of [...env.targetByLayer].sort((a, b) => a[0] - b[0])) {
+    if (!['RUN', 'COPY', 'ADD'].includes(ins.keyword)) continue;
+    const found = env.ctxJunkPartial(layer);
+    if (found.length === 0) continue;
+    const paths = found.flatMap((j) => env.paths(j));
+    let ops = null;
+    if (ins.keyword === 'RUN') {
+      const goBuild = env.commands(ins).filter((an) => an.programName === 'go' && an.args[0]?.text === 'build');
+      if (goBuild.length > 0 && goBuild.every((an) => !an.args.some((w) => /^-?-ldflags/.test(w.text)))) {
+        ops = [{ op: 'sub', ins: ins.index, pattern: GO_BUILD, with: '$1 -ldflags="-s -w"' }];
+      } else if (goBuild.length === 0 && paths.length <= 10 && ['usr/bin/strip', 'bin/strip', 'usr/local/bin/strip'].some((p) => env.fs.visible.has(p))) {
+        ops = [{ op: 'append', ins: ins.index, command: `strip ${paths.map((p) => quote(`/${p}`)).join(' ')}` }];
+      }
+    }
+    out.push({
+      rule: 'strip-binaries',
+      tier: 2,
+      title: ins.keyword === 'RUN'
+        ? `Strip the binaries this step builds or installs (${lines(ins)})`
+        : `Strip the binaries copied on ${lines(ins)} (in the stage that builds them)`,
+      instructions: [ins.index],
+      layers: [layer],
+      claims: found.map((j) => claim('junk', j)),
+      predict: (claims, find) => ({
+        kind: 'range',
+        min: sum(claims.map((c) => c.bytes)),
+        max: sum(claims.map((c) => find(c).bytesMax ?? c.bytes)),
+        basis: 'ELF section tables: symbol tables and their string tables are the lower bound, everything not loaded at run time the upper',
+      }),
+      cache: 'none',
+      cacheReason: null,
+      breakage: 'Native stack traces lose symbol names (Go panic traces keep function names); debuggers and profilers need the symbols.',
+      evidence: [`${paths.length} unstripped ${paths.length === 1 ? 'binary' : 'binaries'}, for example /${paths[0]}.`],
+      ops,
+      why: 'stripping belongs in the build command or build stage, which differs per toolchain',
+    });
+  }
+  return out;
+}
+
+const DEV_SUBS = [
+  [/((?:^|[\s;&|(])npm[ \t]+(?:ci|install|i))(?=[ \t\\]|$)/g, '$1 --omit=dev'],
+  [/((?:^|[\s;&|(])yarn(?:[ \t]+install)?)(?=[ \t\\]*(?:$|&&|;|\|\||--))/g, '$1 --production'],
+  [/((?:^|[\s;&|(])pnpm[ \t]+(?:install|i))(?=[ \t\\]|$)/g, '$1 --prod'],
+];
+
+function removeDevDeps(env) {
+  const npmInstalls = (ins) => env.commands(ins).map((an) => installCommand(an)).filter((ic) => ic !== null && ic.manager === 'npm');
+  // The RUN that installed what a layer shows: the layer's own RUN, or, for a
+  // layer that only re-owns files (chown -R), the install RUN that stored them.
+  const origin = (layer) => {
+    const target = env.targetByLayer.get(layer);
+    if (!target || target.keyword !== 'RUN') return null;
+    if (npmInstalls(target).length > 0) return target;
+    const stored = new Set(env.waste.filter((w) => w.kind === 'modified-copy' && w.hiddenBy === layer && w.storedInstruction !== null)
+      .map((w) => w.storedInstruction));
+    const runs = [...stored].map((i) => env.model.instructions[i]).filter((i) => i.keyword === 'RUN' && npmInstalls(i).length > 0);
+    return runs.length === 1 ? runs[0] : null;
+  };
+  const groups = new Map();
+  for (const j of env.junk) {
+    if (j.category !== 'dev-dependencies') continue;
+    const ins = origin(j.layers[0]);
+    if (ins === null) continue;
+    if (!groups.has(ins.index)) groups.set(ins.index, { ins, found: [] });
+    groups.get(ins.index).found.push(j);
+  }
+  const out = [];
+  for (const { ins, found } of groups.values()) {
+    const installs = npmInstalls(ins);
+    const program = installs[0].program;
+    const sub = DEV_SUBS[program === 'npm' ? 0 : program === 'yarn' ? 1 : 2];
+    const builds = env.lineage.some((other) => other.keyword === 'RUN' && env.pos.get(other.index) >= env.pos.get(ins.index)
+      && env.commands(other).some((an) => (['npm', 'yarn', 'pnpm'].includes(an.programName) && an.args.some((w) => w.text === 'build'))
+        || ['tsc', 'webpack', 'vite', 'rollup', 'esbuild', 'next', 'ng'].includes(an.programName)));
+    const layers = [...new Set(found.flatMap((j) => j.layers))];
+    const elsewhere = layers.some((l) => env.targetByLayer.get(l) !== ins);
+    // npm lists every installed package in node_modules/.package-lock.json; without the
+    // development ones that file is smaller, by an amount only npm's own output would tell.
+    let lockBytes = 0;
+    for (const l of layers) {
+      const L = env.index.layers[l];
+      for (let i = L.fileStart; i < L.fileEnd; i++) {
+        const e = env.index.files[i];
+        if (e.type === 'file' && e.path.endsWith('node_modules/.package-lock.json') && env.fs.visible.get(e.path) === i) lockBytes += e.size;
+      }
+    }
+    out.push({
+      rule: 'remove-dev-deps',
+      tier: 2,
+      title: `Leave development dependencies out of the image (${lines(ins)})`,
+      instructions: [ins.index],
+      layers,
+      claims: found.map((j) => claim('junk', j)),
+      predict: (claims) => {
+        const bytes = sum(claims.map((c) => c.bytes));
+        return lockBytes === 0 ? { kind: 'exact', bytes }
+          : { kind: 'range', min: bytes, max: bytes + lockBytes, basis: 'the packages themselves, measured; node_modules/.package-lock.json shrinks as well, by at most its own size' };
+      },
+      cache: 'none',
+      cacheReason: null,
+      breakage: builds
+        ? 'A build step in this Dockerfile needs the development tools: keep the install as it is and run `npm prune --omit=dev` after the build, in the same RUN.'
+        : 'Anything that runs tests, linters or a build inside the image needs the development tools.',
+      evidence: [
+        `${found.length} devDependencies packages (${fmt(sum(found.map((j) => j.bytes)))}) are in node_modules.`,
+        ...(elsewhere ? ['A later chown stores these files a second time. That second copy is counted under the chown finding, not here: '
+          + 'with both changes the savings add up, and this change alone saves about twice this figure.'] : []),
+      ],
+      ops: builds || installs.length !== 1 ? null : [{ op: 'sub', ins: ins.index, pattern: sub[0], with: sub[1] }],
+      why: builds ? 'a later build step needs the development tools' : 'the install command could not be edited mechanically',
+    });
+  }
+  return out;
+}
+
+function removePycache(env) {
+  const out = [];
+  for (const [layer, ins] of runTargets(env)) {
+    const found = env.junkIn(layer, ['pycache']);
+    if (found.length === 0) continue;
+    if (!env.commands(ins).some((an) => pipArgs(an) !== null && installCommand(an) !== null)) continue;
+    const paths = found.flatMap((j) => env.paths(j));
+    let common = paths[0].split('/').slice(0, -1);
+    for (const p of paths) {
+      const parts = p.split('/');
+      let k = 0;
+      while (k < common.length && common[k] === parts[k]) k++;
+      common = common.slice(0, k);
+    }
+    while (common.length > 0 && common[common.length - 1] === '__pycache__') common.pop();
+    const dir = `/${common.join('/')}`;
+    out.push({
+      rule: 'remove-pycache',
+      tier: 2,
+      title: `Remove the compiled Python bytecode this RUN writes (${lines(ins)})`,
+      instructions: [ins.index],
+      layers: [layer],
+      claims: found.map((j) => claim('junk', j)),
+      predict: exact,
+      cache: 'none',
+      cacheReason: null,
+      breakage: 'Python recompiles each module it imports at every container start (slower start, more CPU), and again on every start when the directory is not writable by the run-time user.',
+      evidence: [
+        `${fmt(sum(found.map((j) => j.bytes)))} of .pyc files under ${dir} are stored in this layer.`,
+        'PYTHONDONTWRITEBYTECODE=1 during the install avoids writing them in the first place.',
+      ],
+      ops: common.length >= 2
+        ? [{ op: 'append', ins: ins.index, command: `find ${quote(dir)} -name __pycache__ -type d -prune -exec rm -rf {} +` }] : null,
+      why: 'the bytecode is spread over the whole filesystem',
+    });
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------- tier 3
+
+const isBuild = (an) => {
+  if (an.programName === null) return false;
+  const words = [an.programName, ...an.args.map((w) => w.text)];
+  return BUILD_WORDS.some((b) => b.every((w, i) => words[i] === w));
+};
+
+function multiStageSplit(env) {
+  if (!env.finalStage) return [];
+  const toolchain = env.junk.filter((j) => j.category === 'compiler-toolchain' || j.category === 'build-cache');
+  if (toolchain.length === 0) return [];
+  const toolchainLayers = new Set(toolchain.flatMap((j) => j.layers));
+  const builders = env.lineage.filter((ins) => ins.keyword === 'RUN' && env.commands(ins).some((an) => isBuild(an)
+    || (pipArgs(an) !== null && installCommand(an) !== null && toolchainLayers.has(env.layerOf.get(ins.index)))));
+  if (builders.length === 0) return [];
+  const extra = env.junk.filter((j) => ['headers', 'static-libs', 'source-archives'].includes(j.category));
+  const from = env.model.instructions[env.finalStage.instructions[0]];
+  return [{
+    rule: 'multi-stage-split',
+    tier: 3,
+    title: `Build in one stage and copy only the result into a clean final stage (build on ${lines(builders[builders.length - 1])})`,
+    instructions: [from.index, ...builders.map((b) => b.index)],
+    layers: [...toolchainLayers].sort((a, b) => a - b),
+    claims: [...toolchain, ...extra].map((j) => claim('junk', j)),
+    predict: (claims, find) => {
+      const min = sum(claims.filter((c) => ['compiler-toolchain', 'build-cache'].includes(find(c).category)).map((c) => c.bytes));
+      return {
+        kind: 'range',
+        min,
+        max: sum(claims.map((c) => c.bytes)),
+        basis: 'compiler, build cache and build-only files measured in the final filesystem; the size of the run-time base image '
+          + 'and the run-time libraries the build needs are not counted, so the real saving can differ in both directions',
+      };
+    },
+    cache: 'may-slow',
+    cacheReason: 'the COPY --from step re-runs whenever the build output changes, and the build stage shares no layers with the final image',
+    breakage: 'The final stage lacks whatever the build stage installed: shared libraries (libpq-dev → libpq5), CA certificates, users, time zone data. Each run-time dependency must be installed there and the image tested.',
+    evidence: [
+      `The final image ships ${fmt(sum(toolchain.map((j) => j.bytes)))} of compilers and build caches`
+        + `${extra.length ? ` and ${fmt(sum(extra.map((j) => j.bytes)))} of headers, static libraries and archives` : ''}.`,
+      `Name the current stage (FROM … AS build), then add a final stage that starts from a run-time base and uses COPY --from=build for the build output.`,
+    ],
+    ops: null,
+    why: null,
+  }];
+}
+
+function removeCompilers(env) {
+  const out = [];
+  const byId = new Map((env.packages?.packages ?? []).map((p) => [p.id, p]));
+  for (const [layer, ins] of runTargets(env)) {
+    const tool = env.junkIn(layer, ['compiler-toolchain']);
+    if (tool.length === 0) continue;
+    const extra = env.junkIn(layer, ['headers', 'static-libs']);
+    const installed = new Set(tool.map((j) => byId.get(j.packageId)).filter(Boolean).map((p) => `${p.manager}:${p.name}`));
+    const named = [...new Set(env.commands(ins).map((an) => installCommand(an)).filter((ic) => ic !== null)
+      .flatMap((ic) => ic.named.filter((n) => installed.has(`${ic.manager}:${n}`)).map((n) => `${ic.manager}:${n}`)))];
+    const dpkg = named.filter((n) => n.startsWith('dpkg:')).map((n) => n.slice(5));
+    out.push({
+      rule: 'remove-compilers',
+      tier: 3,
+      title: `Remove the compiler toolchain once the build is done (${lines(ins)})`,
+      instructions: [ins.index],
+      layers: [layer],
+      claims: [...tool, ...extra].map((j) => claim('junk', j)),
+      predict: (claims, find) => ({
+        kind: 'range',
+        min: sum(claims.filter((c) => find(c).category === 'compiler-toolchain').map((c) => c.bytes)),
+        max: sum(claims.map((c) => c.bytes)),
+        basis: 'package files measured in this layer; whether headers and static libraries are needed by a later compile is unknown',
+      }),
+      cache: 'none',
+      cacheReason: null,
+      breakage: 'Anything that compiles later fails: a later RUN, pip building C extensions, node-gyp, a JIT. --auto-remove also removes libraries only the toolchain depended on.',
+      evidence: [`${tool.length} toolchain packages or directories (${fmt(sum(tool.map((j) => j.bytes)))}) installed by this RUN are in the final image.`],
+      ops: dpkg.length > 0 && dpkg.length === named.length
+        ? [{ op: 'append', ins: ins.index, command: `apt-get purge -y --auto-remove ${dpkg.join(' ')}` }] : null,
+      why: null,
+    });
+  }
+  return out;
+}
+
+function baseSwapAlpine(env) {
+  if (!env.finalStage || !env.fs.visible.has('var/lib/dpkg/status') || env.fs.visible.has('lib/apk/db/installed')) return [];
+  let stage = env.finalStage;
+  while (stage.from.stageRef !== null && stage.from.stageRef !== undefined && env.model.stages[stage.from.stageRef]) stage = env.model.stages[stage.from.stageRef];
+  const from = env.model.instructions[stage.instructions[0]];
+  const dpkg = (env.packages?.packages ?? []).filter((p) => p.manager === 'dpkg').length;
+  const baseCount = env.alignment.baseLayerCount;
+  const image = stage.from.image?.split('/').pop() ?? null;
+  const family = image !== null && ALPINE_FAMILIES.has(image) && !(stage.from.tag ?? '').includes('alpine');
+  return [{
+    rule: 'base-swap-alpine',
+    tier: 3,
+    title: family
+      ? `Consider the Alpine variant of the ${image} base image (${lines(from)})`
+      : `Consider an Alpine base and the apk equivalents of the packages this image installs (${lines(from)})`,
+    instructions: [from.index],
+    layers: [],
+    claims: [],
+    predict: () => ({ kind: 'none', reason: 'base image sizes are not bundled, and the musl C library changes what the app needs' }),
+    cache: 'none',
+    cacheReason: null,
+    breakage: 'musl instead of glibc: prebuilt Python wheels and native npm modules may not exist (manylinux → musllinux), DNS and locale behaviour differ, and glibc-only binaries do not run.',
+    evidence: [
+      ...(baseCount !== null ? [`The base image's layers hold ${fmt(sum(env.index.layers.slice(0, baseCount).map((l) => l.contentBytes)))}.`] : []),
+      `${dpkg} dpkg packages are installed.`,
+    ],
+    ops: null,
+    why: null,
+  }];
+}
+
+function baseSwapDistroless(env) {
+  if (!env.finalStage || !env.fs.visible.has('bin/sh')) return [];
+  const config = env.index.config ?? {};
+  const argv = config.entrypoint?.length ? config.entrypoint : config.cmd ?? [];
+  const first = argv[0];
+  if (typeof first !== 'string' || first === '') return [];
+  const base = first.split('/').pop();
+  if (SHELLS.has(base) || INTERPRETERS.test(base)) return [];
+  const pathVar = (config.env ?? []).find((e) => e.startsWith('PATH='))?.slice(5) ?? '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
+  const candidates = first.includes('/') ? [first] : pathVar.split(':').map((d) => `${d}/${first}`);
+  let entry = null;
+  for (const c of candidates) {
+    const i = env.fs.visible.get(c.replace(/^\/+/, ''));
+    if (i !== undefined) {
+      entry = env.index.files[i];
+      break;
+    }
+  }
+  if (!entry || entry.type !== 'file' || !entry.elf) return [];
+  const isStatic = entry.elf.namesKnown && !entry.elf.sections.some((s) => s.name === '.interp');
+  const from = env.model.instructions[env.finalStage.instructions[0]];
+  return [{
+    rule: 'base-swap-distroless',
+    tier: 3,
+    title: `The image runs one ${isStatic ? 'static' : 'compiled'} binary: consider a distroless final stage (${lines(from)})`,
+    instructions: [from.index],
+    layers: [],
+    claims: [],
+    predict: () => ({ kind: 'none', reason: 'the distroless base size is not bundled and the shared libraries the binary needs are not resolved' }),
+    cache: 'none',
+    cacheReason: null,
+    breakage: 'No shell in the image: shell-form CMD/ENTRYPOINT, curl or wget health checks and `docker exec … sh` stop working; a dynamically linked binary needs each of its shared libraries copied in.',
+    evidence: [
+      `The start command is /${entry.path}, an ELF binary of ${fmt(entry.size)}${isStatic ? ' with no dynamic loader' : ''}.`,
+      `A final stage FROM ${isStatic ? 'gcr.io/distroless/static-debian12' : 'gcr.io/distroless/base-debian12'} with COPY --from for the binary holds little else.`,
+    ],
+    ops: null,
+    why: null,
+  }];
+}
+
+function reorderInstructions(env) {
+  const out = [];
+  if (!env.finalStage) return out;
+  const byStage = new Map();
+  for (const ins of env.lineage) {
+    if (!byStage.has(ins.stage)) byStage.set(ins.stage, []);
+    byStage.get(ins.stage).push(ins);
+  }
+  for (const stage of byStage.values()) {
+    for (let x = 0; x < stage.length; x++) {
+      const X = stage[x];
+      if (X.keyword !== 'COPY' && X.keyword !== 'ADD') continue;
+      if (X.flags?.from !== undefined || X.heredocs.length > 0 || X.args.trim().startsWith('[')) continue;
+      const words = tokenize(X.args)[0]?.words.map((w) => w.text) ?? [];
+      if (words.length < 2 || !words.slice(0, -1).some((s) => s === '.' || s === './' || s === '*')) continue;
+      for (let y = x + 1; y < stage.length; y++) {
+        const Y = stage[y];
+        if (Y.keyword === 'COPY' || Y.keyword === 'ADD') break;
+        if (Y.keyword !== 'RUN') continue;
+        let manifest = null;
+        for (const an of env.commands(Y)) {
+          if (an.programName === null) continue;
+          const args = an.args.map((w) => w.text);
+          const ic = installCommand(an);
+          const sub = args.find((a) => !a.startsWith('-'));
+          manifest = MANIFESTS.find((m) => m.test(an.programName, sub, ic, args.filter((a) => !a.startsWith('-')))) ?? null;
+          if (manifest === null && pipArgs(an) !== null && ic !== null) {
+            const req = ic.parsed.opts.filter((o) => (o.name === 'r' || o.name === 'requirement') && o.value).map((o) => o.value);
+            if (req.length > 0 && req.every((r) => /^[\w./-]+$/.test(r) && !r.startsWith('/'))) manifest = { files: req, all: true };
+          }
+          if (manifest !== null) break;
+        }
+        if (manifest === null) continue;
+        // Only manifests the COPY really brought in are named.
+        const layer = env.layerOf.get(X.index);
+        const L = layer === undefined ? null : env.index.layers[layer];
+        const present = new Set();
+        if (L) for (let i = L.fileStart; i < L.fileEnd; i++) present.add(env.index.files[i].path.split('/').pop());
+        const files = manifest.files.filter((f) => present.has(f.split('/').pop()));
+        let ops = null;
+        if (files.length > 0 && files.includes(manifest.files[0]) && (!manifest.all || files.length === manifest.files.length)) {
+          const dest = words[words.length - 1];
+          const flags = Object.entries(X.flags ?? {}).map(([k, v]) => (v === true ? `--${k}` : `--${k}=${v}`));
+          const text = env.model.text.split('\n');
+          const between = text.slice(X.lineEnd, Y.lineEnd);
+          const first = [X.keyword, ...flags, ...files, dest.endsWith('/') ? dest : `${dest}/`].join(' ');
+          ops = [{ op: 'lines', lineStart: X.lineStart, lineEnd: Y.lineEnd, text: [first, ...between, X.raw].join('\n') }];
+        }
+        out.push({
+          rule: 'reorder-instructions',
+          tier: 3,
+          title: `Copy the dependency manifest before the rest of the source so the install on ${lines(Y)} stays cached`,
+          instructions: [X.index, Y.index],
+          layers: [],
+          claims: [],
+          predict: () => ({ kind: 'none', reason: 'changes build caching, not image size' }),
+          cache: 'improves',
+          cacheReason: null,
+          breakage: 'Install scripts that read other files (postinstall hooks, local path dependencies, workspaces) fail before the full COPY.',
+          evidence: [`Line ${X.lineStart} copies the whole build context before the dependency install, so every source edit re-runs the install.`],
+          ops,
+          why: null,
+        });
+        break;
+      }
+    }
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------- driver
+
+const RULES = [mergeCreateDelete, cleanApt, cleanApk, pipNoCache, cacheMount, copyChown, chownBeforeRun, dockerignoreGit,
+  noInstallRecommends, removeDocs, stripBinaries, removeDevDeps, removePycache, multiStageSplit, removeCompilers,
+  baseSwapAlpine, baseSwapDistroless, reorderInstructions];
+
+/** The instruction indices a set of edit operations touches. */
+function opInstructions(ops) {
+  const out = [];
+  for (const op of ops ?? []) {
+    if (Number.isInteger(op.ins)) out.push(op.ins);
+    if (op.op === 'merge') for (let i = op.from; i <= op.to; i++) out.push(i);
+  }
+  return out;
+}
+
+const bound = (p) => (p.kind === 'exact' ? p.bytes : p.kind === 'range' ? p.max : 0);
+const rankBytes = (p) => (p.kind === 'exact' ? p.bytes : p.kind === 'range' ? p.min : -1);
+
+/**
+ * @param {import('./types.js').AnalysisContext} ctx
+ * @param {{ ignore?: Iterable<string> }} [options]
+ * @returns {{ recommendations: import('./types.js').Recommendation[], ops: Map<string, object[]>, edited: number[] }}
+ *   `edited`: instructions whose text differs from the image history (changed after the build); no rewrite touches them
+ */
+export function runRules(ctx, options = {}) {
+  const env = makeEnv(ctx);
+  if (!env.usable) return { recommendations: [], ops: new Map(), edited: [] };
+  const ignore = new Set(options.ignore ?? []);
+  const findings = new Map();
+  for (const w of ctx.waste) findings.set(`waste/${w.id}`, w);
+  for (const j of ctx.junk) findings.set(`junk/${j.id}`, j);
+  const find = (c) => findings.get(`${c.source}/${c.id}`);
+
+  const drafts = [];
+  for (const rule of RULES) {
+    for (const d of rule(env)) {
+      if (ignore.has(d.rule)) continue;
+      d.prediction = d.predict(d.claims, find);
+      if (d.claims.length > 0 && bound(d.prediction) === 0) continue; // saves nothing: noise
+      // The first option whose rewrite verifies wins.
+      let rewrites = null;
+      let failure = d.why;
+      const edited = [...new Set([...d.instructions, ...(d.options ?? [d.ops]).flatMap(opInstructions)])]
+        .filter((i) => env.stale.has(i)).sort((a, b) => a - b);
+      if (edited.length > 0) {
+        const at = edited.map((i) => ctx.model.instructions[i].lineStart);
+        failure = `${at.length === 1 ? `line ${at[0]} was` : `lines ${at.slice(0, 5).join(', ')}${at.length > 5 ? ', …' : ''} were`} edited after this image was built, `
+          + 'so the measurement no longer describes the Dockerfile; rebuild the image and run again';
+      }
+      const touched = [...new Set((d.options ?? [d.ops]).flatMap(opInstructions))].filter((i) => env.foreign.has(i));
+      if (edited.length === 0 && touched.length > 0) {
+        failure = `line ${ctx.model.instructions[touched[0]].lineStart} runs under ${env.foreign.get(touched[0])}, set by the base image, not a POSIX shell`;
+      }
+      for (const ops of edited.length > 0 || touched.length > 0 ? [] : d.options ?? [d.ops]) {
+        if (!ops || ops.length === 0) continue;
+        const r = rewriteOf(ctx.model, ops);
+        if (r.rewrites) {
+          rewrites = r.rewrites;
+          d.ops = ops;
+          break;
+        }
+        failure = r.error;
+      }
+      d.rewrites = rewrites;
+      if (rewrites === null) {
+        d.ops = null;
+        if (d.tier === 1) d.tier = 2;
+        if (failure) d.evidence = [...d.evidence, `No automatic rewrite: ${failure}.`];
+      }
+      drafts.push(d);
+    }
+  }
+
+  // Double counting (RULES-CATALOGUE §3): one owner per finding.
+  const order = (d) => RULE_POS[d.rule];
+  const claimants = new Map();
+  for (const d of drafts) {
+    d.ownBound = bound(d.prediction);
+    for (const c of d.claims) {
+      const key = `${c.source}/${c.id}`;
+      if (!claimants.has(key)) claimants.set(key, []);
+      claimants.get(key).push(d);
+    }
+  }
+  for (const [key, ds] of claimants) {
+    if (ds.length < 2) continue;
+    const winner = [...ds].sort((a, b) => a.tier - b.tier || b.ownBound - a.ownBound || order(a) - order(b))[0];
+    for (const d of ds) {
+      if (d === winner) continue;
+      d.claims = d.claims.filter((c) => `${c.source}/${c.id}` !== key);
+      d.lostTo = winner;
+    }
+  }
+  for (const d of drafts) {
+    if (!d.lostTo) continue;
+    d.prediction = d.claims.length > 0 ? d.predict(d.claims, find) : null;
+  }
+
+  drafts.sort((a, b) => a.tier - b.tier
+    || rankBytes(b.prediction ?? { kind: 'none' }) - rankBytes(a.prediction ?? { kind: 'none' })
+    || (b.prediction?.kind === 'range' ? b.prediction.max : 0) - (a.prediction?.kind === 'range' ? a.prediction.max : 0)
+    || order(a) - order(b) || a.instructions[0] - b.instructions[0]);
+  drafts.forEach((d, i) => {
+    d.id = `R${i + 1}`;
+  });
+
+  const ops = new Map();
+  const recommendations = drafts.map((d) => {
+    if (d.ops) ops.set(d.id, d.ops);
+    const rewrite = d.rewrites?.find((r) => r.file === 'Dockerfile') ?? d.rewrites?.[0] ?? null;
+    return {
+      id: d.id,
+      rule: d.rule,
+      tier: d.tier,
+      level: LEVELS[d.tier],
+      autoFix: d.tier === 1 && d.rewrites !== null,
+      title: d.title,
+      instructions: d.instructions,
+      layers: d.layers,
+      prediction: d.prediction ?? { kind: 'none', reason: `every byte here is counted under ${d.lostTo.id}` },
+      claims: d.claims,
+      countsTowardTotal: !d.lostTo || d.claims.length > 0,
+      supersededBy: d.lostTo ? d.lostTo.id : null,
+      cache: d.cache,
+      cacheReason: d.cacheReason,
+      breakage: d.breakage,
+      rewrite,
+      rewrites: d.rewrites ?? [],
+      evidence: d.evidence,
+    };
+  });
+  return { recommendations, ops, edited: [...env.stale].sort((a, b) => a - b) };
+}

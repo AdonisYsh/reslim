@@ -1,0 +1,70 @@
+{
+  "alignmentStatus": "aligned",
+  "baseHistoryCount": 2,
+  "baseLayerCount": 1,
+  "baseBoundaryMethod": "diff-id-prefix",
+  "builder": "buildkit",
+  "checks": {
+    "waste": {
+      "findings": [
+        {
+          "id": "W1",
+          "kind": "deleted",
+          "bytes": 9160848
+        },
+        {
+          "id": "W2",
+          "kind": "deleted",
+          "bytes": 10743688
+        },
+        {
+          "id": "W3",
+          "kind": "deleted",
+          "bytes": 4983
+        },
+        {
+          "id": "W4",
+          "kind": "overwritten",
+          "bytes": 10528
+        }
+      ],
+      "visibleBytes": 19138872
+    },
+    "attribution": {
+      "layerGroups": {
+        "1": {
+          "rule": "output-flag",
+          "evidence": "wget -O /tmp/apache-maven.tar.gz",
+          "command": 0,
+          "bytes": 9160848
+        },
+        "2": {
+          "rule": "tar-extract",
+          "evidence": "tar -C /opt/maven",
+          "command": 1,
+          "bytes": 10743688
+        },
+        "5": {
+          "rule": "tar-extract",
+          "evidence": "tar -C /opt/maven",
+          "command": 3,
+          "bytes": 10743688
+        },
+        "6": {
+          "rule": "redirect",
+          "evidence": "printf > /opt/maven/conf/settings.xml",
+          "command": 2,
+          "bytes": 12
+        }
+      }
+    }
+  },
+  "mustRecommend": [
+    "merge-create-delete"
+  ],
+  "mustNotRecommend": [
+    "clean-apk-cache",
+    "copy-chown"
+  ],
+  "safeBytes": 19920047
+}

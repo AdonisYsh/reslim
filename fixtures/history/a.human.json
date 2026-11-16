@@ -1,0 +1,3 @@
+{"Comment":"buildkit.dockerfile.v0","CreatedAt":"2026-09-16T17:42:32+05:30","CreatedBy":"CMD [\"bash\"]","CreatedSince":"2 hours ago","ID":"sha256:f22e901f33baeb1a27e79150c84ae46c164fcde10d9b2615480b60b4028432a5","Size":"0B"}
+{"Comment":"buildkit.dockerfile.v0","CreatedAt":"2026-09-16T17:42:32+05:30","CreatedBy":"RUN /bin/sh -c apt-get update  \u0026\u0026 apt-get install -y build-essential  \u0026\u0026 apt-get install -y curl  \u0026\u0026 apt-get install -y git # buildkit","CreatedSince":"2 hours ago","ID":"\u003cmissing\u003e","Size":"532MB"}
+{"Comment":"debuerreotype 0.17","CreatedAt":"2026-08-24T05:30:00+05:30","CreatedBy":"# debian.sh --arch 'amd64' out/ 'trixie' '@1787529600'","CreatedSince":"3 weeks ago","ID":"\u003cmissing\u003e","Size":"134MB"}

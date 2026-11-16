@@ -1,0 +1,57 @@
+{
+  "alignmentStatus": "aligned",
+  "baseHistoryCount": 1,
+  "baseLayerCount": 1,
+  "baseBoundaryMethod": "diff-id-prefix",
+  "builder": "buildkit",
+  "realSizeAfterFix": 596209325,
+  "junkByCategory": {
+    "recommends-only": 34323613
+  },
+  "checks": {
+    "waste": {
+      "overwrittenBaseByUser": {
+        "bytes": 33466612,
+        "files": 991
+      }
+    },
+    "attribution": {
+      "layer1CertainBytes": 470707446,
+      "layer1CertainBytesByCommand": {
+        "1": 379330051,
+        "2": 27712604,
+        "3": 63664791
+      },
+      "layer1UnattributedBytes": 8099,
+      "mismatchedDockerfile": {
+        "layer1ContentBytes": 497861287,
+        "layer1CertainBytes": 470707446,
+        "layer1NonCertainBytes": 232916
+      }
+    },
+    "junk": {
+      "aptListsLayer1Bytes": 21564585,
+      "recommendsOnlyLeafBytes": 29699811
+    }
+  },
+  "mustRecommend": [
+    "clean-apt-same-run",
+    "no-install-recommends",
+    "remove-docs",
+    "remove-compilers",
+    "base-swap-alpine"
+  ],
+  "mustNotRecommend": [
+    "merge-create-delete",
+    "clean-apk-cache",
+    "pip-no-cache-dir",
+    "cache-mount",
+    "copy-chown",
+    "chown-before-run",
+    "dockerignore-git",
+    "multi-stage-split",
+    "reorder-instructions",
+    "base-swap-distroless"
+  ],
+  "safeBytes": 21564585
+}

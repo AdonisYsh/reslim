@@ -1,0 +1,99 @@
+name: reslim
+description: Measure a container image layer by layer, report what can come out, and fail the job on size limits.
+author: AdonisYsh
+branding:
+  icon: package
+  color: blue
+
+inputs:
+  image:
+    description: Image reference (already built or pulled on the runner) or path of a `docker save` archive.
+    required: true
+  dockerfile:
+    description: The Dockerfile that built the image. Needed for line-level fixes and annotations. Default is ./Dockerfile when present.
+    required: false
+    default: ''
+  context:
+    description: Build context directory, for .dockerignore fixes. Default is the Dockerfile's directory.
+    required: false
+    default: ''
+  base:
+    description: Base image reference or a file with its `docker image inspect` output. Default is the Dockerfile's FROM, when present on the runner.
+    required: false
+    default: ''
+  pull-base:
+    description: Pull the base image when it is not on the runner.
+    required: false
+    default: 'false'
+  max-size:
+    description: Fail when the uncompressed image size exceeds this (for example 500MB).
+    required: false
+    default: ''
+  max-compressed-size:
+    description: Fail when the compressed layers exceed this.
+    required: false
+    default: ''
+  max-savings:
+    description: Fail when safe savings left unused exceed this (0 fails on any).
+    required: false
+    default: ''
+  baseline:
+    description: Path of an earlier JSON report (for example from the default branch) to compare the size against. The step fails when the file does not exist, unless allow-missing-baseline is true.
+    required: false
+    default: ''
+  allow-missing-baseline:
+    description: Go on with a warning, and without the max-growth check, when the baseline file does not exist (for example on the first run).
+    required: false
+    default: 'false'
+  max-growth:
+    description: Fail when the image grew more than this against the baseline (a size or a percentage such as 5%).
+    required: false
+    default: ''
+  ignore:
+    description: Comma-separated rule ids to leave out.
+    required: false
+    default: ''
+  fix:
+    description: Write the safe rewrites into the Dockerfile in the workspace.
+    required: false
+    default: 'false'
+  fix-level:
+    description: With fix, safe (default) or review.
+    required: false
+    default: ''
+  timeout:
+    description: Seconds after which the analysis is stopped and the step fails (default 900; 0 for no limit).
+    required: false
+    default: ''
+  comment:
+    description: Post the report as a pull request comment, replacing the previous one (needs `pull-requests: write` and github-token).
+    required: false
+    default: 'false'
+  github-token:
+    description: Token for the pull request comment. Used for nothing else.
+    required: false
+    default: ${{ github.token }}
+  report-dir:
+    description: Directory for report.json, report.md and report.sarif. Default is reslim under the runner's temp directory.
+    required: false
+    default: ''
+
+outputs:
+  size:
+    description: Uncompressed image size in bytes.
+  compressed-size:
+    description: Compressed size in bytes; a gzip estimate when the archive stores its layers uncompressed and max-compressed-size is set, else empty for such an archive.
+  safe-savings:
+    description: Bytes that can be removed with no change in behaviour.
+  json:
+    description: Path of the JSON report (upload it from the default branch to use as a baseline).
+  markdown:
+    description: Path of the Markdown report.
+  sarif:
+    description: Path of the SARIF report, for github/codeql-action/upload-sarif.
+  exit-code:
+    description: 0 every check passed, 1 a check failed, 2 an input was wrong, 3 the image could not be analysed. The report outputs are set for 0 and 1 only.
+
+runs:
+  using: node24
+  main: action/main.mjs

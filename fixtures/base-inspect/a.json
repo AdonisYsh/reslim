@@ -1,0 +1,45 @@
+[
+    {
+        "Id": "sha256:f324c7ff54321e8d9c588493a20244965938ce0aa50bbd1022d38010e9ffc4b1",
+        "RepoTags": [
+            "debian:13.6"
+        ],
+        "RepoDigests": [
+            "debian@sha256:f324c7ff54321e8d9c588493a20244965938ce0aa50bbd1022d38010e9ffc4b1"
+        ],
+        "Comment": "debuerreotype 0.17",
+        "Created": "2026-08-24T00:00:00Z",
+        "Config": {
+            "Env": [
+                "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+            ],
+            "Cmd": [
+                "bash"
+            ]
+        },
+        "Architecture": "amd64",
+        "Os": "linux",
+        "Size": 49348233,
+        "RootFS": {
+            "Type": "layers",
+            "Layers": [
+                "sha256:31631a95db7cd650d1c826f269b9e93b57d9f418128bf7c5499b4403be4d44d0"
+            ]
+        },
+        "Metadata": {
+            "LastTagTime": "2026-09-16T12:06:33.592865211Z"
+        },
+        "Descriptor": {
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "digest": "sha256:f324c7ff54321e8d9c588493a20244965938ce0aa50bbd1022d38010e9ffc4b1",
+            "size": 8933
+        },
+        "Identity": {
+            "Pull": [
+                {
+                    "Repository": "docker.io/library/debian"
+                }
+            ]
+        }
+    }
+]

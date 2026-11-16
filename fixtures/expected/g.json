@@ -1,0 +1,18 @@
+{
+  "alignmentStatus": "aligned",
+  "baseHistoryCount": 2,
+  "baseLayerCount": 1,
+  "baseBoundaryMethod": "diff-id-prefix",
+  "builder": "buildkit",
+  "mustRecommend": [],
+  "mustNotRecommend": [
+    "merge-create-delete",
+    "clean-apt-same-run",
+    "clean-apk-cache",
+    "pip-no-cache-dir",
+    "cache-mount",
+    "copy-chown",
+    "chown-before-run"
+  ],
+  "safeBytes": 0
+}

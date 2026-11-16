@@ -1,0 +1,5 @@
+{"Comment":"buildkit.dockerfile.v0","CreatedAt":"2026-09-16T17:51:18+05:30","CreatedBy":"CMD [\"sh\"]","CreatedSince":"2 hours ago","ID":"sha256:40ec9ad9c17fd295489b79e48d34c51b733a0bcea03e3a6fc6d55c3ee4862303","Size":"0B"}
+{"Comment":"buildkit.dockerfile.v0","CreatedAt":"2026-09-16T17:51:18+05:30","CreatedBy":"RUN /bin/sh -c apk add --no-cache jq bash # buildkit","CreatedSince":"2 hours ago","ID":"\u003cmissing\u003e","Size":"3.38MB"}
+{"Comment":"buildkit.dockerfile.v0","CreatedAt":"2026-09-16T17:51:09+05:30","CreatedBy":"RUN /bin/sh -c apk update \u0026\u0026 apk add curl ca-certificates # buildkit","CreatedSince":"2 hours ago","ID":"\u003cmissing\u003e","Size":"9.62MB"}
+{"Comment":"buildkit.dockerfile.v0","CreatedAt":"2026-06-16T05:31:29+05:30","CreatedBy":"CMD [\"/bin/sh\"]","CreatedSince":"3 months ago","ID":"\u003cmissing\u003e","Size":"0B"}
+{"Comment":"buildkit.dockerfile.v0","CreatedAt":"2026-06-16T05:31:29+05:30","CreatedBy":"ADD alpine-minirootfs-3.24.1-x86_64.tar.gz / # buildkit","CreatedSince":"3 months ago","ID":"\u003cmissing\u003e","Size":"9.07MB"}

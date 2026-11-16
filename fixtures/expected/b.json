@@ -1,0 +1,57 @@
+{
+  "alignmentStatus": "aligned",
+  "baseHistoryCount": 9,
+  "baseLayerCount": 5,
+  "baseBoundaryMethod": "diff-id-prefix",
+  "builder": "buildkit",
+  "junkByCategory": {
+    "dev-dependencies": 0
+  },
+  "checks": {
+    "waste": {
+      "chownCopies": [
+        {
+          "storedIn": 6,
+          "hiddenBy": 8,
+          "files": 50,
+          "bytes": 1246593,
+          "directory": "usr/src/app"
+        },
+        {
+          "storedIn": 7,
+          "hiddenBy": 8,
+          "files": 2041,
+          "bytes": 14855777,
+          "directory": "usr/src/app/node_modules"
+        }
+      ]
+    },
+    "attribution": {
+      "copyDestLayer6Bytes": 1246593,
+      "chownTargetLayer8Bytes": 1323420
+    },
+    "junk": {
+      "gitDirLayer8Bytes": 1166495,
+      "npmCacheLayer7Bytes": [
+        3601591,
+        1387460
+      ]
+    }
+  },
+  "mustRecommend": [
+    "cache-mount",
+    "copy-chown",
+    "chown-before-run",
+    "dockerignore-git",
+    "reorder-instructions",
+    "base-swap-alpine"
+  ],
+  "mustNotRecommend": [
+    "clean-apt-same-run",
+    "merge-create-delete",
+    "pip-no-cache-dir",
+    "multi-stage-split",
+    "remove-compilers"
+  ],
+  "safeBytes": 19844828
+}

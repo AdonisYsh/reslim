@@ -1,0 +1,356 @@
+// dockerfile-edit.js — applies edit operations to a parsed Dockerfile and proves
+// the result still parses to what the edits meant. Pure and synchronous.
+//
+//   applyEdits(model, ops) → { text, changes, dockerignore }
+//   rewriteOf(model, ops)  → { rewrites: Rewrite[] } | { error: string }
+//
+// The rules never write Dockerfile text themselves: they emit operations, and
+// the same operations serve the per-recommendation rewrite shown in the report
+// and the joint `--fix` output, so several recommendations can edit one RUN.
+//
+// Operations (instruction indices are those of `model.instructions`):
+//   { op:'append', ins, command }          add ` && command` at the end of a RUN
+//   { op:'sub', ins, pattern, with }       regex replace inside a RUN's command text
+//   { op:'body', ins, text }               replace a RUN's command text
+//   { op:'mount', ins, value }             add `--mount=value` to a RUN
+//   { op:'flag', ins, value }              add `--value` to a COPY/ADD
+//   { op:'remove', ins }                   delete an instruction
+//   { op:'merge', from, to }               join consecutive RUNs from..to with `&&`
+//   { op:'lines', lineStart, lineEnd, text }   replace whole lines (not combinable)
+//   { op:'dockerignore', lines }           lines to add to .dockerignore
+// Any op may carry `check(newInstruction, newModel) → boolean`, run by the
+// verification against the instruction as re-parsed from the edited text.
+//
+// Only a RUN that `editableRun` accepts is edited: shell form, split by the
+// parser (`commands !== null`), no heredoc, default escape character. Anything
+// else throws EditError, and the caller reports the recommendation without a
+// rewrite instead of guessing.
+//
+// Verification (`verify`): the edited text is parsed again. It must not gain
+// parse errors, must hold exactly the expected number of instructions, and
+// every edited RUN must split into exactly the commands the edits imply (the
+// original commands plus one per append). This is what catches an append that
+// lands inside a trailing `# comment`, or a merge that changes the splitting.
+
+import { parseDockerfile } from './dockerfile.js';
+
+export class EditError extends Error {}
+
+/** @param {import('./types.js').DockerfileModel} model */
+export function editableRun(model, ins) {
+  return Boolean(ins) && ins.keyword === 'RUN' && ins.form === 'shell' && Array.isArray(ins.commands)
+    && ins.commands.length > 0 && ins.heredocs.length === 0
+    && (model.escapeChar === null || model.escapeChar === undefined || model.escapeChar === '\\')
+    && !ins.raw.includes('\r');
+}
+
+/** Splits a RUN's raw text into its keyword, its flags and the command text. */
+function splitRun(raw) {
+  const m = /^([ \t]*RUN)(?=[ \t\\])/i.exec(raw);
+  if (!m) throw new EditError('not a RUN instruction');
+  let k = m[0].length;
+  const flags = [];
+  for (;;) {
+    const gap = /^(?:[ \t]+|\\[ \t]*\n)*/.exec(raw.slice(k))[0];
+    const rest = raw.slice(k + gap.length);
+    const flag = /^--[A-Za-z][\w-]*(?:=\S+)?(?=[ \t\\]|$)/.exec(rest);
+    if (!flag) {
+      k += gap.length;
+      break;
+    }
+    flags.push(flag[0]);
+    k += gap.length + flag[0].length;
+  }
+  return { head: raw.slice(0, k), flags, body: raw.slice(k) };
+}
+
+function mergeRanges(ranges) {
+  const sorted = ranges.map((r) => [...r]).sort((a, b) => a[0] - b[0]);
+  const out = [];
+  for (const r of sorted) {
+    const last = out[out.length - 1];
+    if (last && r[0] <= last[1]) last[1] = Math.max(last[1], r[1]);
+    else out.push(r);
+  }
+  return out;
+}
+
+/**
+ * @param {import('./types.js').DockerfileModel} model
+ * @param {object[]} ops
+ * @returns {{ text: string, changes: { lineStart: number, lineEnd: number, lines: string[] }[],
+ *             dockerignore: string[], plan: object }}
+ */
+export function applyEdits(model, ops) {
+  const instructions = model.instructions;
+  const state = new Map();
+  const get = (i) => {
+    if (!instructions[i]) throw new EditError(`no instruction ${i}`);
+    if (!state.has(i)) state.set(i, { mounts: [], flags: [], subs: [], appends: [], body: null, removed: false });
+    return state.get(i);
+  };
+  const merges = [];
+  const lineOps = [];
+  const dockerignore = [];
+  for (const op of ops) {
+    if (op.op === 'append') get(op.ins).appends.push(op.command);
+    else if (op.op === 'sub') get(op.ins).subs.push(op);
+    else if (op.op === 'body') get(op.ins).body = op.text;
+    else if (op.op === 'mount') {
+      const s = get(op.ins);
+      if (!s.mounts.includes(op.value)) s.mounts.push(op.value);
+    } else if (op.op === 'flag') {
+      const s = get(op.ins);
+      if (!s.flags.includes(op.value)) s.flags.push(op.value);
+    } else if (op.op === 'remove') get(op.ins).removed = true;
+    else if (op.op === 'merge') merges.push([op.from, op.to]);
+    else if (op.op === 'lines') lineOps.push(op);
+    else if (op.op === 'dockerignore') {
+      for (const l of op.lines) if (!dockerignore.includes(l)) dockerignore.push(l);
+    } else throw new EditError(`unknown op ${op.op}`);
+  }
+
+  const renderRun = (i) => {
+    const ins = instructions[i];
+    if (!editableRun(model, ins)) throw new EditError(`line ${ins.lineStart}: this RUN cannot be edited mechanically`);
+    const s = state.get(i) ?? { mounts: [], flags: [], subs: [], appends: [], body: null };
+    const parts = splitRun(ins.raw);
+    let body = parts.body;
+    if (s.body !== null) body = s.body;
+    for (const sub of s.subs) {
+      const next = body.replace(sub.pattern, sub.with);
+      if (next === body) throw new EditError(`line ${ins.lineStart}: nothing to change for ${sub.pattern}`);
+      body = next;
+    }
+    body = body.trimEnd();
+    if (/[;&|\\]$/.test(body)) throw new EditError(`line ${ins.lineStart}: the command ends with an operator`);
+    // A command the RUN already ends with is not appended again (a second --fix before a rebuild).
+    const tail = s.body !== null ? [] : ins.commands.map((c) => c.text);
+    let appended = 0;
+    for (const c of s.appends) {
+      if (tail.length > 0 && tail[tail.length - 1] === c) continue;
+      body += ` \\\n && ${c}`;
+      tail.push(c);
+      appended++;
+    }
+    const mounts = s.mounts.map((v) => `--mount=${v}`).filter((f) => !parts.flags.includes(f));
+    if (s.body === null && s.subs.length === 0 && s.appends.length + s.mounts.length > 0 && appended + mounts.length === 0) {
+      throw new EditError(`line ${ins.lineStart}: the change is already in the Dockerfile`);
+    }
+    return { ins, parts, body, mounts, bodyReplaced: s.body !== null, appends: appended };
+  };
+  const runText = (r) => {
+    if (r.mounts.length === 0) return r.parts.head + r.body;
+    const flags = [...r.parts.flags, ...r.mounts];
+    return `RUN ${flags.join(' \\\n    ')} \\\n    ${r.body}`;
+  };
+
+  const lines = model.text.split('\n');
+  const changes = [];
+  const plan = { removed: new Set(), groups: [], edited: new Map() };
+  const inGroup = new Set();
+
+  for (const [from, to] of mergeRanges(merges)) {
+    const members = [];
+    for (let i = from; i <= to; i++) {
+      const ins = instructions[i];
+      if (!ins || ins.stage !== instructions[from].stage) throw new EditError('a merge must stay inside one stage');
+      inGroup.add(i);
+      if (state.get(i)?.removed) {
+        plan.removed.add(i);
+        continue;
+      }
+      if (ins.keyword !== 'RUN') throw new EditError(`line ${ins.lineStart}: only RUN instructions can be merged`);
+      members.push(renderRun(i));
+    }
+    if (members.length === 0) throw new EditError('nothing left to merge');
+    const shell = JSON.stringify(members[0].ins.shell);
+    if (members.some((m) => JSON.stringify(m.ins.shell) !== shell)) throw new EditError('the RUNs use different shells');
+    const flags = [];
+    for (const m of members) for (const f of [...m.parts.flags, ...m.mounts]) if (!flags.includes(f)) flags.push(f);
+    // Comment lines between the merged RUNs are kept, above the merged instruction.
+    const kept = [];
+    for (let i = from; i < to; i++) {
+      for (let l = instructions[i].lineEnd + 1; l < instructions[i + 1].lineStart; l++) {
+        if (lines[l - 1].trim() !== '') kept.push(lines[l - 1]);
+      }
+    }
+    const head = flags.length === 0 ? 'RUN ' : `RUN ${flags.join(' \\\n    ')} \\\n    `;
+    const text = head + members.map((m) => m.body.replace(/^\s+/, '')).join(' \\\n && ');
+    changes.push({ lineStart: instructions[from].lineStart, lineEnd: instructions[to].lineEnd, lines: [...kept, ...text.split('\n')] });
+    plan.groups.push({
+      first: members[0].ins.index,
+      members: members.map((m) => m.ins.index),
+      commands: members.some((m) => m.bodyReplaced) ? null
+        : members.reduce((n, m) => n + m.ins.commands.length + m.appends, 0),
+    });
+  }
+
+  for (const [i, s] of state) {
+    if (inGroup.has(i)) continue;
+    const ins = instructions[i];
+    if (s.removed) {
+      let lineEnd = ins.lineEnd;
+      const before = ins.lineStart >= 2 ? lines[ins.lineStart - 2] : '';
+      if (before.trim() === '' && lineEnd < lines.length && lines[lineEnd].trim() === '') lineEnd++;
+      changes.push({ lineStart: ins.lineStart, lineEnd, lines: [] });
+      plan.removed.add(i);
+      continue;
+    }
+    if (ins.keyword === 'RUN') {
+      if (s.flags.length > 0) throw new EditError('instruction flags are for COPY and ADD');
+      const r = renderRun(i);
+      changes.push({ lineStart: ins.lineStart, lineEnd: ins.lineEnd, lines: runText(r).split('\n') });
+      plan.edited.set(i, r.bodyReplaced ? null : ins.commands.length + r.appends);
+    } else if (ins.keyword === 'COPY' || ins.keyword === 'ADD') {
+      if (s.mounts.length + s.subs.length + s.appends.length > 0 || s.body !== null) {
+        throw new EditError(`line ${ins.lineStart}: ${ins.keyword} takes flags only`);
+      }
+      const m = /^([ \t]*(?:COPY|ADD))(?=[ \t])/i.exec(ins.raw);
+      if (!m || ins.heredocs.length > 0) throw new EditError(`line ${ins.lineStart}: cannot add a flag here`);
+      const present = s.flags.find((f) => Object.hasOwn(ins.flags ?? {}, f.split('=')[0]));
+      if (present) throw new EditError(`line ${ins.lineStart}: ${ins.keyword} already has --${present.split('=')[0]}`);
+      const text = `${m[1]} ${s.flags.map((f) => `--${f}`).join(' ')}${ins.raw.slice(m[1].length)}`;
+      changes.push({ lineStart: ins.lineStart, lineEnd: ins.lineEnd, lines: text.split('\n') });
+      plan.edited.set(i, null);
+    } else {
+      throw new EditError(`line ${ins.lineStart}: ${ins.keyword} cannot be edited`);
+    }
+  }
+
+  for (const op of lineOps) changes.push({ lineStart: op.lineStart, lineEnd: op.lineEnd, lines: op.text.split('\n'), free: true });
+  changes.sort((a, b) => a.lineStart - b.lineStart);
+  for (let i = 1; i < changes.length; i++) {
+    if (changes[i].lineStart <= changes[i - 1].lineEnd) throw new EditError('two edits touch the same lines');
+  }
+
+  const out = [];
+  let line = 1;
+  for (const c of changes) {
+    for (; line < c.lineStart; line++) out.push(lines[line - 1]);
+    out.push(...c.lines);
+    line = c.lineEnd + 1;
+  }
+  for (; line <= lines.length; line++) out.push(lines[line - 1]);
+  plan.free = lineOps.length > 0;
+  return { text: out.join('\n'), changes, dockerignore, plan };
+}
+
+/**
+ * Re-parses the edited text and checks it against what the edits meant.
+ * @returns {string|null} the reason it failed, or null
+ */
+export function verify(model, ops, result) {
+  const next = parseDockerfile(result.text);
+  const errors = (m) => m.issues.filter((i) => i.severity === 'error').length;
+  if (errors(next) > errors(model)) return 'the edited Dockerfile has a parse error';
+  const { plan } = result;
+  if (plan.free) return null; // whole-line replacements are checked by their own rule
+  const newIndex = new Map();
+  const absorbed = new Map();
+  for (const g of plan.groups) for (const m of g.members) if (m !== g.first) absorbed.set(m, g.first);
+  let n = 0;
+  for (const ins of model.instructions) {
+    if (plan.removed.has(ins.index)) continue;
+    if (absorbed.has(ins.index)) {
+      newIndex.set(ins.index, newIndex.get(absorbed.get(ins.index)));
+      continue;
+    }
+    newIndex.set(ins.index, n++);
+  }
+  if (next.instructions.length !== n) return 'the edit changed the number of instructions unexpectedly';
+  const expectRun = (oldIndex, commands) => {
+    const ins = next.instructions[newIndex.get(oldIndex)];
+    if (!ins || ins.keyword !== 'RUN' || !Array.isArray(ins.commands)) return 'an edited RUN no longer splits into commands';
+    if (commands !== null && ins.commands.length !== commands) return 'an edited RUN does not hold the expected commands';
+    return null;
+  };
+  for (const g of plan.groups) {
+    const bad = expectRun(g.first, g.commands);
+    if (bad) return bad;
+  }
+  for (const [i, commands] of plan.edited) {
+    if (model.instructions[i].keyword !== 'RUN') continue;
+    const bad = expectRun(i, commands);
+    if (bad) return bad;
+  }
+  for (const op of ops) {
+    if (typeof op.check !== 'function') continue;
+    const at = op.ins ?? op.from;
+    if (plan.removed.has(at)) continue;
+    const ins = next.instructions[newIndex.get(at)];
+    if (!ins || !op.check(ins, next)) return 'the edit did not have the intended effect';
+  }
+  return null;
+}
+
+/**
+ * The rewrites one set of operations stands for, verified.
+ * @returns {{ rewrites: import('./types.js').Rewrite[], text: string } | { error: string }}
+ */
+export function rewriteOf(model, ops) {
+  if (!ops || ops.length === 0) return { error: 'no mechanical edit exists for this change' };
+  let result;
+  try {
+    result = applyEdits(model, ops);
+  } catch (e) {
+    if (e instanceof EditError) return { error: e.message };
+    throw e;
+  }
+  const bad = verify(model, ops, result);
+  if (bad) return { error: bad };
+  const rewrites = [];
+  if (result.changes.length > 0) {
+    const lines = model.text.split('\n');
+    const lineStart = result.changes[0].lineStart;
+    const lineEnd = Math.max(...result.changes.map((c) => c.lineEnd));
+    const out = [];
+    let line = lineStart;
+    for (const c of result.changes) {
+      for (; line < c.lineStart; line++) out.push(lines[line - 1]);
+      out.push(...c.lines);
+      line = c.lineEnd + 1;
+    }
+    for (; line <= lineEnd; line++) out.push(lines[line - 1]);
+    rewrites.push({ file: 'Dockerfile', lineStart, lineEnd, replacement: out.join('\n') });
+  }
+  if (result.dockerignore.length > 0) {
+    rewrites.push({ file: '.dockerignore', lineStart: 0, lineEnd: 0, replacement: `${result.dockerignore.join('\n')}\n` });
+  }
+  return { rewrites, text: result.text };
+}
+
+/**
+ * Applies the operations of several recommendations together, in the order
+ * given. A set that cannot be combined with the ones already accepted (or that
+ * fails verification in combination) is skipped, never half-applied.
+ * @param {import('./types.js').DockerfileModel} model
+ * @param {{ id: string, ops: object[] }[]} sets
+ * @returns {{ text: string, dockerignore: string[], applied: string[], skipped: { id: string, reason: string }[] }}
+ */
+export function applyAll(model, sets) {
+  let accepted = [];
+  let best = { text: model.text, dockerignore: [] };
+  const applied = [];
+  const skipped = [];
+  for (const set of sets) {
+    const trial = [...accepted, ...set.ops];
+    let reason = null;
+    let result = null;
+    try {
+      result = applyEdits(model, trial);
+      reason = verify(model, trial, result);
+    } catch (e) {
+      if (!(e instanceof EditError)) throw e;
+      reason = e.message;
+    }
+    if (reason !== null) {
+      skipped.push({ id: set.id, reason });
+      continue;
+    }
+    accepted = trial;
+    best = result;
+    applied.push(set.id);
+  }
+  return { text: best.text, dockerignore: best.dockerignore, applied, skipped };
+}

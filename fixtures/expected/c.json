@@ -1,0 +1,44 @@
+{
+  "alignmentStatus": "aligned",
+  "baseHistoryCount": 10,
+  "baseLayerCount": 5,
+  "baseBoundaryMethod": "diff-id-prefix",
+  "builder": "buildkit",
+  "checks": {
+    "attribution": {
+      "layer7Groups": [
+        {
+          "rule": "program-cache",
+          "evidence": "go",
+          "bytes": 92362209
+        },
+        {
+          "rule": "output-flag",
+          "evidence": "go -o /usr/local/bin/hello-api",
+          "bytes": 9718100
+        }
+      ]
+    },
+    "junk": {
+      "buildCacheLayer7Bytes": 92296671,
+      "debugSymbolsLayer7": {
+        "bytes": 537312,
+        "bytesMax": 3131619
+      },
+      "gnuStripSavingBytes": 3121212
+    }
+  },
+  "mustRecommend": [
+    "cache-mount",
+    "strip-binaries",
+    "multi-stage-split",
+    "base-swap-distroless"
+  ],
+  "mustNotRecommend": [
+    "base-swap-alpine",
+    "clean-apt-same-run",
+    "remove-compilers",
+    "merge-create-delete"
+  ],
+  "safeBytes": 92296671
+}

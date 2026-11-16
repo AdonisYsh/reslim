@@ -1,0 +1,53 @@
+[
+    {
+        "Id": "sha256:cf6fca6641884b8433441b2b0652976f975e1d0fdd26d177eaaf8596087f3125",
+        "RepoTags": [
+            "golang:1.27.1-alpine3.24"
+        ],
+        "RepoDigests": [
+            "golang@sha256:cf6fca6641884b8433441b2b0652976f975e1d0fdd26d177eaaf8596087f3125"
+        ],
+        "Comment": "buildkit.dockerfile.v0",
+        "Created": "2026-09-01T23:25:09.254383788Z",
+        "Config": {
+            "Env": [
+                "PATH=/go/bin:/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                "GOLANG_VERSION=1.27.1",
+                "GOTOOLCHAIN=local",
+                "GOPATH=/go"
+            ],
+            "Cmd": [
+                "/bin/sh"
+            ],
+            "WorkingDir": "/go"
+        },
+        "Architecture": "amd64",
+        "Os": "linux",
+        "Size": 75183910,
+        "RootFS": {
+            "Type": "layers",
+            "Layers": [
+                "sha256:34884abbe92863fce933ed7c39c0e045631af0ed86d5cc0dfbdf9fdca426ce3c",
+                "sha256:18c7edbe30aef74ad62f91280f38217450cb64208e1d7d78ebe54c66ca0a1fd2",
+                "sha256:625fa9def29bca29945e6ac5ce53d881c6b884fad9dd372180c605b8cfb05bb2",
+                "sha256:e4e8e992d23d674f30f1394fb652b6981c650dad1a369816cd6ac23213295b60",
+                "sha256:5f70bf18a086007016e948b04aed3b82103a36bea41755b6cddfaf10ace3c6ef"
+            ]
+        },
+        "Metadata": {
+            "LastTagTime": "2026-09-16T12:06:42.605298378Z"
+        },
+        "Descriptor": {
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "digest": "sha256:cf6fca6641884b8433441b2b0652976f975e1d0fdd26d177eaaf8596087f3125",
+            "size": 10293
+        },
+        "Identity": {
+            "Pull": [
+                {
+                    "Repository": "docker.io/library/golang"
+                }
+            ]
+        }
+    }
+]

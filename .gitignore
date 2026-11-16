@@ -1,0 +1,7 @@
+node_modules/
+*.tar
+*.tar.gz
+*.bak
+.DS_Store
+# The real `docker save` archives the tests read.
+!fixtures/real/*.tar

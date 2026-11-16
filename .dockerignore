@@ -1,0 +1,7 @@
+.git
+.github
+fixtures
+tests
+tools
+*.md
+*.tar

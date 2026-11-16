@@ -1,0 +1,15 @@
+{"Comment":"buildkit.dockerfile.v0","CreatedAt":"2026-09-16T17:48:50+05:30","CreatedBy":"CMD [\"hello-api\"]","CreatedSince":"2 hours ago","ID":"sha256:17e0d2629ba343d96cbd0aee72b2f60aae457d136e6e5645c75e64bbdbb73ff3","Size":"0B"}
+{"Comment":"buildkit.dockerfile.v0","CreatedAt":"2026-09-16T17:48:50+05:30","CreatedBy":"EXPOSE [8080/tcp]","CreatedSince":"2 hours ago","ID":"\u003cmissing\u003e","Size":"0B"}
+{"Comment":"buildkit.dockerfile.v0","CreatedAt":"2026-09-16T17:48:50+05:30","CreatedBy":"RUN /bin/sh -c go build -o /usr/local/bin/hello-api . # buildkit","CreatedSince":"2 hours ago","ID":"\u003cmissing\u003e","Size":"108MB"}
+{"Comment":"buildkit.dockerfile.v0","CreatedAt":"2026-09-16T17:48:45+05:30","CreatedBy":"COPY . . # buildkit","CreatedSince":"2 hours ago","ID":"\u003cmissing\u003e","Size":"20.5kB"}
+{"Comment":"buildkit.dockerfile.v0","CreatedAt":"2026-09-16T17:23:34+05:30","CreatedBy":"WORKDIR /src","CreatedSince":"2 hours ago","ID":"\u003cmissing\u003e","Size":"8.19kB"}
+{"Comment":"buildkit.dockerfile.v0","CreatedAt":"2026-09-02T04:55:09+05:30","CreatedBy":"WORKDIR /go","CreatedSince":"2 weeks ago","ID":"\u003cmissing\u003e","Size":"4.1kB"}
+{"Comment":"buildkit.dockerfile.v0","CreatedAt":"2026-09-02T04:55:09+05:30","CreatedBy":"RUN /bin/sh -c mkdir -p \"$GOPATH/src\" \"$GOPATH/bin\" \u0026\u0026 chmod -R 1777 \"$GOPATH\" # buildkit","CreatedSince":"2 weeks ago","ID":"\u003cmissing\u003e","Size":"16.4kB"}
+{"Comment":"buildkit.dockerfile.v0","CreatedAt":"2026-09-02T04:55:06+05:30","CreatedBy":"COPY /target/ / # buildkit","CreatedSince":"2 weeks ago","ID":"\u003cmissing\u003e","Size":"296MB"}
+{"Comment":"buildkit.dockerfile.v0","CreatedAt":"2026-09-02T04:55:06+05:30","CreatedBy":"ENV PATH=/go/bin:/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin","CreatedSince":"2 weeks ago","ID":"\u003cmissing\u003e","Size":"0B"}
+{"Comment":"buildkit.dockerfile.v0","CreatedAt":"2026-09-02T04:55:06+05:30","CreatedBy":"ENV GOPATH=/go","CreatedSince":"2 weeks ago","ID":"\u003cmissing\u003e","Size":"0B"}
+{"Comment":"buildkit.dockerfile.v0","CreatedAt":"2026-09-02T04:55:06+05:30","CreatedBy":"ENV GOTOOLCHAIN=local","CreatedSince":"2 weeks ago","ID":"\u003cmissing\u003e","Size":"0B"}
+{"Comment":"buildkit.dockerfile.v0","CreatedAt":"2026-09-02T04:55:06+05:30","CreatedBy":"ENV GOLANG_VERSION=1.27.1","CreatedSince":"2 weeks ago","ID":"\u003cmissing\u003e","Size":"0B"}
+{"Comment":"buildkit.dockerfile.v0","CreatedAt":"2026-09-02T04:54:59+05:30","CreatedBy":"RUN /bin/sh -c apk add --no-cache ca-certificates # buildkit","CreatedSince":"2 weeks ago","ID":"\u003cmissing\u003e","Size":"1.22MB"}
+{"Comment":"buildkit.dockerfile.v0","CreatedAt":"2026-06-16T05:31:29+05:30","CreatedBy":"CMD [\"/bin/sh\"]","CreatedSince":"3 months ago","ID":"\u003cmissing\u003e","Size":"0B"}
+{"Comment":"buildkit.dockerfile.v0","CreatedAt":"2026-06-16T05:31:29+05:30","CreatedBy":"ADD alpine-minirootfs-3.24.1-x86_64.tar.gz / # buildkit","CreatedSince":"3 months ago","ID":"\u003cmissing\u003e","Size":"9.07MB"}

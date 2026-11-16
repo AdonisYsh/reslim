@@ -1,0 +1,22 @@
+{
+  "alignmentStatus": "aligned",
+  "baseHistoryCount": 1,
+  "baseLayerCount": 1,
+  "baseBoundaryMethod": "diff-id-prefix",
+  "builder": "legacy",
+  "checks": {
+    "waste": {
+      "overwrittenBaseByUser": {
+        "bytes": 33466612
+      }
+    }
+  },
+  "mustRecommend": [
+    "clean-apt-same-run",
+    "remove-compilers"
+  ],
+  "mustNotRecommend": [
+    "merge-create-delete"
+  ],
+  "safeBytes": 21564585
+}

@@ -1,0 +1,22 @@
+{
+  "alignmentStatus": "aligned",
+  "baseHistoryCount": 2,
+  "baseLayerCount": 1,
+  "baseBoundaryMethod": "diff-id-prefix",
+  "builder": "buildkit",
+  "checks": {
+    "junk": {
+      "apkCacheLayer1Bytes": 3045116,
+      "logsLayer2Bytes": 1355
+    }
+  },
+  "mustRecommend": [
+    "clean-apk-cache"
+  ],
+  "mustNotRecommend": [
+    "clean-apt-same-run",
+    "base-swap-alpine",
+    "merge-create-delete"
+  ],
+  "safeBytes": 3045116
+}

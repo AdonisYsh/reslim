@@ -166,11 +166,17 @@ test('sandbox: the analysis process reads its copies of the inputs, writes its w
       try { await import('node:sqlite'); tried.importSqlite = 'allowed'; } catch (e) { tried.importSqlite = e.code ?? e.message; }
       console.log(JSON.stringify(tried));`;
     const flags = confinement(staged);
-    const r = await spawnCollect(spawn, process.execPath, [...flags, '--input-type=module', '-e', probe], { env: {} });
+    // From the work directory, as the supervisor starts it: Node before 22.23.5/24.14-ish lets node:trace_events write
+    // its log into the current directory past the grants, so where that is matters (the lockdown also refuses the module).
+    const r = await spawnCollect(spawn, process.execPath, [...flags, '--input-type=module', '-e', probe], { env: {}, cwd: sandbox.workdir });
     assert.equal(r.code, 0, r.err);
     const tried = JSON.parse(r.out);
-    const allowed = Object.keys(tried).filter((k) => tried[k] === 'allowed').sort();
+    const allowed = Object.keys(tried).filter((k) => tried[k] === 'allowed' && k !== 'traceEvents').sort();
     assert.deepEqual(allowed, ['readDockerfile', 'readImage', 'writeWork'], JSON.stringify(tried));
+    const { readdir } = await import('node:fs/promises');
+    for (const dir of [box.dir, process.cwd()]) {
+      assert.deepEqual((await readdir(dir)).filter((n) => n.startsWith('node_trace')), [], `no trace log written to ${dir}`);
+    }
     if (process.allowedNodeEnvironmentFlags.has('--no-experimental-sqlite')) assert.equal(tried.importSqlite, 'ERR_UNKNOWN_BUILTIN_MODULE');
     // Node writes its diagnostic files to the work directory; V8's flags cannot be changed once it runs: trying ends the process.
     assert.ok(flags.includes(`--diagnostic-dir=${sandbox.workdir}`), flags.join(' '));
@@ -376,6 +382,57 @@ test('sandbox: no link the analysis process can name leads it past its grants, t
     await box.remove();
   }
 }, { timeoutMs: 60_000 });
+
+test('sandbox: the link probe finds no way to a link on this Node, and finds one on a Node that does not confine', async (t) => {
+  if (!isNode) t.skip('Node only');
+  if (process.platform === 'win32') t.skip('POSIX links');
+  const { readdir } = await import('node:fs/promises');
+  const { linkSafety, permission, probeLinks } = await import('../cli/supervise.mjs');
+  const box = await tempDir();
+  try {
+    // This Node (22.22, 24.13, 25.3 or newer: bin/reslim.mjs) refuses every way; once per process, the same answer.
+    assert.deepEqual(await probeLinks({ parent: box.dir }), { made: false });
+    assert.equal(linkSafety(), linkSafety());
+    assert.deepEqual(await linkSafety(), { made: false });
+    // The same probe with the permission model left out: the links are made, and found.
+    assert.deepEqual(await probeLinks({ parent: box.dir, options: () => [] }), { made: true });
+    // With the permission model but a grant too wide (the whole temporary directory written): a hard link is made.
+    assert.deepEqual(await probeLinks({ parent: box.dir, options: (read) => permission(read, [box.dir]) }), { made: true });
+    // A probe that cannot run, or does not end, tells nothing: not a pass.
+    const failed = await probeLinks({ parent: box.dir, options: () => ['--no-such-option'] });
+    assert.equal(failed.made, null);
+    assert.match(failed.why, /ended with 9/);
+    const stalled = await probeLinks({ parent: box.dir, options: () => ['-e', 'setInterval(() => {}, 1000)', '--'], ms: 300 });
+    assert.equal(stalled.made, null);
+    assert.match(stalled.why, /did not end in time/);
+    assert.deepEqual(await probeLinks({ parent: box.path('missing') }).then((r) => r.made), null);
+    // Each probe removes what it made.
+    assert.deepEqual(await readdir(box.dir), []);
+  } finally {
+    await box.remove();
+  }
+}, { timeoutMs: 30_000 });
+
+test('sandbox: on a Node that lets a confined process make links, nothing is analysed: exit 2; when that is unknown, exit 3', async (t) => {
+  if (!isNode) t.skip('Node only');
+  if (process.platform === 'win32') t.skip('the stand-in is a shell script');
+  const box = await tempDir();
+  try {
+    const stdout = sink();
+    const stderr = sink();
+    assert.equal(await superviseStandIn(box, 'print', { stdout, stderr, links: { made: true } }), 2);
+    assert.equal(stderr.text, `reslim: this Node (v${process.versions.node}) lets a confined process create links past its permissions; `
+      + 'use Node 22.22, 24.13, 25.3 or newer.\n');
+    // The stand-in for the analysis process never started.
+    assert.equal(stdout.text, '');
+    const unknown = sink();
+    assert.equal(await superviseStandIn(box, 'print', { stdout, stderr: unknown, links: { made: null, why: 'it ended with 9' } }), 3);
+    assert.match(unknown.text, /^reslim: could not check that this Node confines the analysis process: it ended with 9\. Nothing was checked\.\n$/);
+    assert.equal(stdout.text, '');
+  } finally {
+    await box.remove();
+  }
+}, { timeoutMs: 30_000 });
 
 test('sandbox: the analysis process sees none of the job\'s environment', async (t) => {
   if (!isNode) t.skip('Node only');

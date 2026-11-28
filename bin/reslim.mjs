@@ -3,11 +3,14 @@
 // Its exit code is 0, 1, 2 or 3, and 1 only ever means "a check failed": whatever
 // goes wrong in this process ends as 3, never as Node's own 1.
 
-// 22.15: the permission model under its stable name (an older one let the analysis make links past its
-// grants), module.registerHooks for the analysis process's lockdown, and zstd.
+// 22.22, 24.13 and 25.3, January 2026's security releases (CVE-2025-55130): an older permission model lets the analysis
+// make a symbolic link to a directory it may read, and climb out of its grants through it (Node 23 never had the fix).
+// cli/supervise.mjs's probeLinks is what holds; this says so first. They have module.registerHooks for the analysis
+// process's lockdown, and zstd.
 const [major, minor] = process.versions.node.split('.').map(Number);
-if (!(major > 22 || (major === 22 && minor >= 15))) {
-  process.stderr.write(`reslim: Node 22.15 or newer is required (this is ${process.versions.node}).\n`);
+const FIXED = new Map([[22, 22], [24, 13], [25, 3]]);
+if (!(major >= 26 || minor >= (FIXED.get(major) ?? Infinity))) {
+  process.stderr.write(`reslim: Node 22.22, 24.13, 25.3 or newer is required (this is ${process.versions.node}).\n`);
   process.exit(2);
 }
 

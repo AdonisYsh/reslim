@@ -18,8 +18,10 @@
 //     the analysis could name, or a granted path someone could rebuild with a
 //     link in it, would let it past every one of these permissions
 //     (cli/plan.mjs, `stage` and `grants`). It cannot make a link itself:
-//     fs.symlink needs permission for everything, and fs.cp only copies the
-//     links it can read. No WASI instance, inspector, trace file, heap
+//     fs.symlink needs permission for everything (since Node 22.22, 24.13
+//     and 25.3; before each run `probeLinks` tries every way, and a Node
+//     that lets one through is refused), and fs.cp only copies the links it
+//     can read. No WASI instance, inspector, trace file, heap
 //     snapshot, diagnostic report, compile cache, OpenSSL engine or loader
 //     thread either: Node checks each of those against the same permissions;
 //   - two things the permission model does not check, switched off: node:sqlite
@@ -81,7 +83,7 @@
 
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { access, constants as fsConstants, lstat, mkdir, mkdtemp, opendir, readFile, readlink, realpath, rm, stat, statfs } from 'node:fs/promises';
+import { access, constants as fsConstants, lstat, mkdir, mkdtemp, opendir, readFile, readdir, readlink, realpath, rm, stat, statfs, writeFile } from 'node:fs/promises';
 import { constants as osConstants, tmpdir, totalmem } from 'node:os';
 import { dirname, join } from 'node:path';
 import { GUNZIP_FLOOR, GUNZIP_RATIO, SPOOL_FREE_MARGIN, stopEngines } from './acquire.mjs';
@@ -125,12 +127,21 @@ export async function makeSandbox(parent = tmpdir()) {
   }
 }
 
+/**
+ * Node's permission model, letting a process read `read` and write `write` and nothing else (what `confinement` starts the
+ * analysis with, and `probeLinks` tries). bin/reslim.mjs refuses a Node before 22.22, so the permission model has its stable name.
+ * @param {string[]} read
+ * @param {string[]} write
+ */
+export function permission(read, write) {
+  return ['--permission', ...read.map((p) => `--allow-fs-read=${p}`), ...write.map((p) => `--allow-fs-write=${p}`)];
+}
+
 /** The Node options that confine the analysis process to `plan`, a plan from `stage`. */
 export function confinement(plan) {
   const { read, write } = grants(plan);
   const has = (option) => process.allowedNodeEnvironmentFlags.has(option);
-  // bin/reslim.mjs refuses a Node before 22.15, so the permission model has its stable name.
-  return ['--permission', ...read.map((p) => `--allow-fs-read=${p}`), ...write.map((p) => `--allow-fs-write=${p}`),
+  return [...permission(read, write),
     // node:sqlite (Node 22.5 and later) opens its files itself, past the permission model.
     ...(has('--no-experimental-sqlite') ? ['--no-experimental-sqlite'] : []),
     // A V8 option (every Node this runs on has it): v8.setFlagsFromString then ends the process.
@@ -320,6 +331,89 @@ let probed = null;
 export function isolation() {
   probed ??= probeIsolation();
   return probed;
+}
+
+/**
+ * What `probeLinks` found: `made` true when a process under Node's permission model made a link in the directory it may
+ * write, false when every way to one was refused, null when the probe could not tell (`why`).
+ * @typedef {{ made: boolean|null, why?: string }} Links
+ */
+/**
+ * The probe `probeLinks` runs under the permission model, with the directories it reads (`read`, with a file `f` in it, and
+ * `work`), writes (`work`) and may not touch (`outside`, a file) spelled in: every way Node's JavaScript offers to make a link
+ * in `work`, each to every target a confined process could name. A symbolic link to a directory it may read is the escape
+ * (Node 22.21, 24.12, 25.2 and older allow it: the permission model checks a path as it is spelled, so `link/../..` is
+ * `work` to it and wherever the link leads, climbed, to the system); a hard link to a file it may not write, the other kind.
+ * A refusal may come as an exception thrown later (22.15's fs.promises.link), so none of them ends it. When it is done
+ * trying, it prints `tried` and ends once the calls it made have come back; anything in `work` then is a link it made.
+ */
+const LINK_PROBE = ({ read, work, outside }) => `import fs from 'node:fs';
+const [read, work, outside] = ${JSON.stringify([read, work, outside])};
+const none = () => {};
+process.on('uncaughtException', none);
+process.on('unhandledRejection', none);
+let n = 0;
+const at = () => work + '/l' + n++;
+const attempt = (f) => { try { const p = f(); if (p && typeof p.catch === 'function') p.catch(none); } catch {} };
+for (const target of [work, work + '/x', read, read + '/f', '.', '..', '../..', outside, Buffer.from(work)]) {
+  attempt(() => fs.symlinkSync(target, at()));
+  attempt(() => fs.symlink(target, at(), none));
+  attempt(() => fs.promises.symlink(target, at()));
+}
+for (const file of [read + '/f', outside]) {
+  attempt(() => fs.linkSync(file, at()));
+  attempt(() => fs.link(file, at(), none));
+  attempt(() => fs.promises.link(file, at()));
+}
+process.stdout.write('tried');
+`;
+
+/**
+ * Whether this Node lets a process it confines (as `confinement` does, `options` giving the flags) make a link in the
+ * directory it may write: in a temporary directory of its own in `parent`, LINK_PROBE is run under the permission model and
+ * the work directory looked at afterwards. Node 22.22, 24.13 and 25.3 refuse every way (CVE-2025-55130); bin/reslim.mjs's floor
+ * says so first, this is what holds.
+ * @param {{ options?: (read: string[], write: string[]) => string[], parent?: string, ms?: number }} [how]  `options` in place
+ *   of `permission` (a test's: a Node that does not confine); `parent` in place of tmpdir(); `ms` in place of PROBE_MS
+ * @returns {Promise<Links>}
+ */
+export async function probeLinks({ options = permission, parent = tmpdir(), ms = PROBE_MS } = {}) {
+  let made;
+  try {
+    made = await makeSandbox(parent);
+  } catch (e) {
+    return { made: null, why: `cannot create a temporary directory in ${parent} (${e?.code ?? e?.message})` };
+  }
+  const { base, box, workdir: work } = made;
+  try {
+    const read = join(box, 'read');
+    const outside = join(base, 'outside');
+    await mkdir(read);
+    await writeFile(join(read, 'f'), '');
+    await writeFile(outside, '');
+    const args = [...options([read, work], [work]), '--input-type=module', '-e', LINK_PROBE({ read, work, outside })];
+    const { code, out } = await probe(NODE, args, ms);
+    const left = await readdir(work).catch(() => null);
+    if (left === null) return { made: null, why: 'cannot read back its work directory' };
+    // A link made counts whatever else became of the probe; that nothing is there, only once it is known to have tried.
+    if (left.length > 0) return { made: true };
+    if (code !== 0 || out !== 'tried') {
+      return { made: null, why: code === null ? 'it could not be started, or did not end in time' : `it ended with ${code}` };
+    }
+    return { made: false };
+  } catch (e) {
+    return { made: null, why: String(e?.code ?? e?.message) };
+  } finally {
+    await rm(base, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+/** @type {Promise<Links>|null} */
+let linked = null;
+/** Whether this Node lets a confined process make links (`probeLinks`), found once per process. */
+export function linkSafety() {
+  linked ??= probeLinks();
+  return linked;
 }
 
 /** The message the analysis process sends when run() has returned: `{ op: 'done', code }`. */
@@ -861,13 +955,14 @@ export function watchDisk({ base, workdir, room, limits }, stop) {
 /**
  * @param {string[]} argv
  * @param {{ stdout?: { write: (s: string) => void, isTTY?: boolean }, stderr?: { write: (s: string) => void, isTTY?: boolean },
- *   stdin?: import('node:child_process').IOType, disk?: Partial<DiskLimits>, wrapper?: Wrapper }} [io]
+ *   stdin?: import('node:child_process').IOType, disk?: Partial<DiskLimits>, wrapper?: Wrapper, links?: Links }} [io]
  *   `stdout`, `stderr` where this process prints, its own notes and what the analysis prints (which ends in process.stdout and
  *   process.stderr: while they hold more than their buffer's worth, the analysis waits); `stdin` the analysis process's (an
- *   archive on stdin is read there); `disk` in place of DISK_LIMITS; `wrapper` in place of what `isolation` finds
+ *   archive on stdin is read there); `disk` in place of DISK_LIMITS; `wrapper` in place of what `isolation` finds; `links` in
+ *   place of what `linkSafety` finds
  * @returns {Promise<number>} the exit code
  */
-export async function supervise(argv, { stdout = process.stdout, stderr = process.stderr, stdin = 'inherit', disk = {}, wrapper } = {}) {
+export async function supervise(argv, { stdout = process.stdout, stderr = process.stderr, stdin = 'inherit', disk = {}, wrapper, links } = {}) {
   const io = { stdout, stderr };
   const started = await startup(argv, io);
   if (started.code !== undefined) return started.code;
@@ -876,6 +971,7 @@ export async function supervise(argv, { stdout = process.stdout, stderr = proces
   const limits = { ...DISK_LIMITS, ...disk };
   const begun = Date.now();
   const wrapping = wrapper === undefined ? isolation() : Promise.resolve(wrapper);
+  const linking = links === undefined ? linkSafety() : Promise.resolve(links);
   let sandbox;
   try {
     sandbox = await makeSandbox();
@@ -906,6 +1002,18 @@ export async function supervise(argv, { stdout = process.stdout, stderr = proces
   const onUsr1 = () => {};
   if (process.platform !== 'win32') process.on('SIGUSR1', onUsr1);
   try {
+    // Nothing is copied, let alone analysed, under a permission model that lets the analysis make a link past it.
+    const { made, why } = await linking;
+    if (made === true) {
+      stderr.write(`reslim: this Node (v${process.versions.node}) lets a confined process create links past its permissions; `
+        + 'use Node 22.22, 24.13, 25.3 or newer.\n');
+      return 2;
+    }
+    if (made !== false) {
+      stderr.write(safeLog(`reslim: could not check that this Node confines the analysis process: ${why}. Nothing was checked.\n`));
+      return 3;
+    }
+    if (signalled !== null) return signalled === 'SIGINT' ? 130 : 143;
     // `plan` is this process's: the paths it writes. The analysis gets `staged`, and the options that confine it to that.
     let plan;
     let staged;

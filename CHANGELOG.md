@@ -43,8 +43,8 @@ covered and may change in any release.
 - Output as text, Markdown, JSON, SARIF and GitHub annotations.
 - A GitHub Action with a job summary, Dockerfile annotations, pull request
   comments and outputs for the size, savings, report and exit code.
-- A container image, and a command line that runs on Node 22.15 or newer with no
-  dependencies.
+- A container image, and a command line that runs on Node 22.22, 24.13, 25.3 or
+  newer with no dependencies.
 - A two-process design: the analysis runs under Node's permission model on
   private copies of the tool and its inputs, and the container engine is
   called only by the supervisor.
@@ -79,8 +79,10 @@ covered and may change in any release.
   rules make.
 - `--pull-base` also refuses wildcard-DNS names (`*.nip.io`, `*.sslip.io`,
   and others) and names with an IP address in them.
-- Node 22.15 or newer is required: older permission models let the analysis
-  create links past its grants.
+- Node 22.22, 24.13, 25.3 or newer is required (CVE-2025-55130): older
+  permission models let the analysis create links past its grants. Before each
+  run reslim also tries to make one under the permission model, and refuses to
+  run (exit 2) on a Node that lets it.
 - The analysis process no longer reads the input files or the tool's code
   where they are. Node's permission model checks a path as it is written
   while the system follows the links on the way, so a link in the working

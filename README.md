@@ -82,7 +82,7 @@ the analysis itself failed (an internal error, the `--timeout` of 900 seconds,
 out of memory), 130 or 143 when interrupted (SIGINT, SIGTERM). Only 1 means
 the image is over a limit.
 
-Needs Node 22.15 or newer. Nothing to install: clone the repository and run
+Needs Node 22.22, 24.13, 25.3 or newer. Nothing to install: clone the repository and run
 `bin/reslim.mjs`, or use the container image `ghcr.io/adonisysh/reslim`, tagged
 `X.Y.Z` and `latest`. It is published from a `vX.Y.Z` git tag by
 `.github/workflows/release.yml`, after CI passes on that commit, with a

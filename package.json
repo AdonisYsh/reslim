@@ -10,7 +10,7 @@
   "bugs": { "url": "https://github.com/AdonisYsh/reslim/issues" },
   "keywords": ["docker", "container", "image", "dockerfile", "ci", "github-action", "image-size", "slim"],
   "type": "module",
-  "engines": { "node": ">=22.15" },
+  "engines": { "node": "^22.22 || ^24.13 || >=25.3" },
   "bin": { "reslim": "bin/reslim.mjs" },
   "files": ["bin/", "cli/", "engine/", "action/", "action.yml", "LICENSE"],
   "scripts": {

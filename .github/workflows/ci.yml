@@ -29,9 +29,9 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest]
-        # 22.15.0 is the oldest Node reslim runs on (bin/reslim.mjs); 22 and 24
+        # 22.22.0 is the oldest Node reslim runs on (bin/reslim.mjs); 22 and 24
         # resolve to the newest release of each line.
-        node: ['22.15.0', 22, 24]
+        node: ['22.22.0', 22, 24]
         include:
           - os: macos-latest
             node: 24

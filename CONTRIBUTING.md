@@ -4,7 +4,7 @@ Thanks for looking at reslim. Keep changes small and include a test.
 
 ## Running the checks
 
-You need Node 22.15 or newer.
+You need Node 22.22, 24.13, 25.3 or newer.
 
 ```sh
 node tests/node.js                  # unit tests: no install, no network, no Docker

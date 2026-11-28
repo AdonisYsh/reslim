@@ -9,8 +9,9 @@
 
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import { realpathSync } from 'node:fs';
 import { appendFile, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { InputError } from '../cli/acquire.mjs';
 import { guardWrite } from '../cli/plan.mjs';
@@ -89,28 +90,26 @@ async function comment(body) {
  * @returns {Promise<'created'|'updated'>}
  */
 export async function upsertComment({ repo, number, body, request }) {
-  const api = (method, path, _token, payload) => request(method, path, payload);
-  const token = null;
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) throw new Error('GITHUB_REPOSITORY is not owner/name');
   if (!Number.isInteger(number)) throw new Error('the event has no pull request number');
 
   // Anyone can post a comment that starts with the marker. Only one written by this token's user is
   // replaced, or, for an installation token (which has no user), one written by a bot.
-  const viewer = await api('GET', '/user', token).then((u) => u?.login ?? null, () => null);
+  const viewer = await request('GET', '/user').then((u) => u?.login ?? null, () => null);
   const ours = (c) => typeof c?.body === 'string' && c.body.startsWith(MARKDOWN_MARKER)
     && (viewer !== null ? c.user?.login === viewer : c.user?.type === 'Bot');
   let existing = null;
   for (let page = 1; page <= COMMENT_PAGES && existing === null; page++) {
-    const batch = await api('GET', `/repos/${repo}/issues/${number}/comments?per_page=100&page=${page}`, token);
+    const batch = await request('GET', `/repos/${repo}/issues/${number}/comments?per_page=100&page=${page}`);
     if (!Array.isArray(batch) || batch.length === 0) break;
     existing = batch.find(ours) ?? null;
     if (batch.length < 100) break;
   }
   if (existing !== null && Number.isInteger(existing.id)) {
-    await api('PATCH', `/repos/${repo}/issues/comments/${existing.id}`, token, { body });
+    await request('PATCH', `/repos/${repo}/issues/comments/${existing.id}`, { body });
     return 'updated';
   }
-  await api('POST', `/repos/${repo}/issues/${number}/comments`, token, { body });
+  await request('POST', `/repos/${repo}/issues/${number}/comments`, { body });
   return 'created';
 }
 
@@ -172,7 +171,6 @@ async function main() {
   }
 
   const code = await runCommand(args);
-  await setOutputs({ 'exit-code': code });
 
   let report = null;
   if (code === 0 || code === 1) {
@@ -182,6 +180,9 @@ async function main() {
       report = null;
     }
   }
+  // The output is the code this step returns, which is 3 when the command passed but left no report.
+  const final = report === null && (code === 0 || code === 1) ? 3 : code;
+  await setOutputs({ 'exit-code': final });
   if (report === null) {
     if (code === 0 || code === 1) {
       annotate('error', 'the command wrote no report; no check was evaluated');
@@ -219,8 +220,16 @@ async function main() {
   return code;
 }
 
-// Run as the action's entry point; imported (by a test), it only offers its functions.
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+// Run as the action's entry point; imported (by a test), it only offers its functions. Both sides are
+// real paths: `import.meta.url` is one, `process.argv[1]` is not when the action is reached through a link.
+let entry = false;
+try {
+  entry = Boolean(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+} catch (error) {
+  annotate('error', `cannot tell whether the action was started directly: ${error?.message ?? error}`);
+  process.exit(3);
+}
+if (entry) {
   main().then((code) => {
     process.exitCode = code;
   }, (error) => {

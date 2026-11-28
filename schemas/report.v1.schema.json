@@ -1,0 +1,456 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/AdonisYsh/reslim/schemas/report.v1.schema.json",
+  "title": "reslim report, schemaVersion 1",
+  "description": "The JSON report of one reslim run (--format json, --json FILE). Every size is in bytes. Fields may be added without a schemaVersion change, so objects accept unknown keys; a field is removed or changes meaning only with a new schemaVersion.",
+  "type": "object",
+  "additionalProperties": true,
+  "required": [
+    "schemaVersion", "tool", "generatedAt", "meta", "mode", "lineAttribution", "image", "totals", "alignment",
+    "layers", "waste", "junk", "packages", "attribution", "largestFiles", "recommendations", "headline",
+    "rules", "warnings", "checks"
+  ],
+  "properties": {
+    "schemaVersion": { "const": 1, "description": "The version of this schema. Changes when a field is removed or changes meaning." },
+    "tool": {
+      "type": "object",
+      "description": "The program that wrote the report.",
+      "required": ["name", "version"],
+      "properties": {
+        "name": { "const": "reslim" },
+        "version": { "type": "string", "description": "The reslim version." }
+      }
+    },
+    "generatedAt": { "type": "string", "description": "When the report was built, ISO 8601 (UTC)." },
+    "meta": { "$ref": "#/$defs/meta" },
+    "mode": { "enum": ["full", "history-only"], "description": "'full': an image archive was read. 'history-only': only a docker history listing was available, so sizes are approximate and no files are listed." },
+    "lineAttribution": { "type": "boolean", "description": "False when the Dockerfile is missing or does not match the image (alignment.status 'mismatch' or 'no-dockerfile'): findings then carry no Dockerfile line." },
+    "image": {
+      "type": "object",
+      "description": "Identity of the analysed image.",
+      "required": ["id", "tags", "architecture", "os", "layout"],
+      "properties": {
+        "id": { "type": ["string", "null"], "description": "Image id (config digest), when the archive names it." },
+        "tags": { "type": "array", "items": { "type": "string" }, "description": "Repository tags in the archive." },
+        "architecture": { "type": ["string", "null"] },
+        "os": { "type": ["string", "null"] },
+        "layout": { "type": ["string", "null"], "description": "Archive layout: 'oci' or 'legacy' (docker save format)." }
+      }
+    },
+    "totals": { "$ref": "#/$defs/totals" },
+    "alignment": { "$ref": "#/$defs/alignment" },
+    "layers": { "type": "array", "description": "One entry per layer, in layer order.", "items": { "$ref": "#/$defs/layer" } },
+    "waste": {
+      "type": "object",
+      "description": "Bytes a layer stores that a later layer hides (deleted, overwritten or re-stored files).",
+      "required": ["total", "byScope", "findings"],
+      "properties": {
+        "total": { "$ref": "#/$defs/bytes", "description": "Sum of the findings' bytes. Equals totals.wasteBytes." },
+        "byScope": {
+          "type": ["object", "null"],
+          "description": "Waste split by who wrote the hidden and the hiding layer. Null when the base-image boundary is unknown.",
+          "required": ["user", "baseByUser", "base"],
+          "properties": {
+            "user": { "$ref": "#/$defs/bytes", "description": "Both layers are the user's." },
+            "baseByUser": { "$ref": "#/$defs/bytes", "description": "Stored by the base image, hidden by a user layer." },
+            "base": { "$ref": "#/$defs/bytes", "description": "Both layers belong to the base image." }
+          }
+        },
+        "findings": { "type": "array", "items": { "$ref": "#/$defs/wasteFinding" } }
+      }
+    },
+    "junk": {
+      "type": "object",
+      "description": "Files in the final image that are usually not needed at run time (package caches, docs, compilers, ...).",
+      "required": ["total", "byCategory", "findings"],
+      "properties": {
+        "total": { "$ref": "#/$defs/bytes", "description": "Sum of the findings' bytes." },
+        "byCategory": {
+          "type": "object",
+          "description": "Bytes per junk category name (see junkFinding.category).",
+          "additionalProperties": { "$ref": "#/$defs/bytes" }
+        },
+        "findings": { "type": "array", "items": { "$ref": "#/$defs/junkFinding" } }
+      }
+    },
+    "packages": {
+      "type": "object",
+      "description": "Installed packages found in the image.",
+      "required": ["managers", "largest"],
+      "properties": {
+        "managers": {
+          "type": "object",
+          "description": "Per package manager name ('dpkg', 'apk', 'pip', 'npm', ...): package count and measured bytes.",
+          "additionalProperties": {
+            "type": "object",
+            "required": ["count", "bytes"],
+            "properties": { "count": { "$ref": "#/$defs/bytes" }, "bytes": { "$ref": "#/$defs/bytes" } }
+          }
+        },
+        "largest": { "type": "array", "description": "The 25 largest packages, largest first.", "items": { "$ref": "#/$defs/package" } }
+      }
+    },
+    "attribution": { "type": "array", "description": "Per layer, which package or path rule owns its bytes. One entry per layer, in layer order.", "items": { "$ref": "#/$defs/lineAttribution" } },
+    "largestFiles": {
+      "type": "array",
+      "description": "Visible files of 1 MB and more, largest first, at most 15.",
+      "items": {
+        "type": "object",
+        "required": ["path", "bytes", "layer"],
+        "properties": {
+          "path": { "type": "string", "description": "Absolute path in the image." },
+          "bytes": { "$ref": "#/$defs/bytes" },
+          "layer": { "$ref": "#/$defs/bytes", "description": "Index of the layer that stored the visible version." }
+        }
+      }
+    },
+    "recommendations": { "type": "array", "description": "Sorted by tier, then bytes saved, largest first.", "items": { "$ref": "#/$defs/recommendation" } },
+    "headline": { "$ref": "#/$defs/headline" },
+    "rules": { "type": "array", "description": "Every rule id, in the order rules run.", "items": { "type": "string" } },
+    "warnings": { "type": "array", "description": "Everything the analysis could not do or had to assume, from all modules, in pipeline order.", "items": { "$ref": "#/$defs/warning" } },
+    "comparison": {
+      "type": "object",
+      "description": "Present only with --baseline: this run against the baseline report's totals.contentBytes.",
+      "required": ["baselineBytes", "deltaBytes", "deltaPercent"],
+      "properties": {
+        "baselineBytes": { "$ref": "#/$defs/bytes", "description": "The baseline's totals.contentBytes." },
+        "deltaBytes": { "type": "integer", "description": "totals.contentBytes minus baselineBytes; negative when the image shrank." },
+        "deltaPercent": { "type": "number", "description": "deltaBytes as a percentage of baselineBytes; 0 when baselineBytes is 0." }
+      }
+    },
+    "checks": {
+      "type": "array",
+      "description": "CLI: one entry per limit given (--max-size, --max-compressed-size, --max-savings, --max-growth); empty when none was given. The exit code is 1 when any is not ok.",
+      "items": { "$ref": "#/$defs/check" }
+    },
+    "fix": {
+      "type": "object",
+      "description": "Present only with --fix or --fix-output.",
+      "required": ["target", "applied", "skipped", "changed"],
+      "properties": {
+        "target": { "type": "string", "description": "The file the fixed Dockerfile is written to." },
+        "applied": { "type": "array", "items": { "type": "string" }, "description": "Recommendation ids applied." },
+        "skipped": {
+          "type": "array",
+          "description": "Recommendations selected but not applied.",
+          "items": {
+            "type": "object",
+            "required": ["id", "reason"],
+            "properties": { "id": { "type": "string" }, "reason": { "type": "string" } }
+          }
+        },
+        "changed": { "type": "boolean", "description": "False when the Dockerfile text came out unchanged." }
+      }
+    }
+  },
+  "$defs": {
+    "bytes": { "type": "integer", "minimum": 0 },
+    "nullableBytes": { "type": ["integer", "null"], "minimum": 0 },
+    "nullableLine": { "type": ["integer", "null"], "minimum": 1 },
+    "nullableIndex": { "type": ["integer", "null"], "minimum": 0 },
+    "nullableString": { "type": ["string", "null"] },
+    "confidence": { "enum": ["certain", "probable", "weak", "none"] },
+    "meta": {
+      "type": "object",
+      "description": "What the run was given.",
+      "required": ["sourceName", "sourceBytes", "dockerfileProvided", "baseInspectProvided", "hashingRan", "engineVersion", "dockerfilePath"],
+      "properties": {
+        "sourceName": { "$ref": "#/$defs/nullableString", "description": "File name of the archive." },
+        "sourceBytes": { "$ref": "#/$defs/nullableBytes", "description": "Size of the archive file." },
+        "dockerfileProvided": { "type": "boolean" },
+        "baseInspectProvided": { "type": "boolean", "description": "A base image inspect was available (--base, or fetched from the local engine)." },
+        "hashingRan": { "type": "boolean", "description": "Whether file contents were hashed (off with --no-hash); without hashes some waste is 'unproven'." },
+        "engineVersion": { "type": "string", "description": "Version of the analysis engine." },
+        "dockerfilePath": { "$ref": "#/$defs/nullableString", "description": "The Dockerfile as named in annotations, relative to the working directory; null without one." }
+      }
+    },
+    "sizeBucket": {
+      "type": "object",
+      "required": ["contentBytes", "tarBytes", "layerCount", "fileCount"],
+      "properties": {
+        "contentBytes": { "$ref": "#/$defs/bytes", "description": "Sum of the regular files' sizes over the layers, uncompressed." },
+        "tarBytes": { "$ref": "#/$defs/bytes", "description": "Sum of the layers' uncompressed tar sizes." },
+        "layerCount": { "$ref": "#/$defs/bytes" },
+        "fileCount": { "$ref": "#/$defs/bytes", "description": "Tar entries (files, directories, links, whiteouts)." }
+      }
+    },
+    "totals": {
+      "type": "object",
+      "description": "Sizes of the whole image. contentBytes, tarBytes, layerCount and fileCount cover all layers.",
+      "required": ["contentBytes", "tarBytes", "layerCount", "fileCount", "compressedBytes", "compressedEstimateBytes", "visibleBytes", "wasteBytes", "boundaryKnown", "base", "user"],
+      "properties": {
+        "contentBytes": { "$ref": "#/$defs/bytes", "description": "What the layers hold, uncompressed. The number --max-size and --max-growth use." },
+        "tarBytes": { "$ref": "#/$defs/bytes" },
+        "layerCount": { "$ref": "#/$defs/bytes" },
+        "fileCount": { "$ref": "#/$defs/bytes" },
+        "compressedBytes": { "$ref": "#/$defs/nullableBytes", "description": "Sum of the stored layer blobs when the archive stores them compressed (what a registry transfers); null otherwise." },
+        "compressedEstimateBytes": { "$ref": "#/$defs/nullableBytes", "description": "The layers gzipped here, set only when --max-compressed-size runs on an archive of uncompressed layers; null otherwise." },
+        "visibleBytes": { "$ref": "#/$defs/bytes", "description": "What the final filesystem shows (contentBytes minus the hidden files)." },
+        "wasteBytes": { "$ref": "#/$defs/bytes", "description": "Bytes shipped but hidden by a later layer." },
+        "boundaryKnown": { "type": "boolean", "description": "Whether the base-image layers could be told from the user's layers." },
+        "base": { "oneOf": [{ "$ref": "#/$defs/sizeBucket" }, { "type": "null" }], "description": "The base image's layers; null when the boundary is unknown." },
+        "user": { "oneOf": [{ "$ref": "#/$defs/sizeBucket" }, { "type": "null" }], "description": "The layers the Dockerfile added; null when the boundary is unknown." }
+      }
+    },
+    "alignment": {
+      "type": "object",
+      "description": "How the Dockerfile's instructions were matched to the image's layers.",
+      "required": ["status", "builder", "baseLayerCount", "baseBoundaryMethod", "unmatchedInstructions", "editedLines"],
+      "properties": {
+        "status": { "enum": ["aligned", "partial", "mismatch", "no-dockerfile"] },
+        "builder": { "enum": ["buildkit", "legacy", "mixed", "unknown"], "description": "Which builder wrote the image history." },
+        "baseLayerCount": { "$ref": "#/$defs/nullableBytes", "description": "Layers 0 up to this are the base image; null when unknown." },
+        "baseBoundaryMethod": { "enum": ["diff-id-prefix", "dockerfile-alignment", "none"] },
+        "unmatchedInstructions": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "description": "Indices of final-stage instructions with no history entry." },
+        "editedLines": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "description": "First lines of instructions whose text differs from the image history (edited after the build); no rewrite touches them." }
+      }
+    },
+    "layer": {
+      "type": "object",
+      "required": ["layer", "isBase", "contentBytes", "tarBytes", "compressedBytes", "sizePrecision", "wastedHere", "entryCount", "createdBy", "instruction", "line", "lineEnd", "keyword", "alignConfidence", "topDirs"],
+      "properties": {
+        "layer": { "$ref": "#/$defs/bytes", "description": "Layer index, 0 is the bottom." },
+        "isBase": { "type": ["boolean", "null"], "description": "Null when the boundary is unknown." },
+        "contentBytes": { "$ref": "#/$defs/bytes" },
+        "tarBytes": { "$ref": "#/$defs/bytes" },
+        "compressedBytes": { "$ref": "#/$defs/nullableBytes", "description": "The stored blob size; null unless totals.compressedBytes is set." },
+        "sizePrecision": { "enum": ["exact", "approximate"], "description": "'approximate' for sizes from docker history rather than from the layer tar." },
+        "wastedHere": { "$ref": "#/$defs/bytes", "description": "Bytes stored in this layer and hidden by a later one." },
+        "entryCount": { "$ref": "#/$defs/bytes" },
+        "createdBy": { "$ref": "#/$defs/nullableString", "description": "The history command with build-argument values and credential-looking values replaced by '***'." },
+        "instruction": { "$ref": "#/$defs/nullableIndex", "description": "Index of the Dockerfile instruction that made the layer." },
+        "line": { "$ref": "#/$defs/nullableLine", "description": "First Dockerfile line of that instruction." },
+        "lineEnd": { "$ref": "#/$defs/nullableLine" },
+        "keyword": { "$ref": "#/$defs/nullableString", "description": "The instruction keyword (RUN, COPY, ...)." },
+        "alignConfidence": { "enum": ["normalized", "positional", "base", "none", null], "description": "How the layer was matched to its instruction." },
+        "topDirs": { "type": "array", "description": "Largest directories of the layer, at most 5, at most 3 segments deep.", "items": { "$ref": "#/$defs/pathBytes" } }
+      }
+    },
+    "pathBytes": {
+      "type": "object",
+      "required": ["path", "bytes"],
+      "properties": { "path": { "type": "string", "description": "Absolute path." }, "bytes": { "$ref": "#/$defs/bytes" } }
+    },
+    "fileList": {
+      "type": "object",
+      "description": "A capped list of files.",
+      "required": ["count", "paths"],
+      "properties": {
+        "count": { "$ref": "#/$defs/bytes", "description": "How many files the finding covers." },
+        "paths": { "type": "array", "items": { "type": "string" }, "description": "The first 20, absolute." }
+      }
+    },
+    "wasteFinding": {
+      "type": "object",
+      "required": ["id", "kind", "proof", "bytes", "storedIn", "hiddenBy", "scope", "storedInstruction", "hidingInstruction", "storedLine", "hidingLine", "directory", "files"],
+      "properties": {
+        "id": { "type": "string", "description": "'W1', 'W2', ..." },
+        "kind": { "enum": ["deleted", "opaque", "overwritten", "modified-copy"] },
+        "proof": { "enum": ["hash", "unproven", "n/a"], "description": "For 'modified-copy': 'hash' when the contents were hashed equal, 'unproven' when only metadata changed and no hash proves the contents equal." },
+        "bytes": { "$ref": "#/$defs/bytes" },
+        "storedIn": { "$ref": "#/$defs/bytes", "description": "Layer that stores the hidden bytes." },
+        "hiddenBy": { "$ref": "#/$defs/bytes", "description": "Layer that hides them." },
+        "scope": { "enum": ["user", "base-by-user", "base"] },
+        "storedInstruction": { "$ref": "#/$defs/nullableIndex" },
+        "hidingInstruction": { "$ref": "#/$defs/nullableIndex" },
+        "storedLine": { "$ref": "#/$defs/nullableLine" },
+        "hidingLine": { "$ref": "#/$defs/nullableLine" },
+        "directory": { "$ref": "#/$defs/nullableString", "description": "Absolute directory, for opaque directory findings." },
+        "files": { "$ref": "#/$defs/fileList" }
+      }
+    },
+    "junkFinding": {
+      "type": "object",
+      "required": ["id", "category", "bytes", "bytesMax", "partial", "layers", "instruction", "line", "packageId", "leaf", "files"],
+      "properties": {
+        "id": { "type": "string", "description": "'J1', 'J2', ..." },
+        "category": {
+          "type": "string",
+          "description": "One of: apt-lists, apt-cache, apk-cache, rpm-cache, pip-cache, npm-cache, build-cache, pycache, docs, man, locale, headers, static-libs, compiler-toolchain, dev-dependencies, recommends-only, jdk-only, git-dir, debug-symbols, source-archives, test-dirs, logs, tmp. Consumers must accept other values."
+        },
+        "bytes": { "$ref": "#/$defs/bytes", "description": "Measured bytes; the lower bound when bytesMax is set. For debug-symbols the strippable bytes, not the file sizes." },
+        "bytesMax": { "$ref": "#/$defs/nullableBytes", "description": "Upper bound when the measure is a range; null when exact." },
+        "partial": { "type": "boolean", "description": "True when bytes is less than the sum of the file sizes (debug-symbols)." },
+        "layers": { "type": "array", "items": { "$ref": "#/$defs/bytes" }, "description": "Layers holding the files." },
+        "instruction": { "$ref": "#/$defs/nullableIndex", "description": "Instruction of the layer that holds most of the bytes." },
+        "line": { "$ref": "#/$defs/nullableLine" },
+        "packageId": { "$ref": "#/$defs/nullableString", "description": "Set when the whole finding is one package." },
+        "leaf": { "type": ["boolean", "null"], "description": "Only for 'recommends-only': whether nothing else depends on the package." },
+        "files": { "$ref": "#/$defs/fileList" }
+      }
+    },
+    "package": {
+      "type": "object",
+      "required": ["id", "manager", "name", "version", "bytes", "layer"],
+      "properties": {
+        "id": { "type": "string" },
+        "manager": { "type": "string" },
+        "name": { "type": "string" },
+        "version": { "$ref": "#/$defs/nullableString" },
+        "bytes": { "$ref": "#/$defs/bytes", "description": "Measured size of the package's files." },
+        "layer": { "$ref": "#/$defs/bytes", "description": "First layer that holds the package." }
+      }
+    },
+    "lineAttribution": {
+      "type": "object",
+      "description": "Where one layer's stored bytes come from.",
+      "required": ["layer", "isBase", "line", "lineEnd", "keyword", "totalBytes", "unattributedBytes", "byConfidence", "ownerCount", "owners", "unattributedTop"],
+      "properties": {
+        "layer": { "$ref": "#/$defs/bytes" },
+        "isBase": { "type": ["boolean", "null"] },
+        "line": { "$ref": "#/$defs/nullableLine", "description": "Dockerfile line that wrote the layer; null for base and unaligned layers." },
+        "lineEnd": { "$ref": "#/$defs/nullableLine" },
+        "keyword": { "$ref": "#/$defs/nullableString" },
+        "totalBytes": { "$ref": "#/$defs/bytes", "description": "Equals the layer's contentBytes." },
+        "unattributedBytes": { "$ref": "#/$defs/bytes" },
+        "byConfidence": {
+          "type": "object",
+          "description": "totalBytes split by how sure the attribution is; the four sum to totalBytes.",
+          "required": ["certain", "probable", "weak", "none"],
+          "properties": {
+            "certain": { "$ref": "#/$defs/bytes" }, "probable": { "$ref": "#/$defs/bytes" },
+            "weak": { "$ref": "#/$defs/bytes" }, "none": { "$ref": "#/$defs/bytes" }
+          }
+        },
+        "ownerCount": { "$ref": "#/$defs/bytes", "description": "All owners found; owners lists the largest." },
+        "owners": {
+          "type": "array",
+          "description": "The largest owners, at most 8.",
+          "items": {
+            "type": "object",
+            "required": ["kind", "name", "detail", "bytes", "fileCount", "confidence", "command"],
+            "properties": {
+              "kind": { "enum": ["package", "path-heuristic"] },
+              "name": { "type": "string", "description": "The package id, or the path rule." },
+              "detail": { "$ref": "#/$defs/nullableString", "description": "The package version, or the rule's evidence." },
+              "bytes": { "$ref": "#/$defs/bytes" },
+              "fileCount": { "$ref": "#/$defs/bytes" },
+              "confidence": { "$ref": "#/$defs/confidence" },
+              "command": { "$ref": "#/$defs/nullableString", "description": "The command of the RUN the owner is tied to, when known." }
+            }
+          }
+        },
+        "unattributedTop": { "type": "array", "description": "Largest unattributed directories, at most 5.", "items": { "$ref": "#/$defs/pathBytes" } }
+      }
+    },
+    "prediction": {
+      "oneOf": [
+        {
+          "type": "object", "description": "A saving measured from the image.",
+          "required": ["kind", "bytes"],
+          "properties": { "kind": { "const": "exact" }, "bytes": { "$ref": "#/$defs/bytes" } }
+        },
+        {
+          "type": "object", "description": "A saving between two measured bounds.",
+          "required": ["kind", "min", "max", "basis"],
+          "properties": {
+            "kind": { "const": "range" }, "min": { "$ref": "#/$defs/bytes" }, "max": { "$ref": "#/$defs/bytes" },
+            "basis": { "type": "string", "description": "What the bounds are." }
+          }
+        },
+        {
+          "type": "object", "description": "No size prediction can be made.",
+          "required": ["kind", "reason"],
+          "properties": { "kind": { "const": "none" }, "reason": { "type": "string" } }
+        }
+      ]
+    },
+    "rewrite": {
+      "type": "object",
+      "description": "A verified edit: lines lineStart to lineEnd of the file are replaced by replacement. A .dockerignore rewrite has lineStart and lineEnd 0 and means: add these lines to the end of the file.",
+      "required": ["file", "lineStart", "lineEnd", "replacement"],
+      "properties": {
+        "file": { "enum": ["Dockerfile", ".dockerignore"] },
+        "lineStart": { "type": "integer", "minimum": 0, "description": "First line, 1-based; 0 for an addition to .dockerignore." },
+        "lineEnd": { "type": "integer", "minimum": 0, "description": "Last line, 1-based, inclusive; 0 for an addition to .dockerignore." },
+        "replacement": { "type": "string", "description": "The new text; may be empty to delete the lines." },
+        "original": { "type": "string", "description": "The replaced lines. Present for Dockerfile rewrites." }
+      }
+    },
+    "recommendation": {
+      "type": "object",
+      "required": ["id", "rule", "tier", "level", "autoFix", "title", "instructions", "layers", "prediction", "claims", "countsTowardTotal", "supersededBy", "cache", "cacheReason", "breakage", "rewrite", "rewrites", "evidence", "lines"],
+      "properties": {
+        "id": { "type": "string", "description": "'R1', 'R2', ..." },
+        "rule": { "type": "string", "description": "Rule id; one of the report's `rules`." },
+        "tier": { "enum": [1, 2, 3], "description": "1 safe, 2 review, 3 structural. A tier 1 rule without a verified rewrite is reported as tier 2." },
+        "level": { "enum": ["safe", "review", "structural"], "description": "The name of the tier." },
+        "autoFix": { "type": "boolean", "description": "Tier 1 with a verified rewrite: what --fix applies." },
+        "title": { "type": "string" },
+        "instructions": { "type": "array", "items": { "$ref": "#/$defs/bytes" }, "description": "Dockerfile instruction indices the recommendation targets; empty when lineAttribution is false." },
+        "layers": { "type": "array", "items": { "$ref": "#/$defs/bytes" } },
+        "prediction": { "$ref": "#/$defs/prediction" },
+        "claims": {
+          "type": "array",
+          "description": "The findings whose bytes the prediction is built from.",
+          "items": {
+            "type": "object",
+            "required": ["source", "id", "bytes"],
+            "properties": { "source": { "enum": ["waste", "junk"] }, "id": { "type": "string" }, "bytes": { "$ref": "#/$defs/bytes" } }
+          }
+        },
+        "countsTowardTotal": { "type": "boolean", "description": "False when another recommendation covers the same bytes (supersededBy)." },
+        "supersededBy": { "$ref": "#/$defs/nullableString", "description": "Id of the recommendation that covers this one." },
+        "cache": { "enum": ["none", "improves", "may-slow"], "description": "Effect on build cache." },
+        "cacheReason": { "$ref": "#/$defs/nullableString", "description": "Set when cache is 'may-slow'." },
+        "breakage": { "$ref": "#/$defs/nullableString", "description": "Known way the change can break something; set for tiers 2 and 3." },
+        "rewrite": { "oneOf": [{ "$ref": "#/$defs/rewrite" }, { "type": "null" }], "description": "The Dockerfile rewrite, else the first of rewrites; null when there is none." },
+        "rewrites": { "type": "array", "items": { "$ref": "#/$defs/rewrite" }, "description": "Every verified rewrite (Dockerfile and/or .dockerignore)." },
+        "evidence": { "type": "array", "items": { "type": "string" }, "description": "One sentence each, measured facts only." },
+        "lines": {
+          "type": "array",
+          "description": "The Dockerfile lines of `instructions`.",
+          "items": {
+            "type": "object",
+            "required": ["start", "end"],
+            "properties": { "start": { "type": "integer", "minimum": 1 }, "end": { "type": "integer", "minimum": 1 } }
+          }
+        }
+      }
+    },
+    "range": {
+      "type": "object",
+      "required": ["min", "max"],
+      "properties": { "min": { "$ref": "#/$defs/bytes" }, "max": { "$ref": "#/$defs/bytes" } }
+    },
+    "headline": {
+      "type": "object",
+      "description": "The summary of the recommendations that count toward the total.",
+      "required": ["safeBytes", "safeShare", "reviewExactBytes", "reviewRange", "structuralCount", "tier1Bytes", "tier2ExactBytes", "tier2Range", "tier3Count", "text"],
+      "properties": {
+        "safeBytes": { "$ref": "#/$defs/bytes", "description": "Exact savings of tier 1 recommendations." },
+        "safeShare": { "type": "number", "minimum": 0, "description": "safeBytes as a percentage of totals.contentBytes, two decimals." },
+        "reviewExactBytes": { "$ref": "#/$defs/bytes", "description": "Exact savings of tier 2 recommendations." },
+        "reviewRange": { "$ref": "#/$defs/range", "description": "Summed range predictions of tier 2 recommendations." },
+        "structuralCount": { "$ref": "#/$defs/bytes", "description": "Number of tier 3 recommendations." },
+        "tier1Bytes": { "$ref": "#/$defs/bytes", "deprecated": true, "description": "Deprecated: use safeBytes. Same value." },
+        "tier2ExactBytes": { "$ref": "#/$defs/bytes", "deprecated": true, "description": "Deprecated: use reviewExactBytes. Same value." },
+        "tier2Range": { "$ref": "#/$defs/range", "deprecated": true, "description": "Deprecated: use reviewRange. Same value." },
+        "tier3Count": { "$ref": "#/$defs/bytes", "deprecated": true, "description": "Deprecated: use structuralCount. Same value." },
+        "text": { "type": "string", "description": "A sentence for people; wording is not covered by schemaVersion." }
+      }
+    },
+    "warning": {
+      "type": "object",
+      "required": ["code", "severity", "message", "module"],
+      "properties": {
+        "code": { "type": "string", "description": "UPPER_SNAKE, stable." },
+        "severity": { "enum": ["info", "warn", "error"] },
+        "message": { "type": "string", "description": "A sentence for people; wording is not covered by schemaVersion." },
+        "module": { "type": "string", "description": "The engine module that produced it." },
+        "details": { "type": "object", "description": "Machine-readable extras, when the module has any." }
+      }
+    },
+    "check": {
+      "type": "object",
+      "required": ["gate", "ok", "actual", "limit", "message"],
+      "properties": {
+        "gate": { "type": "string", "description": "One of: max-size, max-compressed-size, max-savings, max-growth." },
+        "ok": { "type": "boolean" },
+        "actual": { "type": ["number", "null"], "description": "The measured value in bytes; null when it could not be measured." },
+        "limit": { "type": "number", "description": "The limit in bytes; for max-growth with a percentage, the percentage converted to bytes (may be fractional)." },
+        "message": { "type": "string" }
+      }
+    }
+  }
+}

@@ -14,7 +14,7 @@ import { applyAll } from '../engine/dockerfile-edit.js';
 import { parseDockerfile } from '../engine/dockerfile.js';
 import { EngineError } from '../engine/errors.js';
 import { analyze } from '../engine/pipeline.js';
-import { buildReport } from '../engine/report.js';
+import { REPORT_SCHEMA_VERSION, buildReport } from '../engine/report.js';
 import { RULE_ORDER, fmt } from '../engine/rules.js';
 import { InputError, enableZstd, gzipSize, isImageReference, makeWorkdir, readTextFile, resolveImage } from './acquire.mjs';
 import { fileSource } from './file-source.mjs';
@@ -200,7 +200,13 @@ export async function run(plan, io, host) {
         throw new InputError(`baseline ${o.baseline}: not JSON`);
       }
       comparison = compare(report, baseline);
-      if (comparison === null) throw new InputError(`baseline ${o.baseline}: not a reslim JSON report`);
+      if (comparison === null) {
+        const v = baseline?.tool?.name === 'reslim' ? baseline.schemaVersion : undefined;
+        const why = Number.isInteger(v) && v !== REPORT_SCHEMA_VERSION
+          ? `the baseline is a schemaVersion ${v} report; this reslim reads ${REPORT_SCHEMA_VERSION}`
+          : 'not a reslim JSON report';
+        throw new InputError(`baseline ${o.baseline}: ${why}`);
+      }
       report.comparison = comparison;
     }
     const gates = evaluateGates(report, { ...o.limits, comparison });

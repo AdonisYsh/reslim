@@ -22,6 +22,7 @@ import './dockerfile-edit.test.js';
 import './rules.test.js';
 import './rules-corpus.test.js';
 import './cli.test.js';
+import './report-schema.test.js';
 import './hardening.test.js';
 import './cli-safety.test.js';
 import './real-archive.test.js';

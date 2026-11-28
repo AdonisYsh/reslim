@@ -133,3 +133,10 @@ test('dockerfile-edit: a merge keeps each step failing the build, and a RUN that
   const again = D(`FROM x\n${r.rewrites[0].replacement}\n`);
   assert.deepEqual(again.instructions[1].commands.map((c) => c.program), ['make', 'chown', 'chmod']);
 });
+
+test('dockerfile-edit: a RUN with 200000 continuation lines is rewritten without overflowing the stack', () => {
+  const lines = new Array(200000).fill('    echo x \\').join('\n');
+  const m = D(`FROM node\nRUN echo start \\\n${lines}\n    echo end\n`);
+  const out = applyAll(m, [{ id: 'R1', ops: [{ op: 'append', ins: 1, command: 'true' }] }]);
+  assert.deepEqual(out.applied, ['R1']);
+});

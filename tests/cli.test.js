@@ -80,6 +80,9 @@ test('cli: checks pass and fail on the limits, and say why', () => {
   assert.equal(compare(report, { ...earlier, totals: { contentBytes: -1 } }), null);
   assert.deepEqual(comparison, { baselineBytes: 500e6, deltaBytes: 100e6, deltaPercent: 20 });
   assert.equal(compare(report, { nothing: true }), null);
+  // A report of another format is not compared: its totals may not mean the same thing.
+  assert.equal(compare(report, { ...earlier, schemaVersion: 2 }), null);
+  assert.equal(compare(report, { ...earlier, schemaVersion: 1 })?.baselineBytes, 500e6);
   assert.equal(evaluateGates(report, { maxGrowth: { percent: 25 }, comparison })[0].ok, true);
   assert.equal(evaluateGates(report, { maxGrowth: { percent: 5 }, comparison })[0].ok, false);
   assert.equal(evaluateGates(report, { maxGrowth: { bytes: 100e6 }, comparison })[0].ok, true);
@@ -224,6 +227,26 @@ test('cli: renderers show every recommendation with its saving and trade-off', a
   assert.match(text, /FAIL/);
   assert.equal(renderGithub(report, {}).split('\n').filter(Boolean).length, report.recommendations.length);
   assert.equal(JSON.parse(renderSarif(report, {})).runs[0].tool.driver.version, '9.9.9');
+
+  // The text shows the rule name --ignore takes, not only the id.
+  for (const r of report.recommendations) assert.ok(text.includes(`${r.id} ${r.rule}`), `text names ${r.id} as ${r.rule}`);
+
+  // A failed check is a SARIF error result with a rule entry; a passing one adds nothing.
+  const failing = evaluateGates(report, { maxSize: 1, maxSavings: 1e12 });
+  assert.deepEqual(failing.map((g) => g.ok), [false, true]);
+  const sarif = JSON.parse(renderSarif(report, { gates: failing }));
+  const checks = sarif.runs[0].results.filter((r) => r.ruleId.startsWith('check/'));
+  assert.equal(checks.length, 1);
+  assert.equal(checks[0].ruleId, 'check/max-size');
+  assert.equal(checks[0].level, 'error');
+  assert.match(checks[0].message.text, /max-size/);
+  assert.match(checks[0].message.text, /measured .*limit /);
+  assert.equal(checks[0].locations[0].physicalLocation.region.startLine, 1);
+  assert.equal(sarif.runs[0].tool.driver.rules[checks[0].ruleIndex].id, 'check/max-size');
+  for (const r of sarif.runs[0].results) assert.equal(sarif.runs[0].tool.driver.rules[r.ruleIndex].id, r.ruleId);
+  const passing = JSON.parse(renderSarif(report, { gates: evaluateGates(report, { maxSize: 1e12 }) }));
+  assert.equal(passing.runs[0].results.filter((r) => r.ruleId.startsWith('check/')).length, 0);
+  assert.equal(passing.runs[0].results.length, report.recommendations.length);
 });
 
 test('action.yml: every unquoted value is a plain scalar a YAML parser reads as one string', async (t) => {

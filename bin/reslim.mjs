@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 // The command. The work runs in a child process under a time limit; see cli/supervise.mjs.
+// Its exit code is 0, 1, 2 or 3, and 1 only ever means "a check failed": whatever
+// goes wrong in this process ends as 3, never as Node's own 1.
 
 const major = Number(process.versions.node.split('.')[0]);
 if (!(major >= 22)) {
@@ -7,10 +9,51 @@ if (!(major >= 22)) {
   process.exit(2);
 }
 
+/** @type {((text: string) => string)|null} */
+let safeLog = null;
+
+function internal(error) {
+  try {
+    // Before safe-text.mjs is loaded there is nothing to print the error's text with: its code or name only.
+    const name = [error?.code, error?.name].find((s) => typeof s === 'string' && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(s));
+    stderr.write(safeLog !== null ? safeLog(`\nreslim: internal error: ${error?.message ?? error}\n`)
+      : `\nreslim: internal error${name === undefined ? '' : ` (${name})`}\n`);
+  } finally {
+    process.exit(3);
+  }
+}
+
+/**
+ * This process's stdout or stderr. A reader that stops early (`| head`) or a log that is gone
+ * closes the pipe: the rest of the output goes nowhere, and the run still ends with its own code.
+ * @param {NodeJS.WriteStream} stream
+ */
+function guarded(stream) {
+  let closed = false;
+  stream.on('error', (e) => {
+    if (e.code === 'EPIPE') closed = true;
+    else internal(e);
+  });
+  return {
+    get isTTY() {
+      return stream.isTTY;
+    },
+    write(text) {
+      if (!closed) stream.write(text);
+      return true;
+    },
+  };
+}
+const stdout = guarded(process.stdout);
+const stderr = guarded(process.stderr);
+process.on('uncaughtException', internal);
+process.on('unhandledRejection', internal);
+
 try {
-  const { supervise } = await import('../cli/supervise.mjs');
-  process.exitCode = await supervise(process.argv.slice(2));
+  const [{ supervise }, safeText] = await Promise.all([import('../cli/supervise.mjs'), import('../cli/safe-text.mjs')]);
+  safeLog = safeText.safeLog;
+  process.exitCode = await supervise(process.argv.slice(2), { stdout, stderr });
 } catch (error) {
-  process.stderr.write(`reslim: internal error\n${error?.stack ?? error}\n`);
+  stderr.write((safeLog ?? String)(`reslim: internal error\n${error?.stack ?? error}\n`));
   process.exitCode = 3;
 }

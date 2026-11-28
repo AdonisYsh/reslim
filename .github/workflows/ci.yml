@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  # release.yml calls this on every version tag, so what is published has passed
+  # the same tests and scanners as a pull request, on the tagged commit.
+  workflow_call:
 
 # Nothing here needs more than to read the repository. Actions are pinned to a
 # commit and scanners to an image digest; the tool itself has no dependencies

@@ -1258,7 +1258,7 @@ function removeArchive(env) {
       const paths = env.paths(j).filter((p) => words.has(`/${p}`));
       // A finding is claimed whole or not at all: its bytes are one number.
       if (paths.length !== j.files.length) continue;
-      named.push(...paths);
+      for (const p of paths) named.push(p);
       claims.push(claim('junk', j));
     }
     if (claims.length === 0) continue;

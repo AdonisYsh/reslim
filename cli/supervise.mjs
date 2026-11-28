@@ -31,6 +31,7 @@ import { localHost, serve } from './host.mjs';
 import { failure, startup } from './main.mjs';
 import { DEFAULT_TIMEOUT_SECONDS, parseTimeout } from './options.mjs';
 import { grants, makePlan } from './plan.mjs';
+import { safeLog } from './safe-text.mjs';
 
 const CHILD = fileURLToPath(new URL('./child.mjs', import.meta.url));
 // What the analysis process sees of the environment: how to print, nothing else.
@@ -69,6 +70,45 @@ export function heapMegabytes() {
   return Math.max(512, Math.floor((bytes * 0.75) / 2 ** 20));
 }
 
+/** The message the analysis process sends when run() has returned: `{ op: 'done', code }`. */
+const isDone = (m) => m?.op === 'done';
+
+/** The analysis process as cli/host.mjs serves it: its requests, without the completion message, which is this module's. */
+function requestsOf(child) {
+  return {
+    on: (event, listener) => child.on(event, event !== 'message' ? listener : (m) => {
+      if (!isDone(m)) listener(m);
+    }),
+    get connected() {
+      return child.connected;
+    },
+    send: (...args) => child.send(...args),
+  };
+}
+
+/**
+ * The exit code for how the analysis process ended. Its 3 stands as it is (it has said why);
+ * its 0, 1 or 2 only when it reported the same code in its completion message first. Node ends a
+ * process with 1 on its own (code that does not load, an exception nothing caught), and 1 must
+ * only ever mean that a check failed.
+ * @param {{ code: number|null, signal: string|null }} ended
+ * @param {number|null} done the code of the completion message; null when none came
+ * @param {{ write: (s: string) => void }} stderr
+ * @returns {number}
+ */
+export function outcome(ended, done, stderr) {
+  if (ended.code === 3) return 3;
+  if ([0, 1, 2].includes(ended.code) && ended.code === done) return ended.code;
+  if ([0, 1, 2].includes(ended.code)) {
+    stderr.write(`\nreslim: the analysis process ended (exit ${ended.code}) without reporting that result. Nothing was checked.\n`);
+    return 3;
+  }
+  const oom = ended.signal === 'SIGABRT' || ended.code === 134 || ended.signal === 'SIGKILL' || ended.code === 137;
+  stderr.write(`\nreslim: the analysis process ended abnormally (${ended.signal ?? `exit ${ended.code}`})`
+    + `${oom ? '; it most likely ran out of memory' : ''}. Nothing was checked.\n`);
+  return 3;
+}
+
 /**
  * @param {string[]} argv
  * @param {{ stdout?: { write: (s: string) => void }, stderr?: { write: (s: string) => void }, stdio?: import('node:child_process').StdioOptions }} [io]
@@ -80,9 +120,18 @@ export async function supervise(argv, { stdout = process.stdout, stderr = proces
   if (started.code !== undefined) return started.code;
 
   const seconds = timeoutOf(argv);
-  const workdir = await mkdtemp(join(tmpdir(), 'reslim-'));
+  let workdir;
+  try {
+    workdir = await mkdtemp(join(tmpdir(), 'reslim-'));
+  } catch (e) {
+    stderr.write(safeLog(`reslim: cannot create a temporary directory in ${tmpdir()} (${e?.code ?? e?.message}); `
+      + 'set TMPDIR to a writable directory.\n'));
+    return 3;
+  }
   let child;
   let timer = null;
+  let settle = null;
+  let done = null;
   let timedOut = false;
   let signalled = null;
   const forward = (signal) => {
@@ -106,7 +155,10 @@ export async function supervise(argv, { stdout = process.stdout, stderr = proces
       const env = { RESLIM_PLAN: JSON.stringify(plan) };
       for (const key of ENV_KEPT) if (process.env[key] !== undefined) env[key] = process.env[key];
       child = spawn(process.execPath, [...confinement(plan), CHILD], { stdio: [...streams, 'ipc'], env, windowsHide: true });
-      serve(child, localHost(plan));
+      child.on('message', (m) => {
+        if (isDone(m) && done === null && [0, 1, 2, 3].includes(m.code)) done = m.code;
+      });
+      serve(requestsOf(child), localHost(plan));
       if (seconds > 0) {
         timer = setTimeout(() => {
           timedOut = true;
@@ -115,7 +167,12 @@ export async function supervise(argv, { stdout = process.stdout, stderr = proces
         }, seconds * 1000);
       }
       child.on('error', (error) => resolve({ code: null, signal: null, error }));
-      child.on('exit', (code, signal) => resolve({ code, signal, error: null }));
+      // 'close', not 'exit': it comes once the channel has delivered all the process sent, 'exit' can come before its last message.
+      child.on('close', (code, signal) => resolve({ code, signal, error: null }));
+      // Something that kept the channel open after the process ended (nothing in there may start a process) does not keep this one waiting.
+      child.on('exit', (code, signal) => {
+        settle = setTimeout(() => resolve({ code, signal, error: null }), 5000);
+      });
     });
     if (timedOut) {
       stderr.write(`\nreslim: stopped after ${seconds} s without a result (--timeout). `
@@ -127,13 +184,10 @@ export async function supervise(argv, { stdout = process.stdout, stderr = proces
       stderr.write(`\nreslim: could not start the analysis process: ${result.error.message}\n`);
       return 3;
     }
-    if ([0, 1, 2, 3].includes(result.code)) return result.code;
-    const oom = result.signal === 'SIGABRT' || result.code === 134 || result.signal === 'SIGKILL' || result.code === 137;
-    stderr.write(`\nreslim: the analysis process ended abnormally (${result.signal ?? `exit ${result.code}`})`
-      + `${oom ? '; it most likely ran out of memory' : ''}. Nothing was checked.\n`);
-    return 3;
+    return outcome(result, done, stderr);
   } finally {
     if (timer !== null) clearTimeout(timer);
+    if (settle !== null) clearTimeout(settle);
     process.removeListener('SIGINT', onInt);
     process.removeListener('SIGTERM', onTerm);
     await rm(workdir, { recursive: true, force: true }).catch(() => {});

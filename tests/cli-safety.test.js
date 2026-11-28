@@ -66,8 +66,8 @@ async function sandbox() {
   return { dir, run, path: (name) => join(dir, name), remove: () => rm(dir, { recursive: true, force: true }) };
 }
 
-/** Runs a script of this repository as a child process. */
-async function spawnNode(script, args, { env = {}, stdin = 'ignore', ipc = false } = {}) {
+/** Runs a script of this repository as a child process; `started` gets the process as soon as it is spawned. */
+async function spawnNode(script, args, { env = {}, stdin = 'ignore', ipc = false, started = () => {} } = {}) {
   const { spawn } = await import('node:child_process');
   const { fileURLToPath } = await import('node:url');
   return new Promise((resolve) => {
@@ -80,6 +80,7 @@ async function spawnNode(script, args, { env = {}, stdin = 'ignore', ipc = false
     child.stdout.on('data', (d) => { out += d; });
     child.stderr.on('data', (d) => { err += d; });
     child.on('exit', (code, signal) => resolve({ code, signal, out, err }));
+    started(child);
   });
 }
 
@@ -166,7 +167,7 @@ test('cli: a hostile image cannot forge log commands, markup, links, mentions or
     assert.ok(!markdown.includes(live), `markdown: ${live} is neutralised`);
   }
   assert.ok(markdown.split('\n').filter((l) => /^`{3,}/.test(l)).length % 2 === 0, 'markdown: every fence is closed');
-  assert.equal(JSON.parse(sarif).runs[0].results.length, report.recommendations.length);
+  assert.equal(JSON.parse(sarif).runs[0].results.length, report.recommendations.length + 1, 'sarif: one result per recommendation and one per failed check');
 });
 
 test('cli: a RUN reworded after the build is reported, never rewritten; --fix twice changes nothing more', async (t) => {
@@ -367,10 +368,166 @@ test('cli: the supervised command ends on time and never exits 1 for a failure o
     });
     assert.equal(crashed.code, 3, crashed.err);
     assert.match(crashed.err, /internal error/);
+    // So is code it cannot load (here: it may read cli/child.mjs and nothing else), which Node itself would end with 1.
+    const { fileURLToPath } = await import('node:url');
+    const permission = process.allowedNodeEnvironmentFlags.has('--permission') ? '--permission' : '--experimental-permission';
+    const unloadable = await spawnNode('cli/child.mjs', [], {
+      ipc: true,
+      env: {
+        RESLIM_PLAN: JSON.stringify(plan),
+        NODE_OPTIONS: `${permission} --allow-fs-read=${JSON.stringify(fileURLToPath(new URL('../cli/child.mjs', import.meta.url)))}`,
+      },
+    });
+    assert.equal(unloadable.code, 3, unloadable.err);
+    assert.match(unloadable.err, /internal error \(ERR_ACCESS_DENIED\)/);
     // Started by hand, without a plan, it does nothing.
     const bare = await spawnNode('cli/child.mjs', ['x.tar']);
     assert.equal(bare.code, 3);
     assert.match(bare.err, /started by the reslim command/);
+  } finally {
+    await box.remove();
+  }
+}, { timeoutMs: 60_000 });
+
+test('cli: a reader that stops early (| head) changes nothing about the exit code', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { writeFile } = await import('node:fs/promises');
+  const box = await sandbox();
+  try {
+    const image = box.path('image.tar');
+    await writeFile(image, (await wastefulImage()).tar);
+    // `reslim … | head -c 0`: the pipe is closed before the report is written to it.
+    const closed = { started: (child) => child.stdout.destroy() };
+    for (const format of ['markdown', 'text', 'json']) {
+      const failed = await spawnNode('bin/reslim.mjs', [image, '--max-size', '1KB', '--format', format], closed);
+      assert.equal(failed.code, 1, `${format}: ${failed.err}`);
+      const passed = await spawnNode('bin/reslim.mjs', [image, '--format', format], closed);
+      assert.equal(passed.code, 0, `${format}: ${passed.err}`);
+    }
+    assert.equal((await spawnNode('bin/reslim.mjs', [image, '--max-size', '1KB'])).code, 1);
+  } finally {
+    await box.remove();
+  }
+}, { timeoutMs: 60_000 });
+
+test('cli: a closed stderr changes nothing about the exit code either', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { writeFile } = await import('node:fs/promises');
+  const box = await sandbox();
+  try {
+    const image = box.path('image.tar');
+    await writeFile(image, (await wastefulImage()).tar);
+    // `reslim … 2>&1 >/dev/null | head -c 0`: the supervisor and the analysis process share the closed pipe.
+    const closed = { started: (child) => child.stderr.destroy() };
+    // The supervisor's own messages: a usage error, an input error.
+    assert.equal((await spawnNode('bin/reslim.mjs', ['--no-such-option'], closed)).code, 2);
+    assert.equal((await spawnNode('bin/reslim.mjs', [box.path('nosuch.tar')], closed)).code, 2);
+    assert.equal((await spawnNode('bin/reslim.mjs', [image, '--max-size', '1KB'], closed)).code, 1);
+    // The analysis process writes the --fix note to stderr when the report is JSON.
+    const dockerfile = box.path('Dockerfile');
+    const fixing = [image, '-f', dockerfile, '--fix', '--format', 'json', '--max-size', '1KB'];
+    await writeFile(dockerfile, DOCKERFILE);
+    const open = await spawnNode('bin/reslim.mjs', fixing);
+    assert.equal(open.code, 1, open.err);
+    assert.match(open.err, /Fixed /, 'the analysis process does write to stderr here');
+    await writeFile(dockerfile, DOCKERFILE);
+    const failed = await spawnNode('bin/reslim.mjs', fixing, closed);
+    assert.equal(failed.code, 1, failed.err);
+  } finally {
+    await box.remove();
+  }
+}, { timeoutMs: 60_000 });
+
+test('cli: a temporary directory that cannot be made is one line and exit 3', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { writeFile } = await import('node:fs/promises');
+  const box = await sandbox();
+  try {
+    const image = box.path('image.tar');
+    await writeFile(image, (await wastefulImage()).tar);
+    const missing = box.path('no-such-dir');
+    const r = await spawnNode('bin/reslim.mjs', [image], { env: { TMPDIR: missing, TEMP: missing, TMP: missing } });
+    assert.equal(r.code, 3, r.err);
+    assert.match(r.err, /cannot create a temporary directory in .*no-such-dir.*set TMPDIR to a writable directory/);
+    assert.ok(!/^\s+at /m.test(r.err), `no stack trace: ${r.err}`);
+  } finally {
+    await box.remove();
+  }
+}, { timeoutMs: 60_000 });
+
+test('cli: an exit code of the analysis process counts only once the process has reported it', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { writeFile } = await import('node:fs/promises');
+  const { outcome, supervise } = await import('../cli/supervise.mjs');
+  let said = '';
+  const stderr = { write: (s) => { said += s; } };
+  assert.equal(outcome({ code: 0, signal: null }, 0, stderr), 0);
+  assert.equal(outcome({ code: 1, signal: null }, 1, stderr), 1);
+  assert.equal(outcome({ code: 2, signal: null }, 2, stderr), 2);
+  assert.equal(outcome({ code: 3, signal: null }, null, stderr), 3);
+  assert.equal(said, '');
+  // Node's own 1 (an exception nothing caught, code that did not load) comes without a report.
+  assert.equal(outcome({ code: 1, signal: null }, null, stderr), 3);
+  assert.equal(outcome({ code: 0, signal: null }, null, stderr), 3);
+  assert.equal(outcome({ code: 2, signal: null }, null, stderr), 3);
+  assert.equal(outcome({ code: 1, signal: null }, 0, stderr), 3);
+  assert.match(said, /ended \(exit 1\) without reporting that result/);
+  assert.equal(outcome({ code: null, signal: 'SIGKILL' }, 1, stderr), 3);
+  assert.equal(outcome({ code: 7, signal: null }, 7, stderr), 3);
+  assert.match(said, /ended abnormally \(SIGKILL\); it most likely ran out of memory/);
+
+  // The same through supervise(), with a stand-in for Node that ends with or without its report.
+  if (process.platform === 'win32') t.skip('the stand-in is a shell script');
+  const box = await sandbox();
+  const node = process.execPath;
+  try {
+    const image = box.path('image.tar');
+    await writeFile(image, (await wastefulImage()).tar);
+    const report = (code) => `printf '%s\\n' '{"op":"done","code":${code}}' >&"$NODE_CHANNEL_FD"`;
+    const cases = [['exit 1', 3], ['exit 0', 3], [`${report(1)}\nexit 1`, 1], [`${report(0)}\nexit 1`, 3], [`${report(0)}\nexit 0`, 0]];
+    for (const [i, [script, expected]] of cases.entries()) {
+      const standIn = box.path(`node-${i}`);
+      await writeFile(standIn, `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+      let err = '';
+      let code;
+      process.execPath = standIn;
+      try {
+        code = await supervise([image, '--timeout', '30'], { stdout: { write: () => {} }, stderr: { write: (s) => { err += s; } } });
+      } finally {
+        process.execPath = node;
+      }
+      assert.equal(code, expected, `${JSON.stringify(script)}: ${err}`);
+    }
+  } finally {
+    process.execPath = node;
+    await box.remove();
+  }
+}, { timeoutMs: 60_000 });
+
+test('cli: the analysis process stops when its supervisor is gone', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const box = await sandbox();
+  try {
+    // An archive on stdin that never arrives keeps it waiting; the supervisor's end of the channel closes
+    // (as when it is killed) at once, or once the analysis is under way.
+    const plan = {
+      version: '0', workdir: box.dir, image: { kind: 'stdin', name: 'stdin' }, dockerfile: null, baseFile: null, baseRef: null,
+      baseline: null, dockerignore: null, outputs: { json: null, sarif: null, markdown: null, markdownAppend: false, fix: null },
+      options: { image: '-', format: 'text', ignore: [], limits: {} },
+    };
+    for (const delay of [0, 1000]) {
+      const orphan = await spawnNode('cli/child.mjs', [], {
+        stdin: 'pipe',
+        ipc: true,
+        env: { RESLIM_PLAN: JSON.stringify(plan) },
+        started: (child) => {
+          setTimeout(() => child.disconnect(), delay);
+          setTimeout(() => child.kill('SIGKILL'), 20_000).unref();
+        },
+      });
+      assert.deepEqual([orphan.code, orphan.signal], [3, null], `after ${delay} ms: ${orphan.err}`);
+      assert.match(orphan.err, /the supervising process is gone/);
+    }
   } finally {
     await box.remove();
   }

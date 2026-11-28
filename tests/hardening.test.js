@@ -3,6 +3,7 @@
 // must not be able to say anything in the tool's voice.
 
 import { test, assert } from './runner.js';
+import { isNode } from './env.js';
 import { align } from '../engine/align.js';
 import { parseDockerfile } from '../engine/dockerfile.js';
 import { rewriteOf } from '../engine/dockerfile-edit.js';
@@ -190,4 +191,46 @@ test('attribution: a --build-arg value from the history resolves the paths a RUN
   assert.equal(report.alignment.status, 'aligned');
   const owner = report.attribution[1].owners[0];
   assert.deepEqual([owner.name, owner.bytes, owner.detail], ['output-flag', 500, 'dd of=$DEST/blob']);
+});
+
+test('action: started through a symbolic link, it still runs (a missing image input is exit 2, not a silent pass)', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { mkdtemp, realpath, rm, symlink } = await import('node:fs/promises');
+  const { spawn } = await import('node:child_process');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'reslim-test-')));
+  try {
+    await symlink(fileURLToPath(new URL('../action/main.mjs', import.meta.url)), join(dir, 'link.mjs'));
+    const r = await new Promise((resolve) => {
+      const child = spawn(process.execPath, [join(dir, 'link.mjs')], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: { PATH: process.env.PATH ?? '', INPUT_IMAGE: '', RUNNER_TEMP: dir },
+      });
+      let out = '';
+      child.stdout.on('data', (d) => { out += d; });
+      child.on('exit', (code) => resolve({ code, out }));
+    });
+    assert.equal(r.code, 2, r.out);
+    assert.match(r.out, /^::error title=reslim::the `image` input is required/m);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}, { timeoutMs: 30_000 });
+
+test('options: an output option given - is a usage error, not a file named -', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { readOptions, UsageError } = await import('../cli/options.mjs');
+  for (const flag of ['json', 'markdown', 'sarif', 'fix-output']) {
+    assert.throws(() => readOptions(['img.tar', `--${flag}`, '-']), (e) => e instanceof UsageError && /--format/.test(e.message));
+  }
+});
+
+test('options: the help names nerdctl, the interrupt exit codes and the ./name rule', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { USAGE } = await import('../cli/options.mjs');
+  assert.match(USAGE, /nerdctl/);
+  assert.match(USAGE, /130/);
+  assert.match(USAGE, /\.\/name/);
 });

@@ -13,7 +13,9 @@ Usage
   reslim <image> [options]
 
   <image>   an image reference (saved through docker or podman), the path of a
-            \`docker save\` archive (.tar, optionally gzip'd), or - for stdin
+            \`docker save\` archive (.tar, optionally gzip'd), or - for stdin.
+            A name that could be either is an image reference; write a file
+            as a path (\`./name\`, \`dir/image.tar\`).
 
 Inputs
   -f, --dockerfile <file>   the Dockerfile that built the image (default: ./Dockerfile when present).
@@ -22,7 +24,7 @@ Inputs
       --base <ref|file>     base image reference, or a file holding its \`docker image inspect\` output
                             (default: the Dockerfile's FROM, when that image is present locally)
       --pull-base           pull the base image if it is not present locally
-      --engine <name>       docker or podman (default: whichever is installed)
+      --engine <name>       docker, podman or nerdctl (default: whichever is installed)
 
 Output
       --format <fmt>        text (default), markdown, json, sarif or github (workflow annotations)
@@ -44,21 +46,23 @@ Fixes
       --fix                 write the safe rewrites into the Dockerfile
       --fix-level <level>   safe (default) or review: also apply the rewrites that carry a trade-off
       --fix-output <file>   write the fixed Dockerfile here instead of in place
-      --ignore <rules>      comma-separated rule ids to leave out (see --list-rules)
+      --ignore <rules>      comma-separated rule names to leave out, as --list-rules prints them (e.g. clean-apt-same-run)
 
 Other
       --timeout <seconds>   give up after this long (default ${DEFAULT_TIMEOUT_SECONDS}; 0 = no limit)
       --no-hash             skip the content-hash pass (copies made by chown/chmod stay unproven)
-      --list-rules          print the rule ids
+      --list-rules          print the rule names --ignore takes
       --version, -h, --help
 
-Exit codes: 0 all checks passed, 1 a check failed, 2 usage or input error, 3 the analysis failed.
+Exit codes: 0 all checks passed, 1 a check failed, 2 usage or input error, 3 the analysis failed,
+130 or 143 when interrupted.
 Sizes are decimal (MB = 1,000,000 bytes), as \`docker images\` prints them; KiB/MiB/GiB are accepted.`;
 
 export class UsageError extends Error {}
 
 const VALUE_FLAGS = new Set(['dockerfile', 'context', 'base', 'engine', 'format', 'json', 'markdown', 'sarif', 'max-size',
   'max-compressed-size', 'max-savings', 'baseline', 'max-growth', 'fix-level', 'fix-output', 'ignore', 'timeout']);
+const OUTPUT_FILE_FLAGS = ['json', 'markdown', 'sarif', 'fix-output'];
 const BOOL_FLAGS = new Set(['pull-base', 'verbose', 'no-color', 'fix', 'no-hash', 'list-rules', 'version', 'help']);
 const SHORT = new Map([['f', 'dockerfile'], ['v', 'verbose'], ['h', 'help']]);
 
@@ -117,6 +121,9 @@ export function readOptions(argv) {
   const o = parseArgs(argv);
   if (o.help || o.version || o['list-rules']) return o;
   if (o.image === null) throw new UsageError('no image given');
+  for (const name of OUTPUT_FILE_FLAGS) {
+    if (o[name] === '-') throw new UsageError(`--${name} - would write a file named "-"; output goes to stdout with --format (text, markdown, json, sarif or github)`);
+  }
   o.format ??= 'text';
   if (!['text', 'markdown', 'json', 'sarif', 'github'].includes(o.format)) throw new UsageError(`--format: unknown format "${o.format}"`);
   o['fix-level'] ??= 'safe';

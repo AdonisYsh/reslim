@@ -260,7 +260,7 @@ export function renderText(raw, { color = false, dockerfile = 'Dockerfile', gate
     out.push('', bold(c(level === 'safe' ? '32' : level === 'review' ? '33' : '36', LEVEL_TITLES[level].toUpperCase())));
     for (const r of recs) {
       const s = saving(r.prediction);
-      out.push('', `  ${bold(r.id)}  ${s ? c('32', `−${s}`) : dim('no size estimate')}  ${dim(where(r, dockerfile))}`);
+      out.push('', `  ${bold(r.id)} ${r.rule}  ${s ? c('32', `−${s}`) : dim('no size estimate')}  ${dim(where(r, dockerfile))}`);
       out.push(`      ${bold(r.title)}`);
       for (const e of r.evidence) out.push(`      ${e}`);
       if (r.prediction.kind === 'range') out.push(dim(`      Estimate basis: ${r.prediction.basis}.`));
@@ -421,7 +421,7 @@ function message(r) {
   ].join(' ');
 }
 
-export function renderSarif(raw, { dockerfile = 'Dockerfile' } = {}) {
+export function renderSarif(raw, { dockerfile = 'Dockerfile', gates = [] } = {}) {
   const report = cleanDeep(raw);
   dockerfile = visible(dockerfile);
   const used = [...new Set(report.recommendations.map((r) => r.rule))];
@@ -448,6 +448,21 @@ export function renderSarif(raw, { dockerfile = 'Dockerfile' } = {}) {
     }
     return result;
   });
+  // A failed check is a result too, on line 1: it belongs to the whole image, not to a line.
+  const failed = gates.filter((g) => !g.ok);
+  const checkId = (g) => `check/${visible(g.gate)}`;
+  for (const [i, g] of failed.entries()) {
+    const measured = typeof g.actual === 'number' ? ` (measured ${fmt(g.actual)}, limit ${fmt(g.limit)})` : '';
+    results.push({
+      ruleId: checkId(g),
+      ruleIndex: used.length + i,
+      level: 'error',
+      message: { text: `Check ${visible(g.gate)} failed: ${visible(g.message)}${measured}` },
+      locations: [{ physicalLocation: { artifactLocation: { uri: dockerfile }, region: { startLine: 1, endLine: 1 } } }],
+      partialFingerprints: { 'reslim/v1': `${checkId(g)}:1` },
+      properties: { gate: g.gate, actual: g.actual, limit: g.limit },
+    });
+  }
   return safeJson({
     $schema: 'https://json.schemastore.org/sarif-2.1.0.json',
     version: '2.1.0',
@@ -456,7 +471,10 @@ export function renderSarif(raw, { dockerfile = 'Dockerfile' } = {}) {
         driver: {
           name: 'reslim',
           version: report.tool.version,
-          rules: used.map((id) => ({ id, shortDescription: { text: RULE_HELP[id] ?? id }, properties: { tags: ['container', 'image-size'] } })),
+          rules: [
+            ...used.map((id) => ({ id, shortDescription: { text: RULE_HELP[id] ?? id }, properties: { tags: ['container', 'image-size'] } })),
+            ...failed.map((g) => ({ id: checkId(g), shortDescription: { text: `reslim check ${visible(g.gate)}` }, properties: { tags: ['container', 'image-size', 'check'] } })),
+          ],
         },
       },
       results,

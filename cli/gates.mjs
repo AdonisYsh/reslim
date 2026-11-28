@@ -1,5 +1,6 @@
 // gates.mjs — the pass/fail checks a CI run can set, and the size arguments they take.
 
+import { REPORT_SCHEMA_VERSION } from '../engine/report.js';
 import { fmt } from '../engine/rules.js';
 
 const UNITS = Object.freeze({
@@ -31,7 +32,7 @@ export function compare(report, baseline) {
   const baselineBytes = totals !== null && typeof totals === 'object' && Object.hasOwn(totals, 'contentBytes') ? totals.contentBytes : undefined;
   // A size no image has is not a baseline: with it, any growth would pass.
   if (!Number.isSafeInteger(baselineBytes) || baselineBytes < 0) return null;
-  if (baseline.tool?.name !== 'reslim' || !Number.isInteger(baseline.schemaVersion)) return null;
+  if (baseline.tool?.name !== 'reslim' || baseline.schemaVersion !== REPORT_SCHEMA_VERSION) return null;
   const deltaBytes = report.totals.contentBytes - baselineBytes;
   return { baselineBytes, deltaBytes, deltaPercent: baselineBytes === 0 ? 0 : (100 * deltaBytes) / baselineBytes };
 }

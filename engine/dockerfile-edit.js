@@ -254,7 +254,7 @@ export function applyEdits(model, ops) {
   let line = 1;
   for (const c of changes) {
     for (; line < c.lineStart; line++) out.push(lines[line - 1]);
-    out.push(...c.lines);
+    for (const l of c.lines) out.push(l);
     line = c.lineEnd + 1;
   }
   for (; line <= lines.length; line++) out.push(lines[line - 1]);
@@ -329,12 +329,13 @@ export function rewriteOf(model, ops) {
   if (result.changes.length > 0) {
     const lines = model.text.split('\n');
     const lineStart = result.changes[0].lineStart;
-    const lineEnd = Math.max(...result.changes.map((c) => c.lineEnd));
+    let lineEnd = 0;
+    for (const c of result.changes) if (c.lineEnd > lineEnd) lineEnd = c.lineEnd;
     const out = [];
     let line = lineStart;
     for (const c of result.changes) {
       for (; line < c.lineStart; line++) out.push(lines[line - 1]);
-      out.push(...c.lines);
+      for (const l of c.lines) out.push(l);
       line = c.lineEnd + 1;
     }
     for (; line <= lineEnd; line++) out.push(lines[line - 1]);

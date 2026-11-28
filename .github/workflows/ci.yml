@@ -20,12 +20,24 @@ concurrency:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
+    # Windows is experimental: the channel there only has a message-count limit,
+    # and the tests that need /bin/sh skip on win32. It reports but never blocks.
+    continue-on-error: ${{ matrix.experimental == true }}
     strategy:
       fail-fast: false
       matrix:
-        node: [22, 24]
+        os: [ubuntu-latest]
+        # 22.15.0 is the oldest Node reslim runs on (bin/reslim.mjs); 22 and 24
+        # resolve to the newest release of each line.
+        node: ['22.15.0', 22, 24]
+        include:
+          - os: macos-latest
+            node: 24
+          - os: windows-latest
+            node: 24
+            experimental: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -35,6 +47,24 @@ jobs:
           node-version: ${{ matrix.node }}
       - run: node tests/node.js
       - run: node tools/check-types.mjs
+
+  corpus:
+    # Builds the clean images under corpus/ and checks that no safe advice
+    # appears on them. Pull requests only: release.yml calls this workflow on
+    # tags, where the event is not a pull request and the job is skipped.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - run: node tools/corpus.mjs --only clean --jobs 4
 
   action:
     # The action on the tool's own image, as a user would run it. The image must
@@ -89,19 +119,19 @@ jobs:
     # Top 10 rule sets among others) and the published image's packages.
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    env:
-      # Raised on purpose, not by a rebuild. Digests as of 2026-11-16.
-      GITLEAKS: ghcr.io/gitleaks/gitleaks@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
-      HADOLINT: hadolint/hadolint@sha256:a1d49ae1a4e83c1dbad26b8c1ad7588c8bd1e04f4866b34ad3cac50335198552
-      ACTIONLINT: rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
-      ZIZMOR: ghcr.io/zizmorcore/zizmor@sha256:3014cc8f68f663935f69b3c3e0e41f5ce102b268d97db13db0f62208747f860d
-      TRIVY: aquasec/trivy@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
-      SEMGREP: semgrep/semgrep@sha256:cc1b68266f267878b39739373ea9985b9a78e5d64497dd875c8de100b22695ed
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Scanner images, pinned by digest in .github/scanners/Dockerfile
+        # FROM <reference> AS <name> becomes $NAME for the steps below. Only the
+        # six names are accepted, so the file cannot set any other variable.
+        run: |
+          awk '
+            $1 == "FROM" && $3 == "AS" && $4 ~ /^(gitleaks|hadolint|actionlint|zizmor|trivy|semgrep)$/ { print toupper($4) "=" $2; n++ }
+            END { if (n != 6) { print "expected six scanner images, found " n + 0 > "/dev/stderr"; exit 1 } }
+          ' .github/scanners/Dockerfile >> "$GITHUB_ENV"
       - name: Secrets in the history (gitleaks)
         run: docker run --rm -v "$PWD:/repo:ro" "$GITLEAKS" git /repo --no-banner --redact --config /repo/.gitleaks.toml
       - name: Dockerfile (hadolint)
@@ -117,9 +147,11 @@ jobs:
             --config p/secrets --config p/dockerfile --config p/github-actions \
             --exclude fixtures --exclude corpus --exclude tests
       - name: Repository (trivy; secrets and misconfiguration)
+        # .github/scanners/Dockerfile only pins images and is never built, so a
+        # missing USER or HEALTHCHECK in it means nothing.
         run: |
           docker run --rm -v "$PWD:/repo:ro" "$TRIVY" fs --scanners secret,misconfig --exit-code 1 \
-            --skip-dirs fixtures --skip-dirs corpus /repo
+            --skip-dirs fixtures --skip-dirs corpus --skip-dirs .github/scanners /repo
       - name: Image (trivy; fixable high and critical vulnerabilities)
         run: |
           docker build --tag reslim:scan .

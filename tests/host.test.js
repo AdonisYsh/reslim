@@ -126,7 +126,7 @@ test('host: --fix writes what the fixes make, also over CRLF and a byte-order ma
     await localHost(d.plan).write('fix', fixed);
     assert.equal(readFileSync(d.path('Dockerfile'), 'utf8'), fixed);
     // A second --fix starts from the first one's output.
-    const again = applyAll(parseDockerfile(fixed), [{ id: 'm', ops: [{ op: 'mount', ins: 1, value: 'type=cache,target=/var/cache/apt' }] }]);
+    const again = applyAll(parseDockerfile(fixed), [{ id: 'm', ops: [{ op: 'mount', ins: 1, value: 'type=cache,target=/root/.npm' }] }]);
     assert.deepEqual(again.applied, ['m']);
     await localHost(d.plan).write('fix', again.text);
   } finally {
@@ -367,7 +367,9 @@ exit 0
     for (const f of ['calls', 'present']) await rm(join(dir, f), { force: true });
   };
   const ref = '10.0.0.5:5000/x:1';
-  const mk = (baseRef) => localHost({ baseRef, options: { engine, 'pull-base': true } });
+  await writeFile(join(dir, 'Dockerfile'), `FROM ${ref}\n`);
+  const dockerfile = { given: 'Dockerfile', path: join(dir, 'Dockerfile'), shown: 'Dockerfile' };
+  const mk = (baseRef) => localHost({ baseRef, baseFile: null, dockerfile, options: { engine, 'pull-base': true } });
   try {
     await mk(ref).inspectBase(ref);
     assert.equal((await calls()).length, 1, 'the --base ref is pulled');
@@ -376,9 +378,196 @@ exit 0
     assert.deepEqual(await calls(), [], 'a Dockerfile ref is not pulled');
     assert.ok(refused && typeof refused.warning === 'string' && refused.warning.length > 0, 'and a warning says so');
     await reset();
-    await mk('10.0.0.5:5000/y:1').inspectBase(ref);
+    await assert.rejects(mk('10.0.0.5:5000/y:1').inspectBase(ref), { message: /refused to inspect/ });
     assert.deepEqual(await calls(), [], 'a ref other than --base is not pulled');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+/** A stand-in container engine whose inspect holds secrets; `calls()` lists what it was asked. */
+async function secretEngine() {
+  const { chmod, mkdtemp, readFile, rm, writeFile } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = await mkdtemp(join(tmpdir(), 'reslim-engine-'));
+  const engine = join(dir, 'docker');
+  const inspect = JSON.stringify([{
+    Id: 'sha256:1', RepoTags: ['alpine:3.20'], RepoDigests: ['alpine@sha256:2'],
+    Config: { Env: ['NPM_TOKEN=canary-env'], Labels: { secret: 'canary-label' }, Cmd: ['sh', '-c', 'canary-cmd'], Shell: ['/bin/ash', '-c'] },
+    RootFS: { Type: 'layers', Layers: ['sha256:a', 'sha256:b'] },
+  }]);
+  await writeFile(join(dir, 'inspect.json'), inspect);
+  await writeFile(engine, `#!/bin/sh
+printf '%s\\n' "$*" >> '${join(dir, 'calls')}'
+case "$1" in
+  image) cat '${join(dir, 'inspect.json')}'; exit 0 ;;
+  history) echo a; echo b; exit 0 ;;
+esac
+exit 0
+`);
+  await chmod(engine, 0o755);
+  return {
+    dir,
+    engine,
+    inspect,
+    calls: async () => (await readFile(join(dir, 'calls'), 'utf8').catch(() => '')).split('\n').filter(Boolean),
+    reset: () => rm(join(dir, 'calls'), { force: true }),
+    remove: () => rm(dir, { recursive: true, force: true }),
+  };
+}
+
+test('host: inspectBase answers only for the --base image or a FROM of the Dockerfile, and only with what the analysis reads', async (t) => {
+  if (!isNode || process.platform === 'win32') t.skip('Node on a POSIX system only');
+  const { localHost, serve } = await host();
+  const { parseBaseInspect } = await import('../engine/base-inspect.js');
+  const { InputError } = await import('../cli/acquire.mjs');
+  const fake = await secretEngine();
+  const d = await planIn({ dockerfile: 'ARG BASE=busybox:1\nFROM alpine:3.20 AS build\nRUN make\nFROM --platform=linux/arm64 debian:12 AS other\nFROM --platform=$BUILDPLATFORM golang:1.23 AS go\nFROM ${BASE} AS argd\nFROM build\nCMD ["x"]\n' });
+  const mk = (over = {}) => localHost({ ...d.plan, baseRef: null, baseFile: null, ...over, options: { engine: fake.engine } });
+  try {
+    // The FROM refs as written, each with the platform cli/main.mjs passes.
+    const h = mk();
+    const found = await h.inspectBase('alpine:3.20');
+    assert.equal(found.historyCount, 2);
+    assert.deepEqual(parseBaseInspect(found.inspect), parseBaseInspect(fake.inspect));
+    for (const canary of ['canary-env', 'canary-label', 'canary-cmd', 'Env', 'Labels', 'Cmd', 'RepoDigests']) {
+      assert.ok(!found.inspect.includes(canary), `the answer holds no ${canary}`);
+    }
+    assert.ok((await h.inspectBase('debian:12', 'linux/arm64')).inspect);
+    assert.ok((await h.inspectBase('golang:1.23')).inspect, 'a platform with a variable is not passed');
+    await fake.reset();
+    // Anything else never reaches the engine, and is refused as a failure of the run (exit 3), not an input error.
+    for (const [ref, platform] of [['evil.example/private:1', null], ['alpine:3.20', 'linux/amd64'], ['debian:12', null],
+      ['build', null], ['scratch', null], ['--help', null], ['${BASE}', null], ['alpine:3.20 ', null],
+      // cli/main.mjs takes a FROM as written (StageFrom.raw): a reference made of an ARG is not one it asks for.
+      ['busybox:1', null]]) {
+      const e = await assert.rejects(h.inspectBase(ref, platform), { message: /refused to inspect/ }, ref);
+      assert.ok(!(e instanceof InputError), ref);
+    }
+    assert.deepEqual(await fake.calls(), []);
+
+    // A FROM that keeps an ARG without a default names no image: nothing may be inspected.
+    const { writeFile } = await import('node:fs/promises');
+    await writeFile(d.path('Dockerfile'), 'ARG V\nFROM alpine:${V}\n');
+    await assert.rejects(mk().inspectBase('alpine:'), { message: /refused/ });
+    await assert.rejects(mk().inspectBase('alpine'), { message: /refused/ });
+    // With --base naming an image, only that image; with --base naming a file, none.
+    await writeFile(d.path('Dockerfile'), 'FROM alpine:3.20\n');
+    const based = mk({ baseRef: 'reg.example.com/base:1' });
+    assert.ok((await based.inspectBase('reg.example.com/base:1')).inspect);
+    await assert.rejects(based.inspectBase('alpine:3.20'), { message: /refused/ });
+    await assert.rejects(based.inspectBase('reg.example.com/base:1', 'linux/amd64'), { message: /refused/ });
+    await assert.rejects(mk({ baseFile: d.path('base.json') }).inspectBase('alpine:3.20'), { message: /refused/ });
+    await assert.rejects(mk({ dockerfile: null }).inspectBase('alpine:3.20'), { message: /refused/ });
+
+    // Over the channel, as the analysis process asks.
+    const { EventEmitter } = await import('node:events');
+    const child = new EventEmitter();
+    const replies = [];
+    Object.assign(child, { connected: true, send: (m, cb) => { replies.push(m); cb(); } });
+    serve(child, mk());
+    child.emit('message', { id: 1, op: 'inspectBase', args: ['alpine:3.20'] });
+    child.emit('message', { id: 2, op: 'inspectBase', args: ['evil.example/private:1'] });
+    for (let i = 0; i < 100 && replies.length < 2; i++) await new Promise((r) => setTimeout(r, 10));
+    const byId = new Map(replies.map((r) => [r.id, r]));
+    assert.equal(byId.get(1).ok, true);
+    assert.ok(!byId.get(1).value.inspect.includes('canary'));
+    assert.deepEqual([byId.get(2).ok, byId.get(2).input], [false, false]);
+  } finally {
+    await d.remove();
+    await fake.remove();
+  }
+});
+
+test('host: the trimmed base inspect reads as the whole one, for every fixture and every refused shape', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { baseInspectFields } = await host();
+  const { parseBaseInspect } = await import('../engine/base-inspect.js');
+  const parse = (text) => {
+    try {
+      return parseBaseInspect(text);
+    } catch (e) {
+      return { code: e.code };
+    }
+  };
+  let reports = 0;
+  for (const name of FIXTURE_NAMES) {
+    const inspect = await readText(`fixtures/base-inspect/${name}.json`).catch(() => null);
+    if (inspect === null) continue;
+    const trimmed = baseInspectFields(inspect);
+    assert.deepEqual(parseBaseInspect(trimmed), parseBaseInspect(inspect), name);
+    const dockerfile = await readText(`fixtures/dockerfiles/${name.replace(/-legacy$/, '')}.Dockerfile`).catch(() => null);
+    const { index } = await loadImage(name);
+    const report = async (baseInspect) => JSON.stringify(buildReport(await analyzeIndex(index, { dockerfile, baseInspect }), { now: new Date(0) }).report);
+    assert.equal(await report(trimmed), await report(inspect), `${name}: the report is the same`);
+    reports++;
+  }
+  assert.ok(reports >= 5, `${reports} reports compared`);
+  for (const text of ['', 'x', '[]', '[{},{}]', '[1]', '"a"', '{}', '{"RootFS":1}', '{"RootFS":{}}', '{"RootFS":{"Type":{"a":1},"Layers":[]}}',
+    '{"RootFS":{"Type":"layers"}}', '{"RootFS":{"Type":"layers","Layers":"a"}}', '{"RootFS":{"Type":"layers","Layers":["a",{"b":1}]}}',
+    '{"RootFS":{"Type":"layers","Layers":[]},"Config":{"Shell":["sh",1]},"RepoTags":["a",2],"Id":3}']) {
+    const a = parse(text);
+    const b = parse(baseInspectFields(text));
+    assert.deepEqual(b.code === undefined ? b : { code: b.code }, a.code === undefined ? a : { code: a.code }, text);
+  }
+});
+
+test('host: a cache mount is accepted only at a cache the rules mount', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { fixRefusal, CACHE_MARKERS } = await host();
+  // The markers are engine/rules.js's own, all of them.
+  const rules = await readText('engine/rules.js');
+  const list = /const CACHE_MARKERS = (\[[^\]]*\]);/.exec(rules);
+  assert.ok(list, 'engine/rules.js has CACHE_MARKERS');
+  assert.deepEqual([...CACHE_MARKERS].sort(), JSON.parse(list[1].replace(/'/g, '"')).sort());
+  const original = 'FROM node:22\nRUN npm ci\n';
+  const mounted = (target) => fixRefusal(original, `FROM node:22\nRUN --mount=type=cache,target=${target} npm ci\n`);
+  // Every root cacheRoots can give a mount: a marker below any directory, or one directory in /tmp or /var/tmp.
+  for (const marker of CACHE_MARKERS) {
+    for (const target of [`/root/${marker}`, `/${marker}`, `/home/node/${marker}`, `/usr/local/share/${marker}`]) assert.equal(mounted(target), null, target);
+  }
+  for (const target of ['/tmp/node-compile-cache', '/tmp/go-build123', '/var/tmp/npm-1.x']) assert.equal(mounted(target), null, target);
+  for (const target of ['/etc', '/', '/root', '/tmp', '/tmp/a/b', '/var/cache/apt', '/var/lib/apt', '/usr/bin', '/root/.npm/x',
+    '/root/.npm/../../etc', '/../.npm', '/./.npm', '/root//.npm', '/root/.npmx', '/root/x.npm', '/root/.npm,id=other', '/root/.npm,from=evil.example/x',
+    '/tmp/..', '/var/tmp/.']) {
+    assert.ok(mounted(target) !== null, target);
+  }
+});
+
+test('host: a cleanup removes no root, and globs only the directories the rules empty', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { fixRefusal, CLEANUP_GLOB_DIRS } = await host();
+  // Every directory a rule empties with a glob: apt's lists, apk's caches, the rpm caches of engine/junk.js, DOC_ROOTS.
+  const rules = await readText('engine/rules.js');
+  const junk = await readText('engine/junk.js');
+  const docRoots = JSON.parse(/const DOC_ROOTS = (\[[^\]]*\]);/.exec(rules)[1].replace(/'/g, '"'));
+  const rpm = [.../'rpm-cache': pathMatcher\(\[([^\]]*)\]/.exec(junk)[1].matchAll(/'([^']*)\/\*\*'/g)].map((m) => m[1]);
+  assert.ok(docRoots.length > 5 && rpm.length >= 5);
+  assert.ok(rules.includes("'rm -rf /var/lib/apt/lists/*'") && rules.includes("'/etc/apk/cache' : '/var/cache/apk'"));
+  const globbed = ['var/lib/apt/lists', 'etc/apk/cache', 'var/cache/apk', ...rpm, ...docRoots];
+  assert.deepEqual([...CLEANUP_GLOB_DIRS].sort(), [...new Set(globbed)].sort());
+
+  const original = 'FROM debian:12\nRUN apt-get update && apt-get install -y curl\n';
+  const cleaned = (command) => fixRefusal(original, `FROM debian:12\nRUN apt-get update && apt-get install -y curl \\\n && ${command}\n`);
+  const accepted = [
+    'rm -rf /var/lib/apt/lists/*', 'apt-get clean', `rm -rf ${CLEANUP_GLOB_DIRS.map((r) => `/${r}/*`).join(' ')}`,
+    'rm -rf /root/.cache/pip', "rm -rf '/tmp/pip-*'", 'rm -rf /root/.cache/pnpm /root/.local/share/pnpm/store', 'rm -rf /srv/app/.git /opq',
+    "rm -rf '/home/a b/.npm'", 'rm -f /opt/data.tar.gz', "rm -f /tmp/a.tgz '/tmp/it'\\''s.tgz'", "rm -f '/x/[a]?.tgz'",
+    'strip /usr/bin/sq /usr/lib/x86_64-linux-gnu/libasan.so.8.0.0', "strip '/opt/a b/bin'",
+    'find /usr/local/lib/python3.13 -name __pycache__ -type d -prune -exec rm -rf {} +',
+    "find '/usr/local/lib/python3.12' -name __pycache__ -type d -prune -exec rm -rf {} +",
+    'apt-get purge -y --auto-remove make libc6-dev:amd64',
+  ];
+  for (const command of accepted) assert.equal(cleaned(command), null, command);
+  const refused = [
+    'rm -rf /', 'rm -rf /*', 'rm -rf /x/*', 'rm -rf /usr/*', 'rm -rf /usr/share/*', 'rm -rf /var/lib/apt/*', 'rm -rf /tmp/*',
+    'rm -rf //', 'rm -rf /.', 'rm -rf /..', 'rm -rf /x/..', 'rm -rf /x/../..', 'rm -rf /x//y', 'rm -rf /x/', "rm -rf '/'", "rm -rf '/'*",
+    'rm -rf /var/lib/apt/lists/*/x', 'rm -rf /var/lib/apt/lists/**', 'rm -rf /var/lib/apt/lists*', 'rm -rf /var/lib/apt/lists/a*',
+    "rm -rf '/var/lib/apt'/lists/* /*", 'rm -rf /var/lib/apt/lists/* x', 'rm -rf -x /a', 'rm -rf /var/lib/apt/lists/* --no-preserve-root /',
+    'strip /', 'strip /usr/bin/*', 'find / -name __pycache__ -type d -prune -exec rm -rf {} +',
+    'find /usr -name __pycache__ -type d -prune -exec rm -rf {} +',
+    'find /usr/local/lib /etc -name __pycache__ -type d -prune -exec rm -rf {} +',
+  ];
+  for (const command of refused) assert.ok(cleaned(command) !== null, command);
 });

@@ -35,11 +35,17 @@ SAFE: NO CHANGE IN BEHAVIOUR
 (Shortened: the full report also says where each layer's bytes come from, by
 package, and lists a second safe rewrite for the same bytes.)
 
+`Size` is the uncompressed size of the files in the image's layers. It differs
+from what `docker images` shows, which depends on the image store, and from the
+registry's compressed size, which is shown as "compressed".
+
 Every recommendation has one of three levels:
 
-- **safe**: a rewrite that leaves the built filesystem and the run-time
-  behaviour as they are, minus the bytes named. The number is measured in the
-  layer tars, not estimated, and `--fix` applies it.
+- **safe**: a rewrite that leaves the built image's files and its run-time
+  behaviour as they are, apart from the bytes removed. Images built on top of
+  it may need to refresh what was cleaned (for example `apt-get update` before
+  `apt-get install`). The number is measured in the layer tars, not estimated,
+  and `--fix` applies it.
 - **review**: saves space with a stated trade-off (`--no-install-recommends`,
   documentation, development dependencies, `.git`, stripping binaries).
 - **structural**: a redesign to test yourself (a build stage, a slim or JRE
@@ -76,7 +82,7 @@ the analysis itself failed (an internal error, the `--timeout` of 900 seconds,
 out of memory), 130 or 143 when interrupted (SIGINT, SIGTERM). Only 1 means
 the image is over a limit.
 
-Needs Node 22 or newer. Nothing to install: clone the repository and run
+Needs Node 22.15 or newer. Nothing to install: clone the repository and run
 `bin/reslim.mjs`, or use the container image `ghcr.io/adonisysh/reslim`, tagged
 `X.Y.Z` and `latest`. It is published from a `vX.Y.Z` git tag by
 `.github/workflows/release.yml`, after CI passes on that commit, with a
@@ -233,7 +239,7 @@ action input).
   another non-regular file stops the run with exit 2.
 - **Time**: the run ends after `--timeout` seconds, 900 by default (0 means
   no limit).
-- **Platforms**: CI tests Linux. macOS and Windows are untested.
+- **Platforms**: tested on Linux and macOS; Windows runs in CI as experimental.
 
 ## Security
 
@@ -248,6 +254,13 @@ a symbolic link is refused, nothing from the inputs reaches a log, a pull
 request comment or a report unescaped, and credentials in the
 image's history are printed as `***`. [SECURITY.md](SECURITY.md) has the
 threat model, what is and is not defended, and how to report a problem.
+
+On Linux the analysis also runs in namespaces of its own where the system
+allows it, and a lockdown inside the process removes its network and signal
+access on Node 22.15 and later. Ubuntu 24.04 runners restrict unprivileged user
+namespaces, so install bubblewrap there for the strongest isolation: add a step
+`sudo apt-get install -y bubblewrap` before reslim runs. `meta.isolation` in the
+JSON report shows what applied. See [SECURITY.md](SECURITY.md).
 
 ## How it is tested
 
@@ -266,8 +279,10 @@ rewrite it then builds the fixed Dockerfile and checks that the image shrank
 by the predicted number of bytes, that every remaining file has the same
 content, owner and mode, and that a second run finds nothing left.
 
-101 of 101 passed on 2026-11-28 (commit f71e104). Five cases are marked as known
-limits: what they contain is only avoidable if one knows what the image is for.
+The corpus runs weekly and on demand (`.github/workflows/corpus.yml`), and
+is run by hand before a release is tagged. The last full run passed 101 of 101. Five
+cases are marked as known limits: what they contain is only avoidable if one
+knows what the image is for.
 
 `tests/adversarial.test.js` and `tests/sandbox.test.js` hold the inputs built
 to break the tool: archives that describe two images at once, planted files

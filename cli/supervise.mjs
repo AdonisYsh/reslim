@@ -19,33 +19,77 @@
 //     link in it, would let it past every one of these permissions
 //     (cli/plan.mjs, `stage` and `grants`). It cannot make a link itself:
 //     fs.symlink needs permission for everything, and fs.cp only copies the
-//     links it can read;
+//     links it can read. No WASI instance, inspector, trace file, heap
+//     snapshot, diagnostic report, compile cache, OpenSSL engine or loader
+//     thread either: Node checks each of those against the same permissions;
+//   - two things the permission model does not check, switched off: node:sqlite
+//     (`--no-experimental-sqlite`), which opens database files itself and
+//     would read and create them anywhere, and changes to V8's flags once it
+//     runs (`--freeze-flags-after-init`): v8.setFlagsFromString cannot touch
+//     Node's permissions, but it would turn on V8's internal functions
+//     (`--allow-natives-syntax`), which are no boundary; frozen, the call ends
+//     the process. Node's diagnostic files and its working directory are the
+//     work directory: Node 22 writes a heap snapshot near the heap limit
+//     there without asking the permission model;
 //   - an environment without the job's variables (tokens, cloud credentials);
 //   - a channel to ask this process for the two things it cannot do itself:
 //     a container engine command on a checked image reference, and writing
 //     the output files the command line named (cli/host.mjs). This process
 //     reads that channel itself (`readChannel`), one message at a time and
 //     each only up to a fixed size, so that what the analysis sends cannot
-//     make it run out of memory either.
+//     make it run out of memory either;
+//   - its stdout and stderr through this process (`relay`), where no line it
+//     prints can be read as a GitHub Actions workflow command, and the disk
+//     under its work directory watched (`watchDisk`): it is stopped when it
+//     writes more there than its input can need or leaves the disk nearly full.
+//
+// What Node (22, 24) has no permission for: the network, and other processes.
+// Left to itself the analysis could open any TCP or UDP connection and any
+// Unix socket its user may open, the container engine's among them (through
+// which it could do whatever the engine can), and signal any process of its
+// user, this one included: stop it (no timeout then), or make it open its
+// inspector (SIGUSR1; this process listens for that signal, which keeps the
+// inspector shut). Two things take both away, and the report says which
+// applied (meta.isolation):
+//   - on Linux, the namespaces of its own the analysis is started in
+//     (`isolation`), where the system lets this user make them: bubblewrap's
+//     (`bwrap`): no network but a loopback of its own, no process but its own,
+//     and a file system of the system's programs and libraries and its
+//     temporary directory, where no Unix socket of the host's is there to
+//     connect to; else util-linux's (`unshare`): the network and the processes
+//     only, every Unix socket its user may open still a path away. Where the
+//     system does not let this user make namespaces (GitHub's ubuntu-24.04
+//     runners restrict them, kernel.apparmor_restrict_unprivileged_userns;
+//     a container usually forbids them), there is the lockdown alone;
+//   - in cli/child.mjs, before any input or any more of this tool is loaded,
+//     `lockdown`: the ways to a socket or to another process that Node's
+//     JavaScript offers are taken away (tests/sandbox.test.js tries each one
+//     known), for whatever the namespaces leave open.
+// Code that gets past JavaScript itself (a flaw in V8 or in Node) is held by
+// neither the permission model nor the lockdown, only by the namespaces: in
+// full by bubblewrap's alone. What the analysis may still read is what any
+// process may learn of the system (the network interfaces and its user's name
+// in process.report).
 //
 // Whatever the data manages to do to the analysis (a loop that does not end,
 // memory that runs out, a crash) happens in there; this process keeps three
-// promises to the CI job around it:
+// promises to the CI job around it, as long as the analysis cannot stop or
+// kill it with a signal (above):
 //   - it ends within `--timeout` seconds (default 900; 0 = no limit),
 //   - its exit code is 0, 1, 2 or 3, and 1 only ever means "a check failed",
 //   - the temporary directory with the spooled archive is removed.
 
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
-import { tmpdir, totalmem } from 'node:os';
-import { join } from 'node:path';
-import { stopEngines } from './acquire.mjs';
+import { access, constants as fsConstants, lstat, mkdir, mkdtemp, opendir, readFile, readlink, realpath, rm, stat, statfs } from 'node:fs/promises';
+import { constants as osConstants, tmpdir, totalmem } from 'node:os';
+import { dirname, join } from 'node:path';
+import { GUNZIP_FLOOR, GUNZIP_RATIO, SPOOL_FREE_MARGIN, stopEngines } from './acquire.mjs';
 import { WRITE_LIMITS, localHost, serve } from './host.mjs';
 import { failure, startup } from './main.mjs';
 import { DEFAULT_TIMEOUT_SECONDS, parseTimeout } from './options.mjs';
 import { SandboxError, grants, makePlan, stage } from './plan.mjs';
-import { safeLog } from './safe-text.mjs';
+import { guardLines, safeLog } from './safe-text.mjs';
 
 // What the analysis process sees of the environment: how to print, nothing else.
 const ENV_KEPT = ['NO_COLOR', 'FORCE_COLOR', 'TERM', 'COLORTERM', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ', 'SystemRoot', 'SYSTEMROOT'];
@@ -84,9 +128,15 @@ export async function makeSandbox(parent = tmpdir()) {
 /** The Node options that confine the analysis process to `plan`, a plan from `stage`. */
 export function confinement(plan) {
   const { read, write } = grants(plan);
-  // `--permission` since Node 22.13; before that the same model under its first name.
-  const flag = process.allowedNodeEnvironmentFlags.has('--permission') ? '--permission' : '--experimental-permission';
-  return [flag, ...read.map((p) => `--allow-fs-read=${p}`), ...write.map((p) => `--allow-fs-write=${p}`), '--disable-warning=ExperimentalWarning',
+  const has = (option) => process.allowedNodeEnvironmentFlags.has(option);
+  // bin/reslim.mjs refuses a Node before 22.15, so the permission model has its stable name.
+  return ['--permission', ...read.map((p) => `--allow-fs-read=${p}`), ...write.map((p) => `--allow-fs-write=${p}`),
+    // node:sqlite (Node 22.5 and later) opens its files itself, past the permission model.
+    ...(has('--no-experimental-sqlite') ? ['--no-experimental-sqlite'] : []),
+    // A V8 option (every Node this runs on has it): v8.setFlagsFromString then ends the process.
+    '--freeze-flags-after-init',
+    `--diagnostic-dir=${plan.workdir}`,
+    '--disable-warning=ExperimentalWarning',
     `--max-old-space-size=${heapMegabytes()}`];
 }
 
@@ -100,6 +150,176 @@ export function heapMegabytes() {
   const total = totalmem();
   const bytes = limit > 0 && limit < total ? limit : total;
   return Math.max(512, Math.floor((bytes * 0.75) / 2 ** 20));
+}
+
+/**
+ * @typedef {Object} Isolation  what keeps the analysis process from the rest of the system besides Node's permission model,
+ *   as the report's meta.isolation says (cli/child.mjs adds `lockdown`)
+ * @property {'bwrap'|'unshare'|'none'} netns  the program that started it in a network namespace of its own (no interface but a
+ *   loopback of its own: no TCP or UDP connection, no abstract Unix socket out of it), or 'none'
+ * @property {boolean} pidns    in a PID namespace of its own: no process outside it can be signalled, this one included
+ * @property {boolean} mountns  in a file system of its own: the system's programs and libraries (read only) and its temporary
+ *   directory, and no Unix socket of the host's, the container engine's among them
+ */
+/**
+ * @typedef {Object} Wrapper  how the analysis process is started
+ * @property {Isolation} isolation
+ * @property {((base: string|null, workdir: string) => { command: string, args: string[] })|null} wrap  the program to start and its
+ *   arguments up to Node's path, for a run whose temporary directory is `base` and working directory `workdir`; null: Node itself
+ */
+/** @type {Readonly<Wrapper>} Node started as it is: its permission model and cli/child.mjs's lockdown only. */
+export const UNWRAPPED = Object.freeze({ isolation: Object.freeze({ netns: 'none', pidns: false, mountns: false }), wrap: null });
+
+/**
+ * Where the two programs are looked for: system directories only, not PATH, which a workflow may extend with a directory
+ * of the repository. NixOS keeps them in /run/current-system/sw/bin.
+ */
+const SYSTEM_BIN = ['/usr/bin', '/bin', '/usr/local/bin', '/run/current-system/sw/bin'];
+/** The directories of the system's programs and libraries, which the analysis sees under bubblewrap (read only), as they are. */
+const SYSTEM_DIRS = ['/usr', '/bin', '/sbin', '/lib', '/lib32', '/lib64', '/libx32'];
+/** This Node, the one the analysis process runs; process.execPath may change later (a test's stand-in). */
+const NODE = process.execPath;
+/**
+ * The probe each wrapper is tried with, run in it (plain Node, not confined): what of the namespaces it can see. Its
+ * process ids (1 is the namespace's init: bwrap's, or a shell's), its network interfaces, the names at its file system's root.
+ */
+const PROBE = 'import os from "node:os"; import fs from "node:fs"; process.stdout.write(JSON.stringify({ pid: process.pid, '
+  + 'ppid: process.ppid, interfaces: Object.keys(os.networkInterfaces()), root: fs.readdirSync("/") }));';
+const PROBE_MS = 5000;
+
+/**
+ * What of the file system the analysis process sees under bubblewrap besides its temporary directory: SYSTEM_DIRS as they
+ * are (a directory read only, a link as a link), the dynamic loader's cache, and the files this Node maps where those do not
+ * have them (Nix's store, a Node installed on its own: their directories).
+ * @returns {Promise<{ args: string[], names: Set<string> }>}  bwrap's arguments; the names they put at the root
+ */
+async function systemView() {
+  const args = [];
+  const names = new Set(['dev', 'proc']);
+  const top = (path) => path.split('/')[1];
+  for (const dir of SYSTEM_DIRS) {
+    const info = await lstat(dir).catch(() => null);
+    if (info?.isSymbolicLink()) args.push('--symlink', await readlink(dir), dir);
+    else if (info?.isDirectory()) args.push('--ro-bind', dir, dir);
+    else continue;
+    names.add(top(dir));
+  }
+  if (await access('/etc/ld.so.cache').then(() => true, () => false)) {
+    args.push('--ro-bind', '/etc/ld.so.cache', '/etc/ld.so.cache');
+    names.add('etc');
+  }
+  const maps = await readFile('/proc/self/maps', 'utf8').catch(() => '');
+  const files = [NODE, ...maps.split('\n').map((line) => /^(?:\S+\s+){5}(\/.+)$/.exec(line)?.[1] ?? '')];
+  /** @type {string[]} */
+  const roots = [];
+  for (const file of files) {
+    if (!file.startsWith('/') || file.endsWith(' (deleted)') || /^\/(dev|proc|sys|memfd:)/.test(file)) continue;
+    if (SYSTEM_DIRS.some((d) => file.startsWith(`${d}/`))) continue;
+    const root = /^\/nix\/store\/[^/]+/.exec(file)?.[0] ?? dirname(file);
+    if (root !== '/' && !roots.includes(root)) roots.push(root);
+  }
+  for (const root of roots.sort()) {
+    if (roots.some((r) => r !== root && root.startsWith(`${r}/`))) continue;
+    args.push('--ro-bind', root, root);
+    names.add(top(root));
+  }
+  return { args, names };
+}
+
+/**
+ * Starts `command` with `args`, its environment empty, and resolves with what it printed and how it ended; it is killed
+ * after `ms`. Its output is read up to 64 KiB.
+ * @returns {Promise<{ code: number|null, out: string }>}
+ */
+function probe(command, args, ms) {
+  return new Promise((resolve) => {
+    let out = '';
+    let child;
+    try {
+      child = spawn(command, args, { stdio: ['ignore', 'pipe', 'ignore'], env: {}, cwd: '/' });
+    } catch {
+      resolve({ code: null, out: '' });
+      return;
+    }
+    const timer = setTimeout(() => child.kill('SIGKILL'), ms);
+    child.stdout?.on('data', (d) => {
+      if (out.length < 65536) out += d;
+    });
+    child.on('error', () => {});
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      resolve({ code, out });
+    });
+  });
+}
+
+/** The first of `paths` that is a program this user may run, or null. */
+async function program(paths) {
+  for (const path of paths) {
+    if (await access(path, fsConstants.X_OK).then(() => true, () => false)) return path;
+  }
+  return null;
+}
+
+/**
+ * Finds how this system lets the analysis process be started in namespaces of its own (Linux; elsewhere, or where the
+ * system does not let this user make them, UNWRAPPED): bubblewrap, else util-linux's unshare. Each is tried with PROBE,
+ * and counts only for what the probe saw from inside: a network of nothing but a loopback, a PID namespace (and, for
+ * bubblewrap, nothing at the root of the file system but what it was given). A wrapper that cannot be run, or fails, or
+ * isolates less than that, is passed over without a word; the report says what applied.
+ * Under unshare the analysis is not the namespace's init: a shell is, and waits for it. An init gets no signal it has no
+ * handler for, not even its own abort (a heap that runs out ends it with SIGSEGV then, not SIGABRT), and the exit code of a
+ * process ended by a signal is the shell's 128 + its number, as it is bwrap's (startAnalysis reads it back as the signal).
+ * @param {{ bwrap?: string[], unshare?: string[] }} [where]  the paths to look for each program at (SYSTEM_BIN)
+ * @returns {Promise<Wrapper>}
+ */
+export async function probeIsolation({ bwrap = SYSTEM_BIN.map((d) => `${d}/bwrap`), unshare = SYSTEM_BIN.map((d) => `${d}/unshare`) } = {}) {
+  if (process.platform !== 'linux') return UNWRAPPED;
+  /**
+   * @param {{ command: string, args: string[] }} started  the wrapper, as a run would start it, but without a temporary directory
+   * @param {Set<string>|null} names  what may be at the root of its file system; null: the host's own
+   */
+  const sees = async ({ command, args }, names) => {
+    const { code, out } = await probe(command, [...args, NODE, '--input-type=module', '-e', PROBE], PROBE_MS);
+    let seen;
+    try {
+      seen = JSON.parse(out);
+    } catch {
+      return false;
+    }
+    return code === 0 && seen?.pid <= 2 && seen.ppid === 1 && Array.isArray(seen.interfaces) && seen.interfaces.every((i) => i === 'lo')
+      && (names === null || (Array.isArray(seen.root) && seen.root.every((n) => names.has(n))));
+  };
+
+  const bwrapAt = await program(bwrap);
+  if (bwrapAt !== null) {
+    const view = await systemView();
+    const wrap = (base, workdir) => ({
+      command: bwrapAt,
+      // --new-session: no terminal to push input into (TIOCSTI); --die-with-parent: nothing of it outlives bwrap.
+      args: ['--unshare-all', '--die-with-parent', '--new-session', ...view.args, '--dev', '/dev', '--proc', '/proc',
+        ...(base === null ? [] : ['--bind', base, base]), '--chdir', workdir, '--'],
+    });
+    if (await sees(wrap(null, '/'), view.names)) return { isolation: { netns: 'bwrap', pidns: true, mountns: true }, wrap };
+  }
+  const unshareAt = await program(unshare);
+  if (unshareAt !== null && await program(['/bin/sh']) !== null) {
+    const wrap = () => ({
+      command: unshareAt,
+      // --kill-child: the shell, and with it the namespace, ends when unshare does.
+      args: ['--user', '--map-root-user', '--net', '--pid', '--fork', '--kill-child', '--mount-proc', '--', '/bin/sh', '-c', '"$@"; exit $?', 'sh'],
+    });
+    if (await sees(wrap(), null)) return { isolation: { netns: 'unshare', pidns: true, mountns: false }, wrap };
+  }
+  return UNWRAPPED;
+}
+
+/** @type {Promise<Wrapper>|null} */
+let probed = null;
+/** How the analysis process is started on this system (`probeIsolation`), found once per process. */
+export function isolation() {
+  probed ??= probeIsolation();
+  return probed;
 }
 
 /** The message the analysis process sends when run() has returned: `{ op: 'done', code }`. */
@@ -320,20 +540,38 @@ function nodeChannel(child, refuse) {
 /** Where this process reads the channel itself: everywhere but on Windows (see `nodeChannel`). */
 const OWN_CHANNEL = process.platform !== 'win32';
 
+/** The signal a wrapper's exit code stands for (128 + its number, as bwrap and a shell report one), or null. */
+function signalOf(code) {
+  if (code === null || code <= 128) return null;
+  const name = Object.keys(osConstants.signals).find((s) => osConstants.signals[/** @type {keyof typeof osConstants.signals} */ (s)] === code - 128);
+  return /** @type {NodeJS.Signals|undefined} */ (name) ?? null;
+}
+
 /**
- * Starts the analysis process, Node with `args`, and answers its requests with `host` until it ends.
+ * Starts the analysis process, Node with `args` (in `wrap` when given), and answers its requests with `host` until it ends.
  * @param {string[]} args
- * @param {{ stdio: import('node:child_process').IOType[], env: Record<string, string>, host: import('./host.mjs').Host, onRefused?: () => void }} options
- *   `stdio` its standard streams; `onRefused` is called when it breaks the channel's rules, just before it is stopped
- * @returns {{ child: import('node:child_process').ChildProcess, ended: Promise<{ code: number|null, signal: NodeJS.Signals|null, error: Error|null, done: number|null, refused: string|null }> }}
- *   `done` the code of its completion message, null when none came; `refused` why it was stopped for what it sent, or null
+ * @param {{ stdio: import('node:child_process').IOType[], env: Record<string, string>, host: import('./host.mjs').Host, cwd?: string,
+ *   onRefused?: () => void, wrap?: { command: string, args: string[] }|null }} options
+ *   `stdio` its standard streams; `cwd` its working directory (this process's when absent);
+ *   `onRefused` is called when it breaks the channel's rules, just before it is stopped;
+ *   `wrap` the program that starts Node in namespaces of its own (`Wrapper`), with its arguments up to Node's path
+ * @returns {{ child: import('node:child_process').ChildProcess, stop: (signal: NodeJS.Signals) => void,
+ *   ended: Promise<{ code: number|null, signal: NodeJS.Signals|null, error: Error|null, done: number|null, refused: string|null }> }}
+ *   `stop` ends it; `ended` how it ended: its own exit code or signal, through the wrapper too; `done` the code of its completion
+ *   message, null when none came; `refused` why it was stopped for what it sent, or null
  */
-export function startAnalysis(args, { stdio, env, host, onRefused = () => {} }) {
-  const child = spawn(process.execPath, args, {
+export function startAnalysis(args, { stdio, env, host, cwd, onRefused = () => {}, wrap = null }) {
+  const child = spawn(wrap === null ? process.execPath : wrap.command, wrap === null ? args : [...wrap.args, process.execPath, ...args], {
     stdio: [...stdio, OWN_CHANNEL ? 'pipe' : 'ipc'],
     env: OWN_CHANNEL ? { ...env, NODE_CHANNEL_FD: '3', NODE_CHANNEL_SERIALIZATION_MODE: 'json' } : env,
+    cwd,
     windowsHide: true,
   });
+  // A wrapped analysis is stopped by killing the wrapper: the namespace's init dies with it (bwrap --die-with-parent,
+  // unshare --kill-child), and every process in the namespace with that. Its init would ignore any other signal.
+  const stop = (signal) => {
+    child.kill(wrap === null ? signal : 'SIGKILL');
+  };
   let done = null;
   /** @type {string|null} */
   let refused = null;
@@ -341,7 +579,7 @@ export function startAnalysis(args, { stdio, env, host, onRefused = () => {} }) 
     if (refused !== null) return;
     refused = why;
     onRefused();
-    child.kill('SIGKILL');
+    stop('SIGKILL');
   };
   // No socket when the process could not be started at all ('error' says why).
   const socket = /** @type {import('node:stream').Duplex|null|undefined} */ (child.stdio?.[3]);
@@ -354,7 +592,9 @@ export function startAnalysis(args, { stdio, env, host, onRefused = () => {} }) 
     let settle = null;
     const end = (code, signal, error) => {
       if (settle !== null) clearTimeout(settle);
-      resolve({ code, signal, error, done, refused });
+      // Through a wrapper, Node ended by a signal is the wrapper's exit code: the signal it stands for, as Node's own would be.
+      const stood = wrap === null ? null : signalOf(code);
+      resolve(stood === null ? { code, signal, error, done, refused } : { code: null, signal: stood, error, done, refused });
     };
     child.on('error', (error) => end(null, null, error));
     // 'close', not 'exit': it comes once the channel has delivered all the process sent, 'exit' can come before its last message.
@@ -364,7 +604,7 @@ export function startAnalysis(args, { stdio, env, host, onRefused = () => {} }) 
       settle = setTimeout(() => end(code, signal, null), 5000);
     });
   });
-  return { child, ended };
+  return { child, stop, ended };
 }
 
 /** The analysis process as cli/host.mjs serves it: its requests, without the completion message, which is this module's. */
@@ -409,18 +649,233 @@ export function outcome(ended, done, stderr) {
   return 3;
 }
 
+/** A line end, as JavaScript's `^` reads one (`guardLines` reads lines with it); the runner's are among them. */
+const LINE_END = /[\n\r\u2028\u2029]/g;
+/** The white space a line starts with, as `guardLines` reads it. */
+const LEADING_BLANK = /^[^\S\n\r\u2028\u2029]*/;
+
+/**
+ * What the analysis process prints, made safe to pass on as it arrives: no line of it can be read
+ * as a GitHub Actions workflow command. The runner reads a line that starts, after white space,
+ * with `::` as one, and `##[` anywhere in a line as an old-style one; `guardLines` takes that
+ * meaning away from whole lines, and this applies it to text cut anywhere. It holds back only what
+ * could still become part of one (a `:` after the white space a line starts with, a `#` or `##` at
+ * the end, at most the start of one of `commands`), however long the line, and passes the rest on
+ * at once: a progress line shows when it is printed. NEXT LINE (U+0085), which the runner trims as
+ * white space and `guardLines` does not, is written as `\x85`, as `visible` writes it; what is not
+ * UTF-8 comes out as U+FFFD. What reslim prints itself passes unchanged: it is UTF-8 and guarded.
+ * A line that starts in its first column with one of `commands` (`::name ` or `::name::`) passes as
+ * it is but for `##[`: `--format github` prints its annotations so (`error`, `warning`, `notice`,
+ * which change nothing in the job); no other command can be formed.
+ * @param {{ commands?: string[] }} [options]
+ * @returns {{ push: (bytes: Uint8Array) => string, end: () => string }}  each returns the text to pass on
+ */
+export function lineGuard({ commands = [] } = {}) {
+  const decoder = new TextDecoder('utf-8', { ignoreBOM: true });
+  const starts = commands.flatMap((name) => [`::${name} `, `::${name}::`]);
+  const longest = Math.max(0, ...starts.map((p) => p.length));
+  let held = '';
+  // What of the line being printed has been passed on: anything (`started`), more than white space
+  // (`begun`); and whether it starts with one of `commands` (`open`).
+  let started = false;
+  let begun = false;
+  let open = false;
+  const pass = (text) => {
+    if (text === '') return '';
+    if (!started && starts.some((p) => text.startsWith(p))) open = true;
+    // Text that goes on a line already begun cannot start it: the `x` stands for what came before.
+    const safe = open ? text.replaceAll('##[', '## [') : begun ? guardLines(`x${text}`).slice(1) : guardLines(text);
+    started = true;
+    begun ||= /\S/.test(text);
+    return safe;
+  };
+  // How much of the end of a line not yet ended to hold back.
+  const holdOf = (tail) => {
+    if (!started && tail.length < longest && starts.some((p) => p.startsWith(tail))) return tail.length;
+    if (!begun) {
+      const blank = LEADING_BLANK.exec(tail)?.[0].length ?? 0;
+      if (blank === tail.length) return 0;
+      if (blank === tail.length - 1 && tail.endsWith(':')) return 1;
+    }
+    return tail.endsWith('##') ? 2 : tail.endsWith('#') ? 1 : 0;
+  };
+  const step = (text, last) => {
+    const s = held + text.replaceAll('\u0085', '\\x85');
+    let out = '';
+    let from = 0;
+    LINE_END.lastIndex = 0;
+    for (let m = LINE_END.exec(s); m !== null; m = LINE_END.exec(s)) {
+      out += pass(s.slice(from, m.index + 1));
+      started = begun = open = false;
+      from = m.index + 1;
+    }
+    const tail = s.slice(from);
+    const keep = last ? 0 : holdOf(tail);
+    held = tail.slice(tail.length - keep);
+    return out + pass(tail.slice(0, tail.length - keep));
+  };
+  return {
+    push: (bytes) => step(decoder.decode(bytes, { stream: true }), false),
+    end: () => step(decoder.decode(), true),
+  };
+}
+
+/**
+ * Passes what the analysis process prints on `from` to `to`, through `lineGuard` (with `commands`);
+ * resolves once `from` has ended. While `outlet`, the stream `to` writes into, holds more than its
+ * buffer's worth (a reader slower than the analysis prints), `from` waits: the analysis process then
+ * waits on its full pipe, and this process holds no more of what it prints however much it prints.
+ * @param {import('node:stream').Readable} from
+ * @param {{ write: (s: string) => unknown }} to
+ * @param {import('node:stream').Writable} [outlet]
+ * @param {string[]} [commands]
+ * @returns {Promise<void>}
+ */
+export function relay(from, to, outlet, commands = []) {
+  const guard = lineGuard({ commands });
+  const pass = (text) => {
+    if (text !== '') to.write(text);
+  };
+  let waiting = false;
+  return new Promise((resolve) => {
+    from.on('data', (chunk) => {
+      pass(guard.push(chunk));
+      if (waiting || !outlet || outlet.destroyed || !outlet.writableNeedDrain) return;
+      waiting = true;
+      from.pause();
+      const go = () => {
+        outlet.off('drain', go);
+        outlet.off('close', go);
+        outlet.off('error', go);
+        waiting = false;
+        from.resume();
+      };
+      outlet.on('drain', go);
+      outlet.on('close', go);
+      outlet.on('error', go);
+    });
+    let ended = false;
+    const end = () => {
+      if (ended) return;
+      ended = true;
+      pass(guard.end());
+      resolve();
+    };
+    from.on('end', end);
+    from.on('close', end);
+    from.on('error', end);
+  });
+}
+
+/**
+ * @typedef {Object} DiskLimits
+ * @property {number} free     the analysis is stopped when the file system under its work directory has fewer bytes free than this
+ *   (and the work directory holds more than `slack`: a disk that was full already is not its doing). Half the room cli/acquire.mjs
+ *   stops spooling at: an honest run that spools looks every 64 MiB it writes and stops itself first (exit 2, "does not fit").
+ * @property {number} floor    the bytes the work directory may hold besides `ratio` times the archive and the archive spooled there
+ * @property {number} ratio    see `floor`: together what cli/acquire.mjs lets a gzip'd archive unpack to
+ * @property {number} slack    room for what the file system counts besides the files' bytes (directories, a part block)
+ * @property {number} entries  the most files and directories the work directory may hold; an honest run makes two at most
+ * @property {number} every    how often the disk is looked at, in ms: less often than a fast disk fills `free`
+ */
+/** @type {Readonly<DiskLimits>} */
+export const DISK_LIMITS = Object.freeze({
+  free: SPOOL_FREE_MARGIN / 2, floor: GUNZIP_FLOOR, ratio: GUNZIP_RATIO, slack: 64 * MiB, entries: 1000, every: 250,
+});
+
+/**
+ * What the work directory holds: the size of each file and directory in it (in full for a file
+ * made sparse), and how many there are, counted up to one past `most`.
+ * @returns {Promise<{ bytes: number, entries: number }>}
+ */
+export async function workUsage(dir, most) {
+  let bytes = 0;
+  let entries = 0;
+  const dirs = [dir];
+  while (dirs.length > 0) {
+    const at = /** @type {string} */ (dirs.pop());
+    const listing = await opendir(at).catch(() => null);
+    if (listing === null) continue;
+    for await (const entry of listing) {
+      if (++entries > most) return { bytes, entries };
+      const path = join(at, entry.name);
+      const info = await lstat(path).catch(() => null);
+      if (info === null) continue;
+      bytes += info.size;
+      if (info.isDirectory()) dirs.push(path);
+    }
+  }
+  return { bytes, entries };
+}
+
+const mib = (bytes) => Math.ceil(bytes / MiB);
+
+/**
+ * Watches the work directory while the analysis process runs, every `limits.every` ms, and calls
+ * `stop` once, with why, when it holds more than `limits.entries` files, or more bytes than
+ * `room()` (what the run's input lets it write), or when the file system it is on is left with
+ * less than `limits.free` bytes free.
+ * @param {{ base: string, workdir: string, room: () => number, limits: DiskLimits }} where
+ *   `base` a directory on the same file system, which the analysis process cannot remove
+ * @param {(why: string) => void} stop
+ * @returns {() => void} ends the watch
+ */
+export function watchDisk({ base, workdir, room, limits }, stop) {
+  let over = false;
+  /** @type {ReturnType<typeof setTimeout>|null} */
+  let timer = null;
+  const look = async () => {
+    const { bytes, entries } = await workUsage(workdir, limits.entries);
+    if (entries > limits.entries) return `it made more than ${limits.entries} files in its work directory. `
+      + 'The image or the Dockerfile may be built to fill the disk.';
+    const most = room();
+    if (bytes > most) return `it wrote ${mib(bytes)} MiB to its work directory, more than the ${mib(most)} MiB this input can need. `
+      + 'The image or the Dockerfile may be built to fill the disk.';
+    if (bytes <= limits.slack) return null;
+    const fs = await statfs(base);
+    const free = fs.bavail * fs.bsize;
+    if (free < limits.free) return `the disk under ${base} has ${mib(free)} MiB free, less than ${mib(limits.free)} MiB, `
+      + `with ${mib(bytes)} MiB in its work directory. Set TMPDIR to a directory with more room.`;
+    return null;
+  };
+  const next = () => {
+    if (over) return;
+    timer = setTimeout(() => {
+      look().then((why) => {
+        if (why === null || over) next();
+        else {
+          over = true;
+          stop(why);
+        }
+      }, next);
+    }, limits.every);
+    timer.unref?.();
+  };
+  next();
+  return () => {
+    over = true;
+    if (timer !== null) clearTimeout(timer);
+  };
+}
+
 /**
  * @param {string[]} argv
- * @param {{ stdout?: { write: (s: string) => void }, stderr?: { write: (s: string) => void }, stdio?: import('node:child_process').StdioOptions }} [io]
+ * @param {{ stdout?: { write: (s: string) => void, isTTY?: boolean }, stderr?: { write: (s: string) => void, isTTY?: boolean },
+ *   stdin?: import('node:child_process').IOType, disk?: Partial<DiskLimits>, wrapper?: Wrapper }} [io]
+ *   `stdout`, `stderr` where this process prints, its own notes and what the analysis prints (which ends in process.stdout and
+ *   process.stderr: while they hold more than their buffer's worth, the analysis waits); `stdin` the analysis process's (an
+ *   archive on stdin is read there); `disk` in place of DISK_LIMITS; `wrapper` in place of what `isolation` finds
  * @returns {Promise<number>} the exit code
  */
-export async function supervise(argv, { stdout = process.stdout, stderr = process.stderr, stdio = 'inherit' } = {}) {
+export async function supervise(argv, { stdout = process.stdout, stderr = process.stderr, stdin = 'inherit', disk = {}, wrapper } = {}) {
   const io = { stdout, stderr };
   const started = await startup(argv, io);
   if (started.code !== undefined) return started.code;
 
   const seconds = timeoutOf(argv);
+  const limits = { ...DISK_LIMITS, ...disk };
   const begun = Date.now();
+  const wrapping = wrapper === undefined ? isolation() : Promise.resolve(wrapper);
   let sandbox;
   try {
     sandbox = await makeSandbox();
@@ -429,19 +884,27 @@ export async function supervise(argv, { stdout = process.stdout, stderr = proces
       + 'set TMPDIR to a writable directory.\n'));
     return 3;
   }
-  let child;
+  /** @type {ReturnType<typeof startAnalysis>|null} */
+  let analysis = null;
   let timer = null;
+  let unwatch = null;
   let timedOut = false;
+  /** @type {string|null} why the disk watch stopped the analysis */
+  let filled = null;
   let signalled = null;
   const forward = (signal) => {
     signalled = signal;
     stopEngines();
-    child?.kill(signal);
+    analysis?.stop(signal);
   };
   const onInt = () => forward('SIGINT');
   const onTerm = () => forward('SIGTERM');
   process.on('SIGINT', onInt);
   process.on('SIGTERM', onTerm);
+  // On SIGUSR1 Node opens its inspector, through which anybody who can reach it runs code in this process; with a listener
+  // it does not. Where the analysis process can signal this one (no PID namespace), the lockdown is all that stops it.
+  const onUsr1 = () => {};
+  if (process.platform !== 'win32') process.on('SIGUSR1', onUsr1);
   try {
     // `plan` is this process's: the paths it writes. The analysis gets `staged`, and the options that confine it to that.
     let plan;
@@ -456,25 +919,62 @@ export async function supervise(argv, { stdout = process.stdout, stderr = proces
       stderr.write(safeLog(`\nreslim: ${e.message}\n`));
       return 3;
     }
+    const { isolation: isolated, wrap } = await wrapping;
     if (signalled !== null) return signalled === 'SIGINT' ? 130 : 143;
-    const streams = /** @type {import('node:child_process').IOType[]} */ (Array.isArray(stdio) ? stdio.slice(0, 3) : [stdio, stdio, stdio]);
+    // What the run may write to its work directory (cli/acquire.mjs resolveImage): the archive when it is spooled there, and what
+    // a gzip'd archive unpacks to. An image file is staged beside the work directory, one saved through the engine is spooled in
+    // it, its size known once saved; an archive on stdin is not read by this process, and only the free space bounds it.
+    /** @type {number|null} */
+    let archive = staged.image.kind === 'file' ? await stat(staged.image.path).then((s) => s.size, () => 0) : null;
+    let spooled = 0;
+    const room = () => (archive === null ? Infinity : spooled + limits.floor + limits.ratio * archive + limits.slack);
+    const host = localHost(plan);
+    const watched = {
+      ...host,
+      async saveImage() {
+        const path = await host.saveImage();
+        archive = spooled = await stat(path).then((s) => s.size, () => 0);
+        return path;
+      },
+    };
     /** @type {Record<string, string>} */
-    const env = { RESLIM_PLAN: JSON.stringify(staged) };
+    const env = { RESLIM_PLAN: JSON.stringify({ ...staged, isolation: isolated }) };
     for (const key of ENV_KEPT) if (process.env[key] !== undefined) env[key] = process.env[key];
-    const analysis = startAnalysis([...confined, join(staged.tool, 'cli', 'child.mjs')], { stdio: streams, env, host: localHost(plan), onRefused: stopEngines });
-    child = analysis.child;
+    // The analysis process prints to pipes; it is told which of this process's streams are terminals (colour, progress).
+    const terminals = [stdout.isTTY ? 'stdout' : '', stderr.isTTY ? 'stderr' : ''].filter(Boolean);
+    if (terminals.length > 0) env.RESLIM_TTY = terminals.join(',');
+    analysis = startAnalysis([...confined, join(staged.tool, 'cli', 'child.mjs')], {
+      // Standard input only when the archive comes from it: a terminal or a socket there is not the analysis's to use.
+      stdio: [staged.image.kind === 'stdin' ? stdin : 'ignore', 'pipe', 'pipe'], env, cwd: sandbox.workdir, host: watched, onRefused: stopEngines,
+      wrap: wrap?.(sandbox.base, sandbox.workdir) ?? null,
+    });
+    const { child, stop } = analysis;
+    // `--format github` is workflow commands: the annotations, on stdout.
+    if (child.stdout) relay(child.stdout, stdout, process.stdout, started.options.format === 'github' ? ['error', 'warning', 'notice'] : []);
+    if (child.stderr) relay(child.stderr, stderr, process.stderr);
+    unwatch = watchDisk({ base: sandbox.base, workdir: sandbox.workdir, room, limits }, (why) => {
+      if (timedOut) return;
+      filled = why;
+      stopEngines();
+      stop('SIGKILL');
+    });
     if (seconds > 0) {
       // Copying the inputs counted: the run ends within --timeout of its start.
       timer = setTimeout(() => {
+        if (filled !== null) return;
         timedOut = true;
         stopEngines();
-        child.kill('SIGKILL');
+        stop('SIGKILL');
       }, Math.max(0, seconds * 1000 - (Date.now() - begun)));
     }
     const result = await analysis.ended;
     if (timedOut) {
       stderr.write(`\nreslim: stopped after ${seconds} s without a result (--timeout). `
         + 'The image or the Dockerfile may be built to stall the analysis; nothing was checked.\n');
+      return 3;
+    }
+    if (filled !== null) {
+      stderr.write(safeLog(`\nreslim: stopped the analysis process: ${filled} Nothing was checked.\n`));
       return 3;
     }
     if (signalled !== null) return signalled === 'SIGINT' ? 130 : 143;
@@ -485,8 +985,10 @@ export async function supervise(argv, { stdout = process.stdout, stderr = proces
     return outcome(result, result.done, stderr);
   } finally {
     if (timer !== null) clearTimeout(timer);
+    unwatch?.();
     process.removeListener('SIGINT', onInt);
     process.removeListener('SIGTERM', onTerm);
+    process.removeListener('SIGUSR1', onUsr1);
     await rm(sandbox.base, { recursive: true, force: true }).catch(() => {});
   }
 }

@@ -25,12 +25,13 @@ export class InputError extends Error {}
 
 const MiB = 1024 * 1024;
 const ENGINE_OUTPUT_LIMIT = 16 * MiB;
-// Spooling stops when the temporary directory has less than this left.
-const SPOOL_FREE_MARGIN = 1024 * MiB;
+// Spooling stops when the temporary directory has less than this left. cli/supervise.mjs watches
+// the disk by this and the two below.
+export const SPOOL_FREE_MARGIN = 1024 * MiB;
 // A gzip'd archive may unpack to this much and this many times its size, and no further: an
 // archive of layers is a few times its gzip, a file made to fill the disk is a thousand times.
-const GUNZIP_FLOOR = 1024 * MiB;
-const GUNZIP_RATIO = 100;
+export const GUNZIP_FLOOR = 1024 * MiB;
+export const GUNZIP_RATIO = 100;
 const SPOOL_CHECK_EVERY = 64 * MiB;
 
 // zlib hands back its output in pieces of this size; its default, 16 KiB, makes a
@@ -467,14 +468,42 @@ export async function resolveImage(image, { workdir, host, gunzipFloor = GUNZIP_
 // (RFC 6761), multicast DNS (RFC 6762), home networks (RFC 8375), private use (ICANN, 2024).
 const LOCAL_SUFFIXES = ['.localhost', '.local', '.home.arpa', '.internal'];
 
+// Public wildcard-DNS and loopback-alias domains: a name under them resolves to the address it
+// spells (nip.io, sslip.io, xip.io, traefik.me: `10.0.0.5.nip.io`, `10-0-0-5.sslip.io`,
+// `0a000005.nip.io`, `--1.sslip.io`) or always to loopback (localtest.me, lvh.me, vcap.me,
+// lacolhost.com, local.gd). Each is a way to name a private address with a public name.
+// (`localhost.run` is left out: it is a tunnel service that publishes local servers, it does
+// not resolve to a private address.)
+const WILDCARD_DNS_DOMAINS = [
+  'nip.io', 'sslip.io', 'xip.io', 'traefik.me', 'localtest.me', 'lvh.me', 'vcap.me', 'lacolhost.com', 'local.gd',
+];
+
+const OCTET = '(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])';
+// Four octets joined by dots or by dashes, on label boundaries or inside a label
+// (`10.0.0.5.example.com`, `10-0-0-5.sslip.io`, `ip-10-0-0-5.ec2.internal`).
+const EMBEDDED_IPV4 = new RegExp(`(?:^|[.-])${OCTET}([.-])${OCTET}\\1${OCTET}\\1${OCTET}(?:$|[.-])`);
+// A label holding an IPv4 as eight hex digits (`0a000005.nip.io`).
+const HEX_IPV4_LABEL = /^[0-9a-f]{8}$/;
+// A label holding an IPv6 with dashes for colons: `--1`, `fe80--1`, `2001-db8--1`, or all eight
+// groups. Hex digits and dashes only, so an `xn--` (punycode) label is not one.
+const DASHED_IPV6_LABEL = /^(?:(?:[0-9a-f]{1,4}-){7}[0-9a-f]{1,4}|(?:[0-9a-f]{1,4}(?:-[0-9a-f]{1,4}){0,6})?--(?:[0-9a-f]{1,4}(?:-[0-9a-f]{1,4}){0,6})?)$/;
+
 /**
  * The registry host of an image reference when it names a local or private network
  * address, else null (Docker Hub, or a public name). The registry is the first path
  * component when it has a `.` or `:`, is `localhost` or has a capital letter, as docker
  * reads a reference; otherwise the image is on Docker Hub. A host is local when it is an
  * IP literal (v6 in brackets; v4 in any form a resolver accepts, so any name whose last
- * label is a number), `localhost`, a single label without a dot, or under a reserved
- * suffix. A public name can still resolve to a private address; this does not ask DNS.
+ * label is a number), `localhost`, a single label without a dot, under a reserved
+ * suffix, under a wildcard-DNS or loopback-alias domain (`127.0.0.1.nip.io`,
+ * `localtest.me`), or when the name spells an address (`10.0.0.5.example.com`,
+ * `10-0-0-5.sslip.io`, `ip-10-0-0-5.ec2.internal`, an eight-digit hex label, dashed IPv6).
+ *
+ * This reads the name only and never asks DNS: a lookup would itself contact whatever name
+ * a Dockerfile picked, and its answer can change between the check and the pull. The
+ * residual risk is a custom domain whose DNS points at a private address, which no syntax
+ * check can see. Naming the registry with --base (`explicit`) is how to opt in to a
+ * private registry.
  */
 export function localRegistry(ref) {
   if (typeof ref !== 'string') return null;
@@ -486,7 +515,10 @@ export function localRegistry(ref) {
   const host = first.replace(/:[0-9]*$/, '').toLowerCase().replace(/\.+$/, '');
   const labels = host.split('.');
   if (labels.length < 2 || /^(?:[0-9]+|0x[0-9a-f]*)$/.test(labels[labels.length - 1])
-    || LOCAL_SUFFIXES.some((s) => host.endsWith(s))) return first;
+    || LOCAL_SUFFIXES.some((s) => host.endsWith(s))
+    || WILDCARD_DNS_DOMAINS.some((d) => host === d || host.endsWith(`.${d}`))
+    || EMBEDDED_IPV4.test(host)
+    || labels.some((l) => HEX_IPV4_LABEL.test(l) || DASHED_IPV6_LABEL.test(l))) return first;
   return null;
 }
 

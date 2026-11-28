@@ -84,6 +84,22 @@ export async function guardWrite(path, what, cwd = process.cwd()) {
   return real;
 }
 
+/** An output path that can be written: its directory exists and is writable, and the target, if there, is not a directory. */
+async function checkWritable(abs, given, what) {
+  const dir = dirname(abs);
+  const dirInfo = await stat(dir).catch((e) => {
+    if (e.code === 'ENOENT') throw new InputError(`${what} ${given}: the directory ${dir} does not exist`);
+    if (e.code === 'ENOTDIR') throw new InputError(`${what} ${given}: ${dir} is not a directory`);
+    throw new InputError(`${what} ${given}: ${e.message}`);
+  });
+  if (!dirInfo.isDirectory()) throw new InputError(`${what} ${given}: ${dir} is not a directory`);
+  await access(dir, constants.W_OK).catch(() => {
+    throw new InputError(`${what} ${given}: the directory ${dir} is not writable`);
+  });
+  const target = await stat(abs).catch(() => null);
+  if (target !== null && target.isDirectory()) throw new InputError(`${what} ${given}: is a directory`);
+}
+
 // Written as a path: starts at /, ./, ../, ~ or a drive, or ends like the file it is.
 const PATH_SYNTAX = /^(?:\.{0,2}[\\/]|~|[A-Za-z]:[\\/])/;
 
@@ -130,7 +146,10 @@ export async function toolVersion() {
 export async function makePlan(o, { cwd = process.cwd(), workdir, env = process.env }) {
   const guard = (path, what) => guardPath(path, what, cwd);
 
-  const write = (path, what) => guardWrite(path, what, cwd);
+  const write = async (path, what) => {
+    await checkWritable(resolve(cwd, path), path, what);
+    return guardWrite(path, what, cwd);
+  };
   let image;
   if (o.image === '-') image = { kind: 'stdin', name: 'stdin' };
   else if (await namesFile(o.image, 'image', /[\\/]$|\.tar(?:\.gz)?$|\.tgz$/i, cwd)) image = { kind: 'file', path: await guard(o.image, 'image'), name: basename(o.image) };

@@ -349,3 +349,43 @@ test('options: the help names nerdctl, the interrupt exit codes and the ./name r
   assert.match(USAGE, /130/);
   assert.match(USAGE, /\.\/name/);
 });
+
+test('output paths: a bad --json path is exit 2 on one line, before any analysis', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { mkdtemp, chmod, mkdir, rm } = await import('node:fs/promises');
+  const { spawnSync } = await import('node:child_process');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const bin = fileURLToPath(new URL('../bin/reslim.mjs', import.meta.url));
+  const tar = fileURLToPath(new URL('../fixtures/real/run.tar', import.meta.url));
+  const dir = await mkdtemp(join(tmpdir(), 'reslim-out-'));
+  const run = (out) => spawnSync(process.execPath, [bin, tar, '--json', out], { encoding: 'utf8', timeout: 60_000 });
+  const oneLine = (r) => {
+    assert.equal(r.status, 2, r.stdout + r.stderr);
+    assert.equal(r.stdout, '');
+    assert.equal(r.stderr.trim().split('\n').length, 1, r.stderr);
+    assert.ok(!/^\s+at /m.test(r.stderr), r.stderr);
+  };
+  try {
+    const missing = run(join(dir, 'nonexist', 'r.json'));
+    oneLine(missing);
+    assert.match(missing.stderr, /does not exist/);
+    await mkdir(join(dir, 'asdir'));
+    const d = run(join(dir, 'asdir'));
+    oneLine(d);
+    assert.match(d.stderr, /is a directory/);
+    if (process.getuid?.() !== 0) {
+      await mkdir(join(dir, 'ro'));
+      await chmod(join(dir, 'ro'), 0o555);
+      const ro = run(join(dir, 'ro', 'r.json'));
+      oneLine(ro);
+      assert.match(ro.stderr, /not writable/);
+    }
+    const ok = run(join(dir, 'r.json'));
+    assert.ok(ok.status === 0 || ok.status === 1, ok.stdout + ok.stderr);
+  } finally {
+    await chmod(join(dir, 'ro'), 0o755).catch(() => {});
+    await rm(dir, { recursive: true, force: true });
+  }
+}, { timeoutMs: 120_000 });

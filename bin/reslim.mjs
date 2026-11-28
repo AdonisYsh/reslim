@@ -3,9 +3,11 @@
 // Its exit code is 0, 1, 2 or 3, and 1 only ever means "a check failed": whatever
 // goes wrong in this process ends as 3, never as Node's own 1.
 
-const major = Number(process.versions.node.split('.')[0]);
-if (!(major >= 22)) {
-  process.stderr.write(`reslim: Node 22 or newer is required (this is ${process.versions.node}).\n`);
+// 22.15: the permission model under its stable name (an older one let the analysis make links past its
+// grants), module.registerHooks for the analysis process's lockdown, and zstd.
+const [major, minor] = process.versions.node.split('.').map(Number);
+if (!(major > 22 || (major === 22 && minor >= 15))) {
+  process.stderr.write(`reslim: Node 22.15 or newer is required (this is ${process.versions.node}).\n`);
   process.exit(2);
 }
 

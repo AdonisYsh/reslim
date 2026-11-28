@@ -807,23 +807,42 @@ test('dockerfile: a split give-up names its construct in a field of its own', ()
 // ---------------------------------------------------------------- quadratic-time inputs
 
 const MIB = 1 << 20;
-/** Parses `text` and returns the model; fails when it takes 200 ms or more. */
-function parseQuickly(text, what) {
-  const t0 = performance.now();
-  const model = parseDockerfile(text);
-  const ms = performance.now() - t0;
-  assert.ok(ms < 200, `${what} took ${ms.toFixed(0)} ms`);
+/**
+ * Parses the text `build(bytes)` makes at a quarter of a MiB and at 1 MiB, and returns the larger model. A fixed
+ * wall-clock bound flakes under load, so this compares the two: linear is ~4x, the old quadratic ~16x. CPU time
+ * keeps other processes out of the measurement; the minimum of five repetitions cuts noise.
+ */
+function parseLinear(build, what) {
+  const cpuMs = (text) => {
+    const c0 = process.cpuUsage();
+    const model = parseDockerfile(text);
+    const c = process.cpuUsage(c0);
+    return { model, ms: (c.user + c.system) / 1000 };
+  };
+  const small = build(MIB / 4);
+  const large = build(MIB);
+  let tSmall = Infinity;
+  let tLarge = Infinity;
+  let model;
+  for (let rep = 0; rep < 5; rep++) {
+    tSmall = Math.min(tSmall, cpuMs(small).ms);
+    const r = cpuMs(large);
+    tLarge = Math.min(tLarge, r.ms);
+    model = r.model;
+  }
+  const ratio = tLarge / Math.max(tSmall, 25); // below 25 ms the small run is timer and JIT noise
+  assert.ok(ratio < 8, `${what}: 4x the input took ${ratio.toFixed(1)}x as long (${tSmall.toFixed(0)} -> ${tLarge.toFixed(0)} ms)`);
+  assert.ok(tLarge < 20000, `${what} took ${tLarge.toFixed(0)} ms`); // hang guard
   return model;
 }
 
 test('dockerfile: a 1 MiB FROM line of unclosed ${A:- parses in linear time', () => {
   for (const unit of ['${A:-', '${', '${A:-x', '${A:-${B:-']) {
-    const text = `FROM ${unit.repeat(Math.ceil(MIB / unit.length))}\n`;
-    parseQuickly(text, `FROM of ${JSON.stringify(unit)}`);
+    parseLinear((n) => `FROM ${unit.repeat(Math.ceil(n / unit.length))}\n`, `FROM of ${JSON.stringify(unit)}`);
   }
   // A closing brace at the very end, and one in the middle, still resolve like before.
-  parseQuickly(`FROM ${'${A:-'.repeat(MIB / 5)}}\n`, 'FROM of ${A:- closed once');
-  parseQuickly(`FROM ${'${A:-}'.repeat(MIB / 6)}\n`, 'FROM of ${A:-}');
+  parseLinear((n) => `FROM ${'${A:-'.repeat(n / 5)}}\n`, 'FROM of ${A:- closed once');
+  parseLinear((n) => `FROM ${'${A:-}'.repeat(n / 6)}\n`, 'FROM of ${A:-}');
 });
 
 test('dockerfile: ARG defaults expand in a FROM line as before', () => {
@@ -842,10 +861,10 @@ test('dockerfile: ARG defaults expand in a FROM line as before', () => {
 });
 
 test('dockerfile: a 1 MiB parser directive line of trailing blanks parses in linear time', () => {
-  parseQuickly(`# a=b${' '.repeat(MIB)}x\nFROM a\n`, 'directive then blanks then x');
-  parseQuickly(`# a=b${' '.repeat(MIB)}\nFROM a\n`, 'directive then blanks');
-  parseQuickly(`# escape=\`${'\t'.repeat(MIB)}x\nFROM a\n`, 'escape then tabs then x');
-  parseQuickly(`# syntax=${' \t'.repeat(MIB / 2)}x\nFROM a\n`, 'syntax then blanks then x');
+  parseLinear((n) => `# a=b${' '.repeat(n)}x\nFROM a\n`, 'directive then blanks then x');
+  parseLinear((n) => `# a=b${' '.repeat(n)}\nFROM a\n`, 'directive then blanks');
+  parseLinear((n) => `# escape=\`${'\t'.repeat(n)}x\nFROM a\n`, 'escape then tabs then x');
+  parseLinear((n) => `# syntax=${' \t'.repeat(n / 2)}x\nFROM a\n`, 'syntax then blanks then x');
 });
 
 test('dockerfile: parser directives ignore trailing blanks and keep the value', () => {

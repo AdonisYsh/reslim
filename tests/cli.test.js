@@ -203,6 +203,96 @@ CMD ["curl"]
   }
 }, { timeoutMs: 60_000 });
 
+test('cli: --max-savings fails closed when the Dockerfile cannot be matched to an image that hides bytes', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { mkdtemp, readFile, rm, writeFile } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { main } = await import('../cli/main.mjs');
+  const dir = await mkdtemp(join(tmpdir(), 'reslim-test-'));
+  const run = async (args) => {
+    let out = '';
+    let err = '';
+    const code = await main(args, { stdout: { write: (s) => { out += s; } }, stderr: { write: (s) => { err += s; } } });
+    return { code, out, err };
+  };
+  try {
+    const UNRELATED = 'FROM alpine:3\nRUN echo something-else\nCOPY nothing /nowhere\nCMD ["true"]\n';
+    const wasteful = join(dir, 'wasteful.tar');
+    const matched = join(dir, 'Dockerfile');
+    const unrelated = join(dir, 'Unrelated.Dockerfile');
+    await writeFile(wasteful, (await wastefulImage()).tar);
+    await writeFile(matched, DOCKERFILE);
+    await writeFile(unrelated, UNRELATED);
+
+    // The right Dockerfile: the saving is measured and the check fails on it.
+    const rightOne = await run([wasteful, "-f", matched, "--max-savings", "0"]);
+    assert.equal(rightOne.code, 1, rightOne.err);
+
+    // An unrelated Dockerfile: the image still hides bytes, so 0 measured is not 0 available.
+    const mismatch = await run([wasteful, '-f', unrelated, '--max-savings', '0', '--json', join(dir, 'm.json')]);
+    assert.equal(mismatch.code, 1, mismatch.err);
+    assert.match(mismatch.out, /FAIL {2}the savings cannot be checked: the Dockerfile does not match the image \(ALIGNMENT_MISMATCH\); pass the Dockerfile the image was built from/);
+    assert.ok(!/No risk-free saving was found/.test(mismatch.out), 'the headline does not claim there is no saving');
+    assert.match(mismatch.out, /The saving could not be checked: the Dockerfile does not match the image/);
+    const rep = JSON.parse(await readFile(join(dir, 'm.json'), 'utf8'));
+    assert.equal(rep.alignment.status, 'mismatch');
+    assert.deepEqual(rep.checks.map((c) => [c.gate, c.ok, c.actual]), [['max-savings', false, null]]);
+    assert.match(rep.headline.text, /could not be checked/);
+    const md = await run([wasteful, '-f', unrelated, '--format', 'markdown', '--max-savings', '0']);
+    assert.match(md.out, /The saving could not be checked/);
+    // The same unrelated Dockerfile without the check is still not an error.
+    assert.equal((await run([wasteful, '-f', unrelated])).code, 0);
+    // The checks that do not depend on the Dockerfile are unchanged.
+    assert.equal((await run([wasteful, '-f', unrelated, '--max-size', '1MB'])).code, 0);
+
+    // No Dockerfile at all: the same rule (the library call, since the CLI picks up ./Dockerfile of its working directory).
+    const { analyze } = await import('../engine/pipeline.js');
+    const { buildReport } = await import('../engine/report.js');
+    const { bytesToSource } = await import('./helpers/source.js');
+    const { report: bare } = buildReport(await analyze({ source: bytesToSource((await wastefulImage()).tar, { name: 'image.tar' }) }), { now: new Date(0) });
+    assert.equal(bare.alignment.status, 'no-dockerfile');
+    const bareGate = evaluateGates(bare, { maxSavings: 0 })[0];
+    assert.deepEqual([bareGate.ok, bareGate.actual], [false, null]);
+    assert.match(bareGate.message, /the savings cannot be checked: no Dockerfile was given/);
+    assert.match(bare.headline.text, /The saving could not be checked: no Dockerfile was given/);
+
+    // Nothing hidden: nothing to save, so a mismatched or missing Dockerfile passes.
+    const plain = await buildImage({
+      repoTags: ['test/plain:1'],
+      layers: [tar((b) => b.dir('bin/').file('bin/sh', 'sh', { mode: 0o755 }))],
+      history: [{ created: '2026-01-01T00:00:00Z', created_by: '/bin/sh -c #(nop) ADD file:0123 in / ' }],
+    });
+    const plainTar = join(dir, 'plain.tar');
+    await writeFile(plainTar, plain.tar);
+    const clean = await run([plainTar, '-f', unrelated, '--max-savings', '0', '--format', 'json']);
+    assert.equal(clean.code, 0, clean.err);
+    assert.notEqual(JSON.parse(clean.out).alignment.status, 'aligned');
+    assert.deepEqual(JSON.parse(clean.out).checks.map((c) => [c.gate, c.ok, c.actual]), [['max-savings', true, 0]]);
+    assert.match(JSON.parse(clean.out).headline.text, /No risk-free saving was found/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('cli: the savings check judges the report it is given: alignment and hidden bytes decide', () => {
+  const base = { totals: { contentBytes: 1 }, headline: { safeBytes: 0 } };
+  const gate = (alignment, waste, limits = { maxSavings: 0 }) => evaluateGates({ ...base, alignment, waste }, limits)[0];
+  const hidden = { total: 100, byScope: null };
+  assert.equal(gate({ status: 'aligned', editedLines: [] }, hidden).ok, true);
+  assert.equal(gate({ status: 'partial', editedLines: [] }, hidden).ok, true, 'build variables expanded: still trustworthy');
+  assert.equal(gate({ status: 'partial', editedLines: [3] }, hidden).ok, false);
+  assert.equal(gate({ status: 'mismatch' }, hidden).ok, false);
+  assert.equal(gate({ status: 'no-dockerfile' }, hidden).ok, false);
+  assert.equal(gate({ status: 'mismatch' }, { total: 0, byScope: null }).ok, true, 'nothing hidden, nothing to save');
+  assert.equal(gate({ status: 'mismatch' }, { total: 900, byScope: { user: 0, baseByUser: 0, base: 900 } }).ok, true, 'only the base image hides bytes');
+  assert.equal(gate({ status: 'mismatch' }, { total: 900, byScope: { user: 0, baseByUser: 50, base: 850 } }).ok, false);
+  // A measured saving over the limit fails with its own message, aligned or not.
+  const over = evaluateGates({ ...base, headline: { safeBytes: 10 }, alignment: { status: 'mismatch' }, waste: hidden }, { maxSavings: 0 })[0];
+  assert.deepEqual([over.ok, over.actual], [false, 10]);
+  assert.match(over.message, /can be removed with no change in behaviour/);
+});
+
 test('cli: renderers show every recommendation with its saving and trade-off', async (t) => {
   if (!isNode) t.skip('Node only');
   const { analyze } = await import('../engine/pipeline.js');

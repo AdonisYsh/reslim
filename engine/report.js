@@ -126,7 +126,36 @@ function topDirs(index, layer, depth = 3, limit = 5) {
     .map(([path, bytes]) => ({ path: `/${path}`, bytes }));
 }
 
-function headline(recommendations, totals) {
+/**
+ * Why the savings cannot be trusted to be complete, or null when they can: the
+ * Dockerfile does not match the image (or was not given, or was edited after
+ * the build) AND the image hides bytes a rule could have acted on. An image
+ * that hides nothing has nothing to save, whatever the Dockerfile says.
+ * @param {{ status?: string, editedLines?: number[] }|null|undefined} alignment  the report's `alignment`
+ * @param {{ total?: number, byScope?: { user: number, baseByUser: number }|null }|null|undefined} waste  the report's `waste`
+ * @returns {{ code: string, reason: string, hiddenBytes: number }|null}
+ */
+export function unverifiedSavings(alignment, waste) {
+  const status = alignment?.status;
+  let code = null;
+  let reason = null;
+  if (status === 'mismatch') {
+    code = 'ALIGNMENT_MISMATCH';
+    reason = 'the Dockerfile does not match the image (ALIGNMENT_MISMATCH); pass the Dockerfile the image was built from';
+  } else if (status === 'no-dockerfile') {
+    code = 'NO_DOCKERFILE';
+    reason = 'no Dockerfile was given; pass the Dockerfile the image was built from (-f)';
+  } else if (status === 'partial' && (alignment.editedLines?.length ?? 0) > 0) {
+    code = 'ALIGNMENT_PARTIAL';
+    reason = 'the Dockerfile was edited after the image was built (ALIGNMENT_PARTIAL); rebuild the image and run again';
+  }
+  if (code === null) return null;
+  // Bytes the Dockerfile's own lines hid; with no base boundary all hidden bytes count.
+  const hiddenBytes = waste?.byScope ? waste.byScope.user + waste.byScope.baseByUser : (waste?.total ?? 0);
+  return hiddenBytes > 0 ? { code, reason, hiddenBytes } : null;
+}
+
+function headline(recommendations, totals, unverified) {
   const counted = recommendations.filter((r) => r.countsTowardTotal);
   const exact = (tier) => sum(counted.filter((r) => r.tier === tier && r.prediction.kind === 'exact').map((r) => r.prediction.bytes));
   const ranges = counted.filter((r) => r.tier === 2 && r.prediction.kind === 'range');
@@ -139,7 +168,9 @@ function headline(recommendations, totals) {
   const reviewMax = reviewExactBytes + reviewRange.max;
   const parts = [];
   if (safeBytes > 0) parts.push(`${fmt(safeBytes)} (${share.toFixed(1)}%) can be removed with no change in behaviour.`);
-  else parts.push('No risk-free saving was found.');
+  else if (unverified !== null) {
+    parts.push(`The saving could not be checked: ${unverified.reason}. ${fmt(unverified.hiddenBytes)} is stored but hidden by later layers, so a risk-free saving may exist.`);
+  } else parts.push('No risk-free saving was found.');
   if (reviewMax > 0) {
     parts.push(`A further ${reviewMin === reviewMax ? fmt(reviewMin) : `${fmt(reviewMin)} to ${fmt(reviewMax)}`} is possible with trade-offs to review.`);
   }
@@ -325,7 +356,7 @@ export function buildReport(result, options = {}) {
       rewrites: r.rewrites.map(withOriginal),
       lines: r.instructions.map((i) => model.instructions[i]).filter(Boolean).map((ins) => ({ start: ins.lineStart, end: ins.lineEnd })),
     })),
-    headline: headline(recommendations, totals),
+    headline: headline(recommendations, totals, unverifiedSavings(alignment, { total: wasteBytes, byScope: k === null ? null : byScope })),
     rules: RULE_ORDER,
     warnings,
   };

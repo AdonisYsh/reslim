@@ -214,7 +214,7 @@ export async function run(plan, io, host) {
     }
     const { report, ops } = buildReport(result, { ignore: o.ignore, toolVersion: plan.version });
     if (basePullWarning !== null) report.warnings.push(basePullWarning);
-    report.meta = { ...report.meta, dockerfilePath: dockerfilePath === null ? null : shownDockerfile };
+    report.meta = { ...report.meta, dockerfilePath: dockerfilePath === null ? null : shownDockerfile, isolation: plan.isolation ?? null };
 
     if (o.limits.maxCompressedSize !== null && report.totals.compressedBytes === null && result.mode === 'full') {
       say('Compressing the layers to measure the transfer size …');

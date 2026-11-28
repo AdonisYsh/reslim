@@ -4,6 +4,15 @@ reslim runs in CI on images and Dockerfiles it did not write, often a pull
 request's. It is built on the assumption that both, and every file in the
 working directory, are hostile.
 
+## Supported versions
+
+| Version           | Security fixes                   |
+| ----------------- | -------------------------------- |
+| 0.1.x             | Yes, the latest minor release line |
+| Older minor lines | No                               |
+
+Before 1.0, fixes go only into the newest release.
+
 ## Reporting a vulnerability
 
 Use GitHub's private reporting: **Security → Report a vulnerability** on this
@@ -21,6 +30,10 @@ working directory can make reslim
 - propose, as **safe**, a Dockerfile change that alters what the image contains or does;
 - run past `--timeout`.
 
+We acknowledge a report within 3 working days. For a high or critical report,
+we aim to ship a fix, or publish a plan for one, within 30 days. We credit the
+reporter in the release notes unless they ask otherwise.
+
 ## What the tool does about it
 
 **Two processes.** `bin/reslim.mjs` starts a supervisor that reads the command
@@ -32,6 +45,27 @@ permission model with:
 - read and write access to a work directory beside those copies, and nothing else;
 - no permission to start a process, load native code, start a worker or open the inspector;
 - an environment without the job's variables (no `GITHUB_TOKEN`, no cloud credentials).
+
+Two more layers sit on top of that. Both apply to the analysis only:
+
+- **Linux namespaces.** Where the system lets this user make them, the
+  analysis starts in namespaces of its own. With `bwrap` (bubblewrap) it has
+  its own network (loopback only), its own process list and its own file
+  system, so no Unix socket of the host, Docker's included, is reachable. With
+  `unshare` it has its own network and processes only, and socket files stay
+  reachable. Neither is used on macOS or Windows, or where the system restricts
+  user namespaces. GitHub's Ubuntu 24.04 runners restrict them. Install the
+  bubblewrap package there (`sudo apt-get install -y bubblewrap`) for the
+  strongest isolation: Ubuntu's own bubblewrap should be allowed through that
+  restriction.
+- **Lockdown (Node 22.15 or later).** Before it reads any input, the analysis
+  removes the ways JavaScript offers to open a network socket, call `fetch` or
+  a WebSocket, signal another process or reach native bindings. Only the
+  built-in modules it needs can be loaded. The supervisor also refuses to open
+  its own debugger on `SIGUSR1`, so the analysis cannot use that signal to run
+  code in it.
+
+`meta.isolation` in the JSON report says which of these applied on a run.
 
 The supervisor makes the copies in one new temporary directory whose path
 includes 128 random bits. Each input is a hard link or a copy, under a fixed
@@ -50,8 +84,9 @@ The analysis asks the supervisor for the two things it cannot do itself: run
 the container engine on an image reference (checked against the reference
 grammar, passed after `--`, no shell), and write the output files, whose paths
 come from the command line and never from the request. Node's permission model
-does not restrict the network before Node 25; the analysis code contains no
-network call, and a test fails if one is added.
+does not restrict the network before Node 25, so the lockdown and the
+namespaces do that job; the analysis code contains no network call, and a test
+fails if one is added.
 
 **Paths.** A path that enters the working directory and leaves it through a
 symbolic link is refused, for reading and for writing. Nothing is written into
@@ -84,6 +119,32 @@ so. The action runs on the runner's own Node and uses no other action. CI pins
 every action to a commit and every scanner to an image digest. The published
 image holds the Node binary, the three libraries it loads and this tool: no
 shell, no package manager.
+
+**Limits.**
+
+- The analysis process's verdict is trusted. An analysis process taken over by
+  a hostile image can report a pass and write a misleading report and job
+  summary. The sandbox limits what it can read, write and run; it cannot make
+  its answer honest. A gate result is only as trustworthy as the analysis.
+- Native-code flaws. The lockdown and the permission model are checks in
+  JavaScript. A flaw in V8 or Node that gets past them leaves only the
+  namespaces. With `bwrap` the host's Unix sockets stay out of reach. With
+  `unshare` the container engine's socket is still reachable. With no
+  namespaces, everything the runner's user can reach is.
+- Windows and macOS have no namespaces. There only the permission model and
+  the lockdown apply.
+- Before Node 22.15 there is no lockdown. Then the network is not closed in
+  the process, and a compromised analysis could send what it can read (its own
+  copies of the inputs) over it, unless a namespace stops it.
+- Check `meta.isolation` in the JSON report to see what applied on your runner.
+  If `netns` is `none` and `lockdown` is `false`, the analysis ran on the
+  permission model alone.
+- `--timeout 0` removes the time limit. The default is 900 s.
+- Windows is not tested. On Windows the channel between the two processes has
+  only a message-count limit, not the size limits it has on Linux and macOS.
+- `--pull-base` decides from the reference's spelling, without DNS, whether a
+  registry is local or private. A registry name whose DNS points at a private
+  address is not caught. Name such a base with `--base` only if you mean it.
 
 ## What it does not defend against
 

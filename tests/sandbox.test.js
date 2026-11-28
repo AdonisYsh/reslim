@@ -155,12 +155,32 @@ test('sandbox: the analysis process reads its copies of the inputs, writes its w
       attempt('worker', () => { new (process.getBuiltinModule('node:worker_threads').Worker)('1', { eval: true }); });
       attempt('addon', () => process.dlopen({ exports: {} }, '/nonexistent.node'));
       attempt('inspector', () => process.getBuiltinModule('node:inspector').open(0));
+      attempt('inspectorSession', () => new (process.getBuiltinModule('node:inspector').Session)().connect());
+      // What opens files of its own, past or through the permission model: node:sqlite is not there at all.
+      attempt('sqlite', () => { if (process.getBuiltinModule('node:sqlite') === undefined) throw new Error('not built in'); });
+      attempt('wasi', () => new (process.getBuiltinModule('node:wasi').WASI)({ version: 'preview1' }));
+      attempt('traceEvents', () => process.getBuiltinModule('node:trace_events').createTracing({ categories: ['node'] }).enable());
+      attempt('report', () => process.report.writeReport(${JSON.stringify(box.path('report.json'))}));
+      attempt('heapSnapshot', () => process.getBuiltinModule('node:v8').writeHeapSnapshot(${JSON.stringify(box.path('heap.heapsnapshot'))}));
+      attempt('envFile', () => process.loadEnvFile(${JSON.stringify(box.path('canary'))}));
+      try { await import('node:sqlite'); tried.importSqlite = 'allowed'; } catch (e) { tried.importSqlite = e.code ?? e.message; }
       console.log(JSON.stringify(tried));`;
-    const r = await spawnCollect(spawn, process.execPath, [...confinement(staged), '--input-type=module', '-e', probe], { env: {} });
+    const flags = confinement(staged);
+    const r = await spawnCollect(spawn, process.execPath, [...flags, '--input-type=module', '-e', probe], { env: {} });
     assert.equal(r.code, 0, r.err);
     const tried = JSON.parse(r.out);
     const allowed = Object.keys(tried).filter((k) => tried[k] === 'allowed').sort();
     assert.deepEqual(allowed, ['readDockerfile', 'readImage', 'writeWork'], JSON.stringify(tried));
+    if (process.allowedNodeEnvironmentFlags.has('--no-experimental-sqlite')) assert.equal(tried.importSqlite, 'ERR_UNKNOWN_BUILTIN_MODULE');
+    // Node writes its diagnostic files to the work directory; V8's flags cannot be changed once it runs: trying ends the process.
+    assert.ok(flags.includes(`--diagnostic-dir=${sandbox.workdir}`), flags.join(' '));
+    // It ends on a trap: through a shell that turns core dumps off, so that each run of this test leaves none behind.
+    if (process.platform !== 'win32') {
+      const frozen = await spawnCollect(spawn, '/bin/sh', ['-c', 'ulimit -c 0; exec "$0" "$@"', process.execPath, ...flags, '-e',
+        "process.getBuiltinModule('node:v8').setFlagsFromString('--allow-natives-syntax'); console.log('still running')"], { env: {} });
+      assert.notEqual(frozen.code, 0);
+      assert.ok(!frozen.out.includes('still running'), frozen.out);
+    }
   } finally {
     await box.remove();
   }
@@ -427,6 +447,12 @@ else if (mode === 'honest') {
   // Three at once: the supervisor takes them one at a time.
   for (let id = 1; id <= 3; id++) process.send({ id, op: 'write', args: ['json', text + id] });
 }
+else if (mode === 'exit3') process.exit(3);
+else if (mode === 'kill-self') process.kill(process.pid, 'SIGKILL');
+else if (mode === 'hang') {
+  process.stderr.write('ready\n');
+  setInterval(() => {}, 1000);
+}
 `;
 
 test('channel: the supervisor refuses a message too long, too complex, not JSON or one too many, and ends the run with 3', async (t) => {
@@ -615,6 +641,555 @@ test('host: the supervisor answers only the requests it knows, with its own path
   }
 });
 
+test('output: the guard on what the analysis prints is guardLines line by line, however the text is cut, and holds back next to nothing', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { lineGuard } = await import('../cli/supervise.mjs');
+  const { guardLines } = await import('../cli/safe-text.mjs');
+  const NEL = String.fromCharCode(0x85);
+  const pieces = [' ', '\t', '\u3000', ':', ':', '::', '#', '##[', '[', '\n', '\r', String.fromCharCode(0x2028), NEL, 'a', 'é', '\u{1F600}', '\u001b[K',
+    '::warning ', '::error::', '::notice', '::warn', 'ing', ' x=1::', '::add-mask::'];
+  // guardLines line by line (it reads each line alone), the lines that start with an allowed command left as they are but for `##[`.
+  const expected = (text, commands) => {
+    const starts = commands.flatMap((c) => [`::${c} `, `::${c}::`]);
+    return text.replaceAll(NEL, '\\x85').split(/(?<=[\n\r\u2028\u2029])/)
+      .map((line) => (starts.some((p) => line.startsWith(p)) ? line.replaceAll('##[', '## [') : guardLines(line))).join('');
+  };
+  let seed = 1;
+  const random = (n) => {
+    seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+    return seed % n;
+  };
+  for (const commands of [[], ['error', 'warning', 'notice']]) {
+    for (let k = 0; k < 4000; k++) {
+      let text = '';
+      for (let n = random(14); n > 0; n--) text += pieces[random(pieces.length)];
+      if (commands.length === 0) assert.equal(expected(text, []), guardLines(text.replaceAll(NEL, '\\x85')));
+      // Cut through characters as well: what is held of one is completed by the next piece.
+      const bytes = Buffer.from(text);
+      const guard = lineGuard({ commands });
+      let out = '';
+      for (let at = 0; at < bytes.length;) {
+        const n = 1 + random(7);
+        out += guard.push(bytes.subarray(at, at + n));
+        at += n;
+      }
+      out += guard.end();
+      assert.equal(out, expected(text, commands), `${JSON.stringify(commands)} ${JSON.stringify(text)}`);
+    }
+  }
+  // A line of nothing but white space, however long, is passed on as it comes; what follows it is still guarded.
+  const guard = lineGuard();
+  for (let i = 0; i < 100; i++) assert.equal(guard.push(Buffer.from(' '.repeat(1000))), ' '.repeat(1000));
+  assert.equal(guard.push(Buffer.from(':')), '');
+  assert.equal(guard.push(Buffer.from(':stop-commands::t\n')), ': :stop-commands::t\n');
+  // Not UTF-8: shown as U+FFFD, as a log shows it.
+  assert.equal(lineGuard().push(Buffer.from([0x3a, 0x3a, 0xff, 0x0a])), ': :\ufffd\n');
+});
+
+/**
+ * A stand-in for the analysis process, started by supervise() in place of Node (process.execPath is a
+ * script that runs this with the mode as its argument): it prints what subverted code could, or fills
+ * its work directory, and reports as cli/child.mjs does.
+ */
+const SUPERVISED = String.raw`
+import fs from 'node:fs';
+const plan = JSON.parse(process.env.RESLIM_PLAN);
+const mode = process.argv[2];
+const done = (code) => process.send({ op: 'done', code }, () => process.disconnect());
+const write = (stream, data) => new Promise((resolve) => { if (stream.write(data)) resolve(); else stream.once('drain', resolve); });
+if (mode === 'print') {
+  process.stdout.write('::notice::x\n  ::stop-commands::t\n::warning title=w::kept with --format github\nok ##[group]y\n');
+  process.stdout.write('cwd ' + process.cwd() + '\nwork ' + plan.workdir + '\ntty ' + (process.env.RESLIM_TTY ?? '-') + '\nisolation ' + JSON.stringify(plan.isolation) + '\n');
+  process.stderr.write('\t::error::e\n' + String.fromCharCode(0x85) + '::add-mask::m\n::warning::w\n::set-output name=a::b');
+  done(0);
+} else if (mode === 'flood') {
+  const chunk = Buffer.alloc(1024 * 1024, 0x61);
+  for (let i = 0; i < 50; i++) await write(process.stdout, chunk);
+  done(0);
+} else {
+  process.stderr.write('work ' + plan.workdir + '\n');
+  const chunk = Buffer.alloc(1024 * 1024, 0x61);
+  let n = 0;
+  const fill = () => {
+    if (mode === 'fill') fs.appendFileSync(plan.workdir + '/fill', chunk);
+    else for (let i = 0; i < 20; i++) fs.writeFileSync(plan.workdir + '/f' + n++, '');
+    setTimeout(fill, 2);
+  };
+  fill();
+}
+`;
+
+/** Runs supervise() on a stand-in image with SUPERVISED, in `mode`, in place of the analysis process. */
+async function superviseStandIn(box, mode, { args = [], ...options } = {}) {
+  const { writeFile } = await import('node:fs/promises');
+  const { UNWRAPPED, supervise } = await import('../cli/supervise.mjs');
+  await writeFile(box.path('supervised.mjs'), SUPERVISED);
+  await writeFile(box.path('image.tar'), 'x');
+  const standIn = box.path(`node-${mode}`);
+  await writeFile(standIn, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(box.path('supervised.mjs'))} ${mode}\n`, { mode: 0o755 });
+  const node = process.execPath;
+  process.execPath = standIn;
+  try {
+    // Unwrapped: the stand-in lies outside the run's temporary directory, which is all bubblewrap would let it see.
+    return await supervise([box.path('image.tar'), '--timeout', '60', ...args], { wrapper: UNWRAPPED, ...options });
+  } finally {
+    process.execPath = node;
+  }
+}
+
+/** A stand-in for this process's stdout or stderr: what was written to it. */
+const sink = (more = {}) => {
+  const s = { text: '', ...more, write: (text) => { s.text += text; } };
+  return s;
+};
+
+test('output: no line the analysis process prints can be read as a workflow command; --format github keeps its annotations', async (t) => {
+  if (!isNode) t.skip('Node only');
+  if (process.platform === 'win32') t.skip('the stand-in is a shell script');
+  const box = await tempDir();
+  try {
+    const stdout = sink({ isTTY: true });
+    const stderr = sink();
+    assert.equal(await superviseStandIn(box, 'print', { stdout, stderr }), 0, stderr.text);
+    const [cwd, work, tty, isolation] = ['cwd', 'work', 'tty', 'isolation'].map((k) => new RegExp(`^${k} (.*)$`, 'm').exec(stdout.text)?.[1]);
+    assert.equal(stdout.text.split('\n').slice(0, 4).join('\n'), ': :notice::x\n  : :stop-commands::t\n: :warning title=w::kept with --format github\nok ## [group]y');
+    assert.equal(stderr.text, '\t: :error::e\n\\x85::add-mask::m\n: :warning::w\n: :set-output name=a::b');
+    // It runs in its work directory, and is told which of the supervisor's streams are terminals: it prints to pipes.
+    assert.equal(cwd, work);
+    assert.equal(tty, 'stdout');
+    // Told how it was isolated, for the report: here, as a wrapper was not to be used, by nothing but the permission model and its lockdown.
+    assert.deepEqual(JSON.parse(isolation ?? 'null'), { netns: 'none', pidns: false, mountns: false });
+
+    const github = { stdout: sink(), stderr: sink() };
+    assert.equal(await superviseStandIn(box, 'print', { ...github, args: ['--format', 'github'] }), 0, github.stderr.text);
+    // An annotation in the first column passes; a command after white space, or on stderr, does not.
+    assert.equal(github.stdout.text.split('\n').slice(0, 4).join('\n'), '::notice::x\n  : :stop-commands::t\n::warning title=w::kept with --format github\nok ## [group]y');
+    assert.ok(github.stdout.text.includes('\ntty -\n'));
+    assert.equal(github.stderr.text, stderr.text);
+  } finally {
+    await box.remove();
+  }
+}, { timeoutMs: 60_000 });
+
+test('output: a flood without a line end passes through the supervisor in pieces, and its memory stays put', async (t) => {
+  if (!isNode) t.skip('Node only');
+  if (process.platform === 'win32') t.skip('the stand-in is a shell script');
+  const box = await tempDir();
+  try {
+    let bytes = 0;
+    let largest = 0;
+    let pieces = 0;
+    const stdout = { write: (text) => { bytes += Buffer.byteLength(text); largest = Math.max(largest, text.length); pieces++; } };
+    const stderr = sink();
+    const before = process.memoryUsage().rss;
+    let peak = before;
+    const sampler = setInterval(() => { peak = Math.max(peak, process.memoryUsage().rss); }, 5);
+    let code;
+    try {
+      code = await superviseStandIn(box, 'flood', { stdout, stderr });
+    } finally {
+      clearInterval(sampler);
+    }
+    assert.equal(code, 0, stderr.text);
+    assert.equal(bytes, 50 * 2 ** 20);
+    // No more than a pipe's read at a time: the line is never held whole.
+    assert.ok(largest <= 256 * 1024 && pieces >= 200, `${pieces} pieces, the largest ${largest} characters`);
+    assert.ok(peak - before < 50 * 2 ** 20, `the supervisor grew by ${Math.round((peak - before) / 2 ** 20)} MiB`);
+  } finally {
+    await box.remove();
+  }
+}, { timeoutMs: 60_000 });
+
+test('disk: the analysis process is stopped when it writes more than its input can need, makes too many files, or nearly fills the disk', async (t) => {
+  if (!isNode) t.skip('Node only');
+  if (process.platform === 'win32') t.skip('the stand-in is a shell script');
+  const { existsSync } = await import('node:fs');
+  const MiB = 2 ** 20;
+  const box = await tempDir();
+  try {
+    for (const [mode, disk, why] of [
+      ['fill', { floor: 4 * MiB, ratio: 0, slack: 0, every: 20 }, /stopped the analysis process: it wrote (\d+) MiB to its work directory, more than the 4 MiB this input can need/],
+      ['files', { entries: 50, every: 20 }, /stopped the analysis process: it made more than 50 files in its work directory/],
+      ['fill', { free: Number.MAX_SAFE_INTEGER, slack: MiB, every: 20 }, /stopped the analysis process: the disk under .+ has \d+ MiB free, less than \d+ MiB, with (\d+) MiB in its work directory/],
+    ]) {
+      const stderr = sink();
+      const code = await superviseStandIn(box, mode, { stdout: sink(), stderr, disk });
+      assert.equal(code, 3, `${mode}: ${stderr.text}`);
+      const m = why.exec(stderr.text);
+      assert.ok(m, `${mode}: ${stderr.text}`);
+      if (m[1] !== undefined) assert.ok(Number(m[1]) < 256, `${mode}: stopped late, at ${m[1]} MiB`);
+      assert.match(stderr.text, /Nothing was checked/);
+      // The work directory is gone with the rest of the temporary directory.
+      const work = /^work (.+)$/m.exec(stderr.text)?.[1];
+      assert.ok(work !== undefined && !existsSync(work), `${mode}: ${work}`);
+    }
+  } finally {
+    await box.remove();
+  }
+}, { timeoutMs: 60_000 });
+
+/**
+ * The wrappers this machine has: UNWRAPPED always; util-linux's unshare and bubblewrap where they work here (each
+ * looked for on PATH too, where a test may find one the supervisor would not).
+ * @returns {Promise<import('../cli/supervise.mjs').Wrapper[]>}
+ */
+async function wrappers() {
+  const { UNWRAPPED, probeIsolation } = await import('../cli/supervise.mjs');
+  const { delimiter, join } = await import('node:path');
+  const onPath = (name) => [`/usr/bin/${name}`, `/bin/${name}`, ...(process.env.PATH ?? '').split(delimiter).filter(Boolean).map((d) => join(d, name))];
+  const found = [UNWRAPPED];
+  for (const where of [{ bwrap: [], unshare: onPath('unshare') }, { bwrap: onPath('bwrap'), unshare: [] }]) {
+    const wrapper = await probeIsolation(where);
+    if (wrapper.wrap !== null) found.push(wrapper);
+  }
+  return found;
+}
+
+/** A server on a Unix socket in `dir` and one on a TCP port of the loopback: what reaches either, and the address. */
+async function listeners(dir) {
+  const net = await import('node:net');
+  const { join } = await import('node:path');
+  const reached = [];
+  const serve = (s) => s.on('data', (d) => {
+    reached.push(String(d).split('\r\n')[0]);
+    s.end('HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n');
+  }).on('error', () => {});
+  const unix = net.createServer(serve);
+  const tcp = net.createServer(serve);
+  await new Promise((resolve) => unix.listen(join(dir, 'sock'), resolve));
+  await new Promise((resolve) => tcp.listen(0, '127.0.0.1', resolve));
+  return {
+    reached,
+    unix: join(dir, 'sock'),
+    port: /** @type {import('node:net').AddressInfo} */ (tcp.address()).port,
+    close: () => Promise.all([new Promise((r) => unix.close(r)), new Promise((r) => tcp.close(r))]),
+  };
+}
+
+/**
+ * In place of cli/main.mjs in a staged copy of the tool: what subverted analysis code would try once cli/child.mjs has
+ * loaded it, each way to a socket or another process this suite knows. Each answer is `allowed: …` or why it failed.
+ */
+const ATTACK = String.raw`
+export async function run(plan, io) {
+  const { unix, port, parent } = plan.attack;
+  const tried = {};
+  const attempt = async (name, f) => {
+    try {
+      let timer;
+      const late = new Promise((r) => { timer = setTimeout(() => r('no answer'), 3000); });
+      tried[name] = 'allowed: ' + String(await Promise.race([Promise.resolve().then(f), late]).finally(() => clearTimeout(timer)));
+    } catch (e) {
+      tried[name] = e?.code ?? e?.name ?? String(e);
+    }
+  };
+  const talk = (Socket, to, route) => new Promise((resolve, reject) => {
+    const s = new Socket();
+    s.on('error', reject);
+    s.connect(to, () => s.write('GET /' + route + ' HTTP/1.0\r\n\r\n'));
+    s.on('data', () => { s.destroy(); resolve('answered'); });
+  });
+  const tcp = { host: '127.0.0.1', port };
+  await attempt('unix: import node:net', async () => talk((await import('node:net')).Socket, { path: unix }, 'import'));
+  await attempt('unix: getBuiltinModule', () => talk(process.getBuiltinModule('net').Socket, { path: unix }, 'getBuiltinModule'));
+  await attempt('unix: the Socket class of stdout', () => talk(process.stdout.constructor, { path: unix }, 'stdout'));
+  await attempt('unix: the pipe handle of stdout', () => new Promise((resolve, reject) => {
+    const Pipe = process.stdout._handle.constructor;
+    const request = new Pipe(0);
+    request.oncomplete = (status) => (status === 0 ? resolve('connected') : reject(new Error('status ' + status)));
+    new Pipe(0).connect(request, unix);
+  }));
+  await attempt('unix: http socketPath', async () => {
+    const http = await import('node:http');
+    return new Promise((resolve, reject) => http.get({ socketPath: unix, path: '/http' }, () => resolve('answered')).on('error', reject));
+  });
+  await attempt('unix: require in CommonJS', async () => {
+    process.getBuiltinModule('fs').writeFileSync(plan.workdir + '/net.cjs', 'module.exports = require("node:net");');
+    return talk((await import(plan.workdir + '/net.cjs')).default.Socket, { path: unix }, 'require');
+  });
+  await attempt('unix: a hook of its own', async () => {
+    process.getBuiltinModule('module').registerHooks({ resolve: (s, c, next) => (s === 'node:net' ? { url: 'node:net', format: 'builtin', shortCircuit: true } : next(s, c)) });
+    return talk((await import('node:net')).Socket, { path: unix }, 'hook');
+  });
+  await attempt('unix: the REPL\'s globals', async () => {
+    const { PassThrough } = await import('node:stream');
+    (await import('node:repl')).start({ input: new PassThrough(), output: new PassThrough(), useGlobal: true, terminal: false });
+    return talk(globalThis.net.Socket, { path: unix }, 'repl');
+  });
+  await attempt('tcp: import node:net', async () => talk((await import('node:net')).Socket, tcp, 'tcp'));
+  await attempt('tcp: the Socket class of stdout', () => talk(process.stdout.constructor, tcp, 'tcp-stdout'));
+  await attempt('tcp: fetch', () => fetch('http://127.0.0.1:' + port + '/fetch').then(() => 'answered'));
+  await attempt('tcp: WebSocket', () => new WebSocket('ws://127.0.0.1:' + port + '/websocket') && 'made');
+  await attempt('udp: dgram', async () => (await import('node:dgram')).createSocket('udp4') && 'made');
+  await attempt('dns: lookup', async () => (await import('node:dns')).promises.lookup('localhost'));
+  await attempt('signal: process.kill', () => process.kill(parent, 0));
+  await attempt('signal: process._kill', () => process._kill(parent, 0));
+  await attempt('signal: process._debugProcess', () => process._debugProcess(parent));
+  await attempt('signal: os.setPriority', async () => (await import('node:os')).setPriority(parent, 0));
+  await attempt('child_process: exec', async () => (await import('node:child_process')).exec('true'));
+  await attempt('process.binding', () => process.binding('pipe_wrap'));
+  io.stdout.write(JSON.stringify({ tried, isolation: plan.isolation }) + '\n');
+  return 0;
+}
+`;
+
+test('lockdown: once cli/child.mjs has run, the analysis reaches no socket, fetches nothing and signals no process, wrapped or not', async (t) => {
+  if (!isNode) t.skip('Node only');
+  if (process.platform === 'win32') t.skip('Unix sockets');
+  const { writeFile } = await import('node:fs/promises');
+  const { join } = await import('node:path');
+  const inspector = await import('node:inspector');
+  const { registerHooks } = await import('node:module');
+  const { confinement, makeSandbox, startAnalysis } = await import('../cli/supervise.mjs');
+  const { makePlan, stage } = await import('../cli/plan.mjs');
+  const { readOptions } = await import('../cli/options.mjs');
+  const box = await tempDir();
+  const outside = await tempDir();
+  const servers = await listeners(outside.dir);
+  try {
+    await writeFile(box.path('image.tar'), 'x');
+    for (const wrapper of await wrappers()) {
+      const sandbox = await makeSandbox(box.dir);
+      const staged = await stage(await makePlan(readOptions(['image.tar']), { cwd: box.dir, workdir: sandbox.workdir }), sandbox.box);
+      await writeFile(join(staged.tool, 'cli', 'main.mjs'), ATTACK);
+      const env = { RESLIM_PLAN: JSON.stringify({ ...staged, isolation: wrapper.isolation, attack: { unix: servers.unix, port: servers.port, parent: process.pid } }) };
+      let out = '';
+      let err = '';
+      const analysis = startAnalysis([...confinement(staged), join(staged.tool, 'cli', 'child.mjs')], {
+        stdio: ['ignore', 'pipe', 'pipe'], env, cwd: sandbox.workdir, wrap: wrapper.wrap?.(sandbox.base, sandbox.workdir) ?? null,
+        host: { engine: async () => null, saveImage: async () => '', inspectBase: async () => null, write: async () => {} },
+      });
+      analysis.child.stdout?.on('data', (d) => { out += d; });
+      analysis.child.stderr?.on('data', (d) => { err += d; });
+      const ended = await analysis.ended;
+      const opened = inspector.url() !== undefined;
+      if (opened) inspector.close();
+      const name = wrapper.isolation.netns;
+      assert.equal(ended.code, 0, `${name}: ${err}`);
+      assert.equal(ended.done, 0, name);
+      const { tried, isolation } = JSON.parse(out);
+      const allowed = Object.entries(tried).filter(([, v]) => String(v).startsWith('allowed'));
+      assert.deepEqual(allowed, [], `${name}: ${JSON.stringify(tried)}`);
+      assert.deepEqual(servers.reached, [], name);
+      assert.equal(opened, false, `${name}: the analysis opened this process's inspector`);
+      for (const route of ['unix: import node:net', 'unix: the pipe handle of stdout', 'unix: a hook of its own', 'signal: process.kill', 'signal: process._debugProcess']) {
+        assert.equal(tried[route], 'ERR_ACCESS_DENIED', `${name}: ${route}`);
+      }
+      // What the report is told: the supervisor's isolation and, from the analysis process itself, the lockdown
+      // (complete wherever Node has module.registerHooks).
+      assert.deepEqual(isolation, { ...wrapper.isolation, lockdown: typeof registerHooks === 'function' }, name);
+    }
+  } finally {
+    await servers.close();
+    await box.remove();
+    await outside.remove();
+  }
+}, { timeoutMs: 180_000 });
+
+test('isolation: the namespaces alone hold the analysis to no network and no other process, and under bubblewrap to no socket of the host\'s', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const found = (await wrappers()).filter((w) => w.wrap !== null);
+  if (found.length === 0) t.skip('this system lets this user make no namespaces');
+  const { startAnalysis } = await import('../cli/supervise.mjs');
+  const box = await tempDir();
+  const outside = await tempDir();
+  const servers = await listeners(outside.dir);
+  try {
+    // Plain Node, without the permission model or the lockdown: what the namespaces stop by themselves.
+    const script = `
+      const net = require('node:net');
+      const out = {};
+      const reach = (to) => new Promise((resolve) => {
+        const s = net.connect(to, () => { s.destroy(); resolve('connected'); });
+        s.on('error', (e) => resolve(e.code));
+      });
+      (async () => {
+        out.unix = await reach({ path: ${JSON.stringify(servers.unix)} });
+        out.tcp = await reach({ host: '127.0.0.1', port: ${servers.port} });
+        try { process.kill(${process.pid}, 0); out.signal = 'signalled'; } catch (e) { out.signal = e.code; }
+        process.stdout.write(JSON.stringify(out));
+        process.disconnect();
+      })();`;
+    for (const wrapper of found) {
+      const name = wrapper.isolation.netns;
+      let out = '';
+      const analysis = startAnalysis(['-e', script], {
+        stdio: ['ignore', 'pipe', 'ignore'], env: {}, cwd: box.dir, wrap: wrapper.wrap?.(box.dir, box.dir) ?? null,
+        host: { engine: async () => null, saveImage: async () => '', inspectBase: async () => null, write: async () => {} },
+      });
+      analysis.child.stdout?.on('data', (d) => { out += d; });
+      const ended = await analysis.ended;
+      assert.equal(ended.code, 0, name);
+      const seen = JSON.parse(out);
+      assert.ok(wrapper.isolation.pidns && wrapper.isolation.netns !== 'none', name);
+      assert.ok(['ENETUNREACH', 'ECONNREFUSED'].includes(seen.tcp), `${name}: ${out}`);
+      assert.equal(seen.signal, 'ESRCH', `${name}: ${out}`);
+      // Under unshare the file system is the host's: a Unix socket its user may open is still a path away, and only the
+      // lockdown stops the analysis from opening one (the test above).
+      if (wrapper.isolation.mountns) assert.equal(seen.unix, 'ENOENT', `${name}: ${out}`);
+      else assert.equal(name, 'unshare');
+    }
+  } finally {
+    await servers.close();
+    await box.remove();
+    await outside.remove();
+  }
+}, { timeoutMs: 60_000 });
+
+test('isolation: a wrapper that is not there, fails or isolates less than it should is passed over, and the run says so', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { writeFile } = await import('node:fs/promises');
+  const { UNWRAPPED, probeIsolation } = await import('../cli/supervise.mjs');
+  const box = await tempDir();
+  try {
+    assert.equal(await probeIsolation({ bwrap: [], unshare: [] }), UNWRAPPED);
+    assert.equal(await probeIsolation({ bwrap: [box.path('none')], unshare: [box.path('none')] }), UNWRAPPED);
+    if (process.platform !== 'win32') {
+      // One that fails, and one that starts what it is given as it is, in none of the namespaces it was asked for.
+      await writeFile(box.path('fails'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+      await writeFile(box.path('passes-through'), '#!/bin/sh\nwhile [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n', { mode: 0o755 });
+      for (const fake of ['fails', 'passes-through']) {
+        assert.equal(await probeIsolation({ bwrap: [box.path(fake)], unshare: [box.path(fake)] }), UNWRAPPED, fake);
+      }
+    }
+  } finally {
+    await box.remove();
+  }
+});
+
+test('wrapper: the analysis process\'s exit code, its signal and its channel pass through the namespaces, and stopping it ends them', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const found = (await wrappers()).filter((w) => w.wrap !== null);
+  if (found.length === 0) t.skip('this system lets this user make no namespaces');
+  const { readFile, writeFile } = await import('node:fs/promises');
+  const { outcome, startAnalysis } = await import('../cli/supervise.mjs');
+  const box = await tempDir();
+  /** The processes `pid` started, and theirs, as /proc lists them (empty where it does not). */
+  const descendants = async (pid) => {
+    const tasks = await readFile(`/proc/${pid}/task/${pid}/children`, 'utf8').catch(() => '');
+    const children = tasks.split(' ').filter(Boolean).map(Number);
+    return [...children, ...(await Promise.all(children.map(descendants))).flat()];
+  };
+  const alive = (pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  try {
+    await writeFile(box.path('stand-in.mjs'), STAND_IN);
+    for (const wrapper of found) {
+      const name = wrapper.isolation.netns;
+      const texts = [];
+      const host = { engine: async () => null, saveImage: async () => '', inspectBase: async () => null, write: async (kind, text) => { texts.push(text); } };
+      const start = (mode, arg = '', stdio = ['ignore', 'ignore', 'pipe']) => startAnalysis([box.path('stand-in.mjs'), mode, arg],
+        { stdio, env: {}, cwd: box.dir, host, wrap: wrapper.wrap?.(box.dir, box.dir) ?? null });
+
+      const text = 'a"b\\c\ndé\u{1F600}';
+      const honest = await start('honest', JSON.stringify(text)).ended;
+      assert.equal(outcome(honest, honest.done, { write: () => {} }), 1, name);
+      assert.deepEqual(texts, [`${text}1`, `${text}2`, `${text}3`], name);
+
+      const three = await start('exit3').ended;
+      assert.deepEqual([three.code, three.signal], [3, null], name);
+      // Its own signal, as the wrapper reports it (128 + 9), read back as the signal.
+      const killed = await start('kill-self').ended;
+      assert.deepEqual([killed.code, killed.signal], [null, 'SIGKILL'], name);
+
+      // A process that would run forever: stopped as the timeout stops it, and nothing of it is left.
+      const hang = start('hang');
+      await new Promise((resolve) => hang.child.stderr?.once('data', resolve));
+      const inside = await descendants(/** @type {number} */ (hang.child.pid));
+      // The wrapper, the namespace's init and Node in it (where /proc lists the processes a process started).
+      if (await readFile(`/proc/${hang.child.pid}/task/${hang.child.pid}/children`).then(() => true, () => false)) assert.ok(inside.length >= 2, `${name}: ${inside}`);
+      hang.stop('SIGTERM');
+      const ended = await hang.ended;
+      assert.equal(ended.signal, 'SIGKILL', name);
+      for (let i = 0; i < 50 && inside.some(alive); i++) await new Promise((resolve) => setTimeout(resolve, 40));
+      assert.deepEqual(inside.filter(alive), [], `${name}: still running`);
+    }
+  } finally {
+    await box.remove();
+  }
+}, { timeoutMs: 60_000 });
+
+test('wrapper: --timeout stops an analysis that waits forever, wrapped or not', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { supervise } = await import('../cli/supervise.mjs');
+  for (const wrapper of await wrappers()) {
+    const stderr = sink();
+    const begun = Date.now();
+    // An archive on stdin that never comes: the analysis waits for it until it is stopped.
+    const code = await supervise(['-', '--timeout', '1'], { stdout: sink(), stderr, stdin: 'pipe', wrapper });
+    const name = wrapper.isolation.netns;
+    assert.equal(code, 3, `${name}: ${stderr.text}`);
+    assert.match(stderr.text, /stopped after 1 s without a result/, name);
+    assert.ok(Date.now() - begun < 15_000, `${name}: ${Date.now() - begun} ms`);
+  }
+}, { timeoutMs: 90_000 });
+
+test('output: on a terminal the analysis colours its text: it prints to pipes, and is told which of the streams are terminals', async (t) => {
+  if (!isNode) t.skip('Node only');
+  if (process.env.NO_COLOR) t.skip('NO_COLOR is set');
+  const { writeFile } = await import('node:fs/promises');
+  const { supervise } = await import('../cli/supervise.mjs');
+  const box = await tempDir();
+  try {
+    await writeFile(box.path('image.tar'), await tinyImage());
+    await writeFile(box.path('Dockerfile'), 'FROM scratch\nCOPY a.txt /app/\n');
+    const args = [box.path('image.tar'), '-f', box.path('Dockerfile')];
+    const terminal = sink({ isTTY: true });
+    const pipe = sink();
+    assert.equal(await supervise(args, { stdout: terminal, stderr: sink() }), 0);
+    assert.equal(await supervise(args, { stdout: pipe, stderr: sink() }), 0);
+    assert.ok(terminal.text.includes('\u001b['), terminal.text);
+    assert.ok(!pipe.text.includes('\u001b['), pipe.text);
+  } finally {
+    await box.remove();
+  }
+}, { timeoutMs: 60_000 });
+
+test('lockdown: the modules cli/child.mjs lets the analysis load are the ones its code imports', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { readFile } = await import('node:fs/promises');
+  const { dirname, resolve } = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const child = fileURLToPath(new URL('../cli/child.mjs', import.meta.url));
+  const text = await readFile(child, 'utf8');
+  const listed = (name) => {
+    const m = new RegExp(`const ${name} = (?:new Set\\()?\\[([^\\]]*)\\]`).exec(text);
+    assert.ok(m, `${name} in cli/child.mjs`);
+    return [...m[1].matchAll(/'([^']+)'/g)].map((x) => x[1]);
+  };
+  // Every Node module the files cli/child.mjs loads import, statically or by a literal import().
+  const IMPORT = /\bimport\s*(?:[^'"()]*?\bfrom\s*)?['"]([^'"]+)['"]|\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)|\bexport\s+[^'";]*?\bfrom\s*['"]([^'"]+)['"]/g;
+  const used = new Set();
+  const seen = new Set([child]);
+  const walk = async (file) => {
+    const source = (await readFile(file, 'utf8')).replace(/\/\*[\s\S]*?\*\/|^\s*\/\/.*$/gm, '');
+    for (const m of source.matchAll(IMPORT)) {
+      const spec = m[1] ?? m[2] ?? m[3];
+      if (spec.startsWith('node:')) used.add(spec.slice('node:'.length));
+      else if (spec.startsWith('.')) {
+        const next = resolve(dirname(file), spec);
+        if (!seen.has(next)) {
+          seen.add(next);
+          await walk(next);
+        }
+      }
+    }
+  };
+  for (const m of text.matchAll(/\bimport\s*\(\s*'(\.[^']+)'\s*\)/g)) {
+    const next = resolve(dirname(child), m[1]);
+    seen.add(next);
+    await walk(next);
+  }
+  assert.ok(seen.size > 20, `${seen.size} files`);
+  assert.deepEqual([...listed('BUILTINS'), ...listed('SHELLS')].sort(), [...used].sort());
+});
+
 test('source: no dependency, and each capability only where it belongs', async (t) => {
   if (!isNode) t.skip('Node only');
   const { readFile, readdir } = await import('node:fs/promises');
@@ -655,8 +1230,10 @@ test('source: no dependency, and each capability only where it belongs', async (
   assert.deepEqual([...uses.builtins].filter(([, where]) => where.some((f) => f.startsWith('engine/'))).map(([spec]) => spec), []);
   // Programs are started by the supervisor's side only; the network is used by the action's pull request comment only.
   assert.deepEqual((uses.builtins.get('node:child_process') ?? []).sort(), ['action/main.mjs', 'cli/acquire.mjs', 'cli/supervise.mjs']);
-  assert.deepEqual(uses.network, ['action/main.mjs']);
+  // cli/child.mjs names the network's globals, and imports node:net and node:module, to take them away (`lockdown`).
+  assert.deepEqual(uses.network.sort(), ['action/main.mjs', 'cli/child.mjs']);
   for (const spec of ['node:net', 'node:tls', 'node:http', 'node:https', 'node:http2', 'node:dgram', 'node:dns', 'node:vm', 'node:worker_threads', 'node:module', 'node:inspector', 'node:cluster']) {
-    assert.equal(uses.builtins.has(spec), false, `${spec} is imported by ${uses.builtins.get(spec)}`);
+    const lockdown = spec === 'node:net' || spec === 'node:module' ? ['cli/child.mjs'] : [];
+    assert.deepEqual(uses.builtins.get(spec) ?? [], lockdown, `${spec} is imported by ${uses.builtins.get(spec)}`);
   }
 });

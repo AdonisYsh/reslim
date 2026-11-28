@@ -4,8 +4,11 @@
 // The analysis process (cli/child.mjs) has no permission for either. It asks
 // the supervisor over the process channel, and the supervisor answers from its
 // own plan: the engine, the image and every output path come from the command
-// line, never from the request. A request can name a base image to inspect
-// (the Dockerfile's FROM); it is checked against the reference grammar here.
+// line, never from the request. A request can name a base image to inspect,
+// and only one the run itself would ask for: the --base image, or without one an
+// image a FROM of the Dockerfile names, as the supervisor reads the Dockerfile
+// itself (`baseCandidates`). The answer holds only the fields of the inspect the
+// analysis reads (`baseInspectFields`), never the image's Env, Labels or Cmd.
 //
 // What the analysis asks to write is held to what it could be if the analysis
 // had not been subverted by the image or Dockerfile it reads: no output over its
@@ -44,6 +47,8 @@ const asRead = (text) => (text.startsWith('\ufeff') ? text.slice(1) : text).repl
 export function localHost(plan) {
   const o = plan.options;
   let engine;
+  /** @type {Promise<Set<string>>|undefined} */
+  let bases;
   const host = {
     async engine() {
       if (engine === undefined) {
@@ -59,10 +64,16 @@ export function localHost(plan) {
       return tarPath;
     },
     async inspectBase(ref, platform = null) {
-      if (!isImageReference(ref)) return null;
+      bases ??= baseCandidates(plan);
+      if (!(await bases).has(baseKey(ref, platform ?? null))) {
+        throw new Error(isImageReference(ref)
+          ? `refused to inspect ${ref}: it is neither the --base image nor an image a FROM of the Dockerfile names${platform == null ? '' : ' with that platform'}`
+          : 'refused to inspect a base image: not an image reference');
+      }
       // Only the supervisor's own plan says the ref was given with --base; the child's request carries just the ref.
       const explicit = plan.baseRef != null && ref === plan.baseRef;
-      return inspectBase(await host.engine(), ref, { pull: Boolean(o['pull-base']), platform, explicit });
+      const found = await inspectBase(await host.engine(), ref, { pull: Boolean(o['pull-base']), platform, explicit });
+      return found === null || found.inspect === null ? found : { ...found, inspect: baseInspectFields(found.inspect) };
     },
     async write(kind, text) {
       if (typeof text !== 'string') throw new TypeError('text expected');
@@ -96,6 +107,67 @@ export function localHost(plan) {
     },
   };
   return host;
+}
+
+const baseKey = (ref, platform) => JSON.stringify([ref, platform]);
+
+/**
+ * The base images the run may inspect, as `baseKey(ref, platform)`: what cli/main.mjs asks for
+ * and nothing else. With --base naming an image, that image (no platform); with --base naming a
+ * file, none; otherwise each image a FROM of the Dockerfile names (main asks for the one the
+ * final stage starts from), with that FROM's --platform when it is literal, as main passes it.
+ * The supervisor reads and parses the Dockerfile itself, as the analysis reads it; a FROM whose
+ * reference keeps an ARG without a default is not a reference, so main asks for none, and the
+ * report has no base boundary (BASE_BOUNDARY_UNKNOWN).
+ * @returns {Promise<Set<string>>}
+ */
+export async function baseCandidates(plan) {
+  const bases = new Set();
+  if (plan.baseFile != null) return bases;
+  if (plan.baseRef != null) return bases.add(baseKey(plan.baseRef, null));
+  if (!plan.dockerfile) return bases;
+  const text = asRead(await readTextFile(plan.dockerfile.path, 'Dockerfile', SOURCE_LIMIT));
+  for (const { from } of parseDockerfile(text).stages) {
+    if (from.stageRef != null || !from.raw || from.raw === 'scratch' || !isImageReference(from.raw)) continue;
+    bases.add(baseKey(from.raw, from.platform && !/[$]/.test(from.platform) ? from.platform : null));
+  }
+  return bases;
+}
+
+const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+const strings = (a) => a.map((s) => (typeof s === 'string' ? s : null));
+
+/**
+ * `docker image inspect` output cut to what engine/base-inspect.js reads: `.Id`, `.RepoTags`,
+ * `.RootFS.Type`, `.RootFS.Layers` and `.Config.Shell`. The rest (Config.Env, Labels, Cmd, …)
+ * often holds build secrets and never reaches the analysis. What parseBaseInspect makes of the
+ * result is what it makes of the whole inspect: a value it refuses stays one it refuses.
+ * @param {string} text
+ * @returns {string}
+ */
+export function baseInspectFields(text) {
+  let raw;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    return '';
+  }
+  const keep = (o) => {
+    if (!isObject(o)) return null;
+    const out = {};
+    if (typeof o.Id === 'string') out.Id = o.Id;
+    if (Array.isArray(o.RepoTags)) out.RepoTags = o.RepoTags.filter((t) => typeof t === 'string');
+    if (isObject(o.RootFS)) {
+      const t = o.RootFS.Type;
+      out.RootFS = {
+        ...(t === undefined ? {} : { Type: typeof t === 'object' ? null : t }),
+        ...(o.RootFS.Layers === undefined ? {} : { Layers: Array.isArray(o.RootFS.Layers) ? strings(o.RootFS.Layers) : null }),
+      };
+    }
+    if (isObject(o.Config) && Array.isArray(o.Config.Shell)) out.Config = { Shell: strings(o.Config.Shell) };
+    return out;
+  };
+  return JSON.stringify(Array.isArray(raw) ? raw.map(keep) : keep(raw));
 }
 
 const OPS = {
@@ -133,17 +205,73 @@ const withoutInserted = (text) => {
 
 // The commands a fix may add at the end of a RUN: removing a cache or an archive, stripping
 // binaries, purging packages. Every path is an absolute, literal path: no expansion, no quoting
-// beyond single quotes, so nothing in it can be a command.
-const PATH = String.raw`(?:/[\w@%+=:,./*-]*|'/[^']*')(?:[\w@%+=:,./*-]|'[^']*'|\\')*`;
+// beyond single quotes, so nothing in it can be a command (`literalPaths`).
+const PATHS = String.raw`((?:[ \t]+(?:[\w@%+=:,./*-]|'[^']*'|\\')+)+)`;
 const CLEANUPS = [
-  String.raw`apt-get[ \t]+clean`,
-  String.raw`rm[ \t]+-r?f(?:[ \t]+${PATH})+`,
-  String.raw`strip(?:[ \t]+${PATH})+`,
-  String.raw`find[ \t]+${PATH}[ \t]+-name[ \t]+__pycache__[ \t]+-type[ \t]+d[ \t]+-prune[ \t]+-exec[ \t]+rm[ \t]+-rf[ \t]+\{\}[ \t]+\+`,
-  String.raw`apt-get[ \t]+purge[ \t]+-y[ \t]+--auto-remove(?:[ \t]+[a-z0-9][a-z0-9+.:~-]*)+`,
-].map((s) => new RegExp(`^${s}$`));
+  [String.raw`apt-get[ \t]+clean`, null],
+  [String.raw`rm[ \t]+-r?f${PATHS}`, { glob: true }],
+  [String.raw`strip${PATHS}`, {}],
+  [String.raw`find${PATHS}[ \t]+-name[ \t]+__pycache__[ \t]+-type[ \t]+d[ \t]+-prune[ \t]+-exec[ \t]+rm[ \t]+-rf[ \t]+\{\}[ \t]+\+`, { one: true, depth: 2 }],
+  [String.raw`apt-get[ \t]+purge[ \t]+-y[ \t]+--auto-remove(?:[ \t]+[a-z0-9][a-z0-9+.:~-]*)+`, null],
+].map(([s, paths]) => [new RegExp(`^${s}$`), paths]);
+
+// The directories whose content a cleanup removes with a glob, `rm -rf <dir>/*` (engine/rules.js:
+// cleanApt, cleanApk, cleanRpm with the rpm-cache paths of engine/junk.js, and DOC_ROOTS for
+// removeDocs). Any other unquoted `*` is refused. A new one there must be added here as well.
+export const CLEANUP_GLOB_DIRS = Object.freeze([
+  'var/lib/apt/lists', 'etc/apk/cache', 'var/cache/apk',
+  'var/cache/dnf', 'var/cache/yum', 'var/cache/libdnf5', 'var/cache/zypp', 'var/cache/PackageKit',
+  'usr/local/share/locale', 'usr/local/share/doc', 'usr/local/share/info', 'usr/local/share/man',
+  'usr/share/doc-base', 'usr/share/gtk-doc', 'usr/share/lintian', 'usr/share/locale', 'usr/share/help', 'usr/share/info',
+  'usr/share/i18n', 'usr/share/doc', 'usr/share/man', 'usr/local/man',
+]);
+
+/**
+ * True when `text` (the words after the command) is one or more absolute literal paths, each with
+ * at least `depth` names after the `/` and no `.`, `..` or empty name: `/` alone, `//` or `/x/..`
+ * is not one. An unquoted `*` is allowed (`glob`) only as `<dir>/*` for a dir of CLEANUP_GLOB_DIRS;
+ * `?` and `[` never stand unquoted (PATHS has no room for them), and inside single quotes nothing
+ * is a pattern. `one`: exactly one path.
+ */
+function literalPaths(text, { glob = false, one = false, depth = 1 } = {}) {
+  const ws = text.match(/(?:[\w@%+=:,./*-]|'[^']*'|\\')+/g) ?? [];
+  if (ws.length === 0 || (one && ws.length > 1)) return false;
+  return ws.every((w) => {
+    let path = '';
+    const stars = [];
+    for (const [piece] of w.matchAll(/'[^']*'|\\'|[^'\\]+/g)) {
+      if (piece === "\\'") path += "'";
+      else if (piece.startsWith("'")) path += piece.slice(1, -1);
+      else {
+        for (let k = piece.indexOf('*'); k >= 0; k = piece.indexOf('*', k + 1)) stars.push(path.length + k);
+        path += piece;
+      }
+    }
+    if (!path.startsWith('/')) return false;
+    const names = path.slice(1).split('/');
+    if (names.some((n) => n === '' || n === '.' || n === '..')) return false;
+    if (stars.length === 0) return names.length >= depth;
+    return glob && stars.length === 1 && stars[0] === path.length - 1 && names[names.length - 1] === '*'
+      && CLEANUP_GLOB_DIRS.includes(names.slice(0, -1).join('/'));
+  });
+}
+
+/** True when `text` is a command a fix may add at the end of a RUN. */
+const isCleanup = (text) => CLEANUPS.some(([re, paths]) => {
+  const m = re.exec(text);
+  return m !== null && (paths === null || literalPaths(m[1], paths));
+});
+
+// The caches the cache-mount fix mounts (engine/rules.js cacheMount, cacheRoots, CACHE_MARKERS):
+// a directory whose path ends in one of these, or one directory right under /tmp or /var/tmp.
+// A new marker there must be added here as well.
+export const CACHE_MARKERS = Object.freeze(['go/pkg/mod/cache/download', '.local/share/pnpm/store', '.gradle/wrapper/dists', '.cache/go-build',
+  '.cache/composer', '.cache/pypoetry', '.cargo/registry', '.composer/cache', '.gradle/caches', '.m2/repository',
+  '.cache/ccache', '.cache/yarn', '.cache/pnpm', '.cache/pipx', '.yarn/cache', '.pnpm-store', '.cache/pip', '.cache/uv',
+  '.cargo/git', '.ccache', '.npm']);
 // A cache mount a fix may add to a RUN. No comma: nothing else (`from=`, `source=`, `id=`) comes with it.
-const CACHE_MOUNT = /^type=cache,target=\/[\w@+.\/-]+$/;
+const CACHE_TARGET = new RegExp(String.raw`^type=cache,target=/(?:(?:[\w.-]+/)*(?:${CACHE_MARKERS.map((m) => m.replace(/\./g, '\\.')).join('|')})|(?:var/)?tmp/[\w.-]+)$`);
+const isCacheMount = (m) => CACHE_TARGET.test(m) && !m.slice(m.indexOf('=/') + 2).split('/').some((n) => n === '.' || n === '..');
 // The options a fix drops from a recursive chown or chmod it reduces to the COPY's targets.
 const CHOWN_OPTION = /^(?:-[Rfhvc]+|--recursive)$/;
 const ARCHIVE = /\.(?:tar|t?gz|tbz2?|bz2|t?xz|zst|tzst|lz4|lzma|zip)$/i;
@@ -291,7 +419,7 @@ function runOf(O, j, n) {
           seen.set(key, more);
           return more;
         }
-        if (nc[q].joiner !== '&&' || !CLEANUPS.some((re) => re.test(nc[q].text))) break;
+        if (nc[q].joiner !== '&&' || !isCleanup(nc[q].text)) break;
         q++;
       }
     }
@@ -304,7 +432,7 @@ function runOf(O, j, n) {
     : members.some((m) => otherFlags(m) !== '[]') || otherFlags(n) !== '[]') return null;
   const had = new Set(members.flatMap(mounts));
   const has = new Set(mounts(n));
-  if ([...had].some((m) => !has.has(m)) || [...has].some((m) => !had.has(m) && !CACHE_MOUNT.test(m))) return null;
+  if ([...had].some((m) => !has.has(m)) || [...has].some((m) => !had.has(m) && !isCacheMount(m))) return null;
   return end;
 }
 

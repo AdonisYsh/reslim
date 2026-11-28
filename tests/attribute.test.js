@@ -317,23 +317,46 @@ test('packages: npm packages are directories; dev comes from the lockfiles, the 
   ]);
 });
 
-test('packages: 40k npm packages are listed in linear time, duplicate paths keep the first entry', () => {
-  const N = 40000;
+// Builds an index of n npm packages (a package.json and an index.js each), plus one duplicate path.
+const npmIndex = (n) => {
   const files = [];
-  for (let i = 0; i < N; i++) files.push([0, `app/node_modules/pkg${i}/package.json`, 'file', 1]);
-  for (let i = 0; i < N; i++) files.push([1, `app/node_modules/pkg${i}/index.js`, 'file', 1]);
+  for (let i = 0; i < n; i++) files.push([0, `app/node_modules/pkg${i}/package.json`, 'file', 1]);
+  for (let i = 0; i < n; i++) files.push([1, `app/node_modules/pkg${i}/index.js`, 'file', 1]);
   files.push([1, 'app/node_modules/pkg0/package.json', 'file', 1]); // duplicate path, later layer
   const index = buildIndex({ layers: 2, files });
-  const fs = resolveFs(index);
-  const t0 = Date.now();
+  return { files, index, fs: resolveFs(index) };
+};
+
+test('packages: npm packages are listed in linear time, duplicate paths keep the first entry', () => {
+  // An absolute wall-clock bound flakes under load, so compare 4N against N (linear is ~4x, quadratic ~16x).
+  // CPU time rather than wall time keeps other processes on the machine out of the measurement.
+  const N = 10000;
+  const small = npmIndex(N);
+  const large = npmIndex(4 * N);
+  const timeOf = ({ index, fs }) => {
+    const c0 = process.cpuUsage();
+    parsePackages(index, fs);
+    const c = process.cpuUsage(c0);
+    return (c.user + c.system) / 1000;
+  };
+  timeOf(small); // warm-up
+  let tSmall = Infinity;
+  let tLarge = Infinity;
+  for (let rep = 0; rep < 3; rep++) { // minimum of three, interleaved, to cut noise
+    tSmall = Math.min(tSmall, timeOf(small));
+    tLarge = Math.min(tLarge, timeOf(large));
+  }
+  const ratio = tLarge / Math.max(tSmall, 1);
+  assert.ok(ratio < 8, `4x the packages took ${ratio.toFixed(1)}x as long (${tSmall.toFixed(0)} ms -> ${tLarge.toFixed(0)} ms)`);
+  assert.ok(tLarge < 30000, `${4 * N} npm packages took ${tLarge.toFixed(0)} ms`); // hang guard
+
+  const { files, index, fs } = large;
   const inv = parsePackages(index, fs);
-  const ms = Date.now() - t0;
   const npm = inv.packages.filter((p) => p.manager === 'npm');
-  assert.equal(npm.length, N);
+  assert.equal(npm.length, 4 * N);
   const byId = new Map(npm.map((p) => [p.id, p]));
   assert.deepEqual(byId.get('npm:pkg1@app').allFiles.map((f) => files[f][1]).sort(), ['app/node_modules/pkg1/index.js', 'app/node_modules/pkg1/package.json']);
   assert.equal(byId.get('npm:pkg0@app').firstLayer, 0);
-  assert.ok(ms < 2000, `40k npm packages took ${ms} ms`);
 });
 
 // ---- real fixtures

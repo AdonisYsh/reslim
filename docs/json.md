@@ -76,6 +76,11 @@ always present and holds `null` when the value is unknown or does not apply.
 | `hashingRan` | boolean | File contents were hashed (off with `--no-hash`). Without hashes some waste is `unproven`. |
 | `engineVersion` | string | Version of the analysis engine. |
 | `dockerfilePath` | string or null | The Dockerfile as named in annotations, relative to the working directory. |
+| `isolation` | object or null | What kept the analysis process from the rest of the system, as the four fields below. Null when the analysis ran without the supervisor. |
+| `isolation.netns` | `"bwrap"`, `"unshare"` or `"none"` | The wrapper that gave the analysis its own network namespace. `bwrap` also hides the host's Unix sockets; `unshare` does not; `none` means no namespace. |
+| `isolation.pidns` | boolean | The analysis has its own process namespace, so no process outside it can be signalled. |
+| `isolation.mountns` | boolean | The analysis has its own file system view, so no host Unix socket (the container engine's) is reachable. |
+| `isolation.lockdown` | boolean | The in-process lockdown is in place: network, signals and native bindings removed. False before Node 22.15. |
 
 ## `totals`
 

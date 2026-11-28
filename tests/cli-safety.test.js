@@ -411,10 +411,20 @@ test('cli: --pull-base does not pull from a local or private registry a Dockerfi
     '10.0.0.5:5000/x:1': '10.0.0.5:5000', '10.0.0.5/x': '10.0.0.5', 'localhost/x': 'localhost', 'localhost:5000/x': 'localhost:5000',
     '[::1]:5000/x': '[::1]:5000', 'registry:5000/x': 'registry:5000', 'Registry/x': 'Registry', '127.1/x': '127.1', '0x7f.1/x': '0x7f.1',
     'reg.localhost/x': 'reg.localhost', 'nas.local:5000/x': 'nas.local:5000', 'localhost./x': 'localhost.',
+    // Public names that resolve to a private address: wildcard DNS, loopback aliases, an address spelled in the name.
+    '127.0.0.1.nip.io/app': '127.0.0.1.nip.io', '10.0.0.5.sslip.io/x': '10.0.0.5.sslip.io',
+    '169.254.169.254.nip.io/x': '169.254.169.254.nip.io', '10-0-0-5.sslip.io/x': '10-0-0-5.sslip.io',
+    '0a000005.nip.io/x': '0a000005.nip.io', '--1.sslip.io/x': '--1.sslip.io', 'fe80--1.sslip.io:5000/x': 'fe80--1.sslip.io:5000',
+    'localtest.me/x': 'localtest.me', 'app.lvh.me/x': 'app.lvh.me', 'x.vcap.me/x': 'x.vcap.me', 'a.traefik.me/x': 'a.traefik.me',
+    'LocalTest.ME/x': 'LocalTest.ME', 'nip.io/x': 'nip.io', 'ip-10-0-0-5.ec2.internal/x': 'ip-10-0-0-5.ec2.internal',
+    'reg.10.0.0.5.example.com/x': 'reg.10.0.0.5.example.com', 'reg-192-168-1-9.example.com:5000/x': 'reg-192-168-1-9.example.com:5000',
   };
   for (const [ref, registry] of Object.entries(local)) assert.equal(localRegistry(ref), registry, ref);
   // Docker reads a first component without `.` or `:` as a Docker Hub namespace, not a host.
-  for (const ref of ['alpine', 'alpine:3', 'registry/x', 'library/alpine', 'docker.io/library/alpine:3', 'ghcr.io/o/x', 'registry.example:5000/a/b', 'localhost:5000']) {
+  for (const ref of ['alpine', 'alpine:3', 'registry/x', 'library/alpine', 'docker.io/library/alpine:3', 'ghcr.io/o/x', 'registry.example:5000/a/b', 'localhost:5000',
+    // An AWS account id is twelve digits, not an address; octets above 255, three octets and lookalike suffixes are not either.
+    '123456789012.dkr.ecr.us-east-1.amazonaws.com/x', 'registry.gitlab.com/x', 'quay.io/x', 'us-docker.pkg.dev/p/r/x',
+    'xn--80ak6aa92e.example/x', 'reg.300.0.0.5.example.com/x', 'reg.1.2.3.example.com/x', 'notnip.io/x', 'mynip.io/x', 'reg.example.com/x']) {
     assert.equal(localRegistry(ref), null, ref);
   }
 
@@ -506,7 +516,7 @@ test('cli: the supervised command ends on time and never exits 1 for a failure o
     assert.match(crashed.err, /internal error/);
     // So is code it cannot load (here: it may read cli/child.mjs and nothing else), which Node itself would end with 1.
     const { fileURLToPath } = await import('node:url');
-    const permission = process.allowedNodeEnvironmentFlags.has('--permission') ? '--permission' : '--experimental-permission';
+    const permission = '--permission';
     const unloadable = await spawnNode('cli/child.mjs', [], {
       ipc: true,
       env: {

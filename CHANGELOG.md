@@ -21,8 +21,33 @@ covered and may change in any release.
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-11-28
+
 ### Added
 
+- Layer-by-layer measurement of a container image: which bytes are hidden
+  in layers that a later layer deletes or rewrites, and how much of the image
+  is the base image and how much is the project's own layers.
+- Recommendations with a level of safe, review or structural. Safe rewrites
+  are measured in the layer tars and can be applied to the Dockerfile with
+  `--fix`; every rewrite is re-parsed and checked before it is written.
+- Rules for package-manager indexes and caches (apt, apk, dnf/yum/zypper,
+  pip, uv, poetry, npm, yarn, pnpm, Go, Cargo, Maven, Gradle, Composer,
+  ccache), `.git` in the image, archives left beside what was unpacked from
+  them, recommended packages, documentation, unstripped binaries, development
+  dependencies, Python bytecode, and compilers or a JDK in a run-time image.
+- Input from an image reference (through docker or podman), a `docker save`
+  archive, or stdin.
+- Checks with `--max-size`, `--max-compressed-size`, `--max-savings` and
+  `--baseline` with `--max-growth`, and `--ignore` for individual findings.
+- Output as text, Markdown, JSON, SARIF and GitHub annotations.
+- A GitHub Action with a job summary, Dockerfile annotations, pull request
+  comments and outputs for the size, savings, report and exit code.
+- A container image, and a command line that runs on Node 22.15 or newer with no
+  dependencies.
+- A two-process design: the analysis runs under Node's permission model on
+  private copies of the tool and its inputs, and the container engine is
+  called only by the supervisor.
 - A JSON Schema for the report (`schemas/report.v1.schema.json`) and a field
   reference (`docs/json.md`). The four legacy `headline` fields are marked
   deprecated.
@@ -37,6 +62,25 @@ covered and may change in any release.
 
 ### Security
 
+- The analysis process is locked down before it reads any input: only the
+  built-in modules it needs can load, and sockets, `fetch`, process signals
+  and native bindings are gone. On Linux it also runs in its own namespaces
+  when the system allows it: bubblewrap (own network, processes and file
+  system, so no host socket such as Docker's is reachable), else `unshare`
+  (network and processes). The report says what applied in `meta.isolation`.
+- The supervisor ignores SIGUSR1, so the analysis cannot open the
+  supervisor's debugger and run code outside the sandbox.
+- `node:sqlite`, V8 flags changed at run time and diagnostic files no longer
+  get past the permission model; the analysis's own output cannot issue
+  workflow commands; a disk guard stops an analysis that fills the disk.
+- The supervisor inspects only the base images the Dockerfile or `--base`
+  names, and passes on only the fields the analysis reads.
+- A `--fix` may add cache mounts and cleanups only of the kinds reslim's
+  rules make.
+- `--pull-base` also refuses wildcard-DNS names (`*.nip.io`, `*.sslip.io`,
+  and others) and names with an IP address in them.
+- Node 22.15 or newer is required: older permission models let the analysis
+  create links past its grants.
 - The analysis process no longer reads the input files or the tool's code
   where they are. Node's permission model checks a path as it is written
   while the system follows the links on the way, so a link in the working
@@ -64,6 +108,12 @@ covered and may change in any release.
 
 ### Fixed
 
+- `--max-savings` fails, instead of passing, when the Dockerfile does not
+  match the image (or none was given, or it was edited after the build) and
+  the image hides bytes a rule could act on; the headline says the saving
+  could not be checked.
+- An output path in a directory that does not exist or cannot be written is
+  an input error (exit 2) before the analysis runs, not exit 3 after it.
 - A failed check now exits 1 even when the reader closes the pipe early
   (`| head`); it used to exit 0. A closed stderr, on either process, no
   longer changes the exit code either.
@@ -92,31 +142,3 @@ covered and may change in any release.
 - A multi-member gzip apt log is handled the same on Node 22 and 24.
 - Apt-log warnings carried no code.
 - On Windows, the Dockerfile path in SARIF and annotations uses `/`.
-
-## [0.1.0] - 2026-11-28
-
-### Added
-
-- Layer-by-layer measurement of a container image: which bytes are hidden
-  in layers that a later layer deletes or rewrites, and how much of the image
-  is the base image and how much is the project's own layers.
-- Recommendations with a level of safe, review or structural. Safe rewrites
-  are measured in the layer tars and can be applied to the Dockerfile with
-  `--fix`; every rewrite is re-parsed and checked before it is written.
-- Rules for package-manager indexes and caches (apt, apk, dnf/yum/zypper,
-  pip, uv, poetry, npm, yarn, pnpm, Go, Cargo, Maven, Gradle, Composer,
-  ccache), `.git` in the image, archives left beside what was unpacked from
-  them, recommended packages, documentation, unstripped binaries, development
-  dependencies, Python bytecode, and compilers or a JDK in a run-time image.
-- Input from an image reference (through docker or podman), a `docker save`
-  archive, or stdin.
-- Checks with `--max-size`, `--max-compressed-size`, `--max-savings` and
-  `--baseline` with `--max-growth`, and `--ignore` for individual findings.
-- Output as text, Markdown, JSON, SARIF and GitHub annotations.
-- A GitHub Action with a job summary, Dockerfile annotations, pull request
-  comments and outputs for the size, savings, report and exit code.
-- A container image, and a command line that runs on Node 22 or newer with no
-  dependencies.
-- A two-process design: the analysis runs under Node's permission model and
-  reads only the named inputs, and the container engine is called only by the
-  supervisor.

@@ -161,7 +161,17 @@
         "baseInspectProvided": { "type": "boolean", "description": "A base image inspect was available (--base, or fetched from the local engine)." },
         "hashingRan": { "type": "boolean", "description": "Whether file contents were hashed (off with --no-hash); without hashes some waste is 'unproven'." },
         "engineVersion": { "type": "string", "description": "Version of the analysis engine." },
-        "dockerfilePath": { "$ref": "#/$defs/nullableString", "description": "The Dockerfile as named in annotations, relative to the working directory; null without one." }
+        "dockerfilePath": { "$ref": "#/$defs/nullableString", "description": "The Dockerfile as named in annotations, relative to the working directory; null without one." },
+        "isolation": {
+          "type": ["object", "null"],
+          "description": "What kept the analysis process from the rest of the system besides Node's permission model; null when the analysis ran unsupervised.",
+          "properties": {
+            "netns": { "enum": ["bwrap", "unshare", "none"], "description": "The wrapper that gave the analysis its own namespaces, or none." },
+            "pidns": { "type": "boolean", "description": "Own process namespace: no other process can be signalled." },
+            "mountns": { "type": "boolean", "description": "Own filesystem view: no Unix socket of the host (the container engine's) reachable." },
+            "lockdown": { "type": "boolean", "description": "In-process removal of network, signal and module routes (false before Node 22.15)." }
+          }
+        }
       }
     },
     "sizeBucket": {

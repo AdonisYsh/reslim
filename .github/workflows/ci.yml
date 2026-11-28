@@ -2,7 +2,8 @@ name: ci
 
 on:
   push:
-    branches: [main]
+    # hardening: the long-running branch that main is merged from.
+    branches: [main, hardening]
   pull_request:
   # release.yml calls this on every version tag, so what is published has passed
   # the same tests and scanners as a pull request, on the tagged commit.

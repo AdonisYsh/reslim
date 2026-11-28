@@ -79,6 +79,16 @@ export function registerLayerDecompressor(name, factory) {
   DECOMPRESSORS.set(name, factory);
 }
 
+/** Removes a registered decompressor (gzip stays); for tests that must not depend on what else registered one. */
+export function unregisterLayerDecompressor(name) {
+  if (name !== 'gzip') DECOMPRESSORS.delete(name);
+}
+
+/** The decompressor registered for `name`, or undefined; tests save it to restore it afterwards. */
+export function layerDecompressor(name) {
+  return DECOMPRESSORS.get(name);
+}
+
 export const DEFAULT_READER_OPTIONS = Object.freeze({
   captureFileLimit: 16 * MiB,
   captureTotalLimit: 64 * MiB,
@@ -312,8 +322,13 @@ async function listOuterTar(source) {
   return entries;
 }
 
+// A plain header is 512 bytes; the window grows (x16) only for a PAX or GNU long-name record
+// that does not fit. The source reads the whole window it is asked for, so a large starting
+// window costs that much per member.
+const HEADER_WINDOW = 1024;
+
 async function headerAt(source, offset) {
-  let window = 64 * 1024;
+  let window = HEADER_WINDOW;
   for (;;) {
     const end = Math.min(source.size, offset + window);
     const tar = readTar(source.open(offset, end));

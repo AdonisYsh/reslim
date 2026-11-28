@@ -31,6 +31,36 @@ covered and may change in any release.
 - Releases run the whole of CI first, create a GitHub Release from this
   file, and move the image's `latest` tag only for the highest version.
 - CONTRIBUTING.md, a pull request template and a bug report form.
+- An `engine` input for the Action.
+- `BASE_PULL_REFUSED` and `BASE_PULL_FAILED` warnings when `--pull-base`
+  did not pull the base image.
+
+### Security
+
+- The analysis process no longer reads the input files or the tool's code
+  where they are. Node's permission model checks a path as it is written
+  while the system follows the links on the way, so a link in the working
+  directory, or a granted path rebuilt with a link in it, let a compromised
+  analysis read and write anything the runner could. The supervisor now
+  copies what the analysis reads into a temporary directory with a random
+  name and no links, and grants only that.
+- The supervisor reads the analysis process's channel itself, with a size
+  limit per message, a limit on nesting and on the number of messages, and
+  one request at a time (Linux and macOS).
+- The supervisor writes a `--fix` only when it is a change reslim's own
+  rules make (cleanups, flags, merges, cache mounts), and caps the size of
+  every file it writes for the analysis.
+- The Action strips its token and every `INPUT_*` variable before starting
+  the command; container engines get an allowlisted environment only.
+- `--pull-base` does not pull from an IP address, localhost, a name without
+  a dot or a `.local`/`.internal` name taken from a Dockerfile's FROM line;
+  name such a base with `--base`.
+- Regular expressions that took quadratic or exponential time on hostile
+  input (globs, Dockerfile directives and variables, secret scrubbing,
+  workflow-command guarding, dpkg relations) are now linear.
+- The Action's pull request comment is replaced only when it is its own (by
+  author and a per-step key). This repository's own CI posts it from a
+  separate workflow that runs no pull request code, and not for forks.
 
 ### Fixed
 
@@ -52,6 +82,16 @@ covered and may change in any release.
   file named `-`; text output shows the rule name `--ignore` takes; `--help`
   lists nerdctl, the `./name` rule and exit codes 130 and 143.
 - An unusable TMPDIR is one line of error and exit 3, not a stack trace.
+- A truncated zstd layer is rejected like a truncated gzip one, and a zstd
+  layer of several frames is read whole (Node 22 and early Node 24 stopped
+  after the first frame).
+- Reading a `docker save` archive's headers no longer reads about 128 times
+  the archive's size.
+- `--fix` writes nothing when the `.dockerignore` it extends cannot be read.
+- The job summary stays under GitHub's size limit.
+- A multi-member gzip apt log is handled the same on Node 22 and 24.
+- Apt-log warnings carried no code.
+- On Windows, the Dockerfile path in SARIF and annotations uses `/`.
 
 ## [0.1.0] - 2026-11-28
 

@@ -51,7 +51,7 @@ export function scrubSecrets(text) {
   return text
     .replace(/\b([a-z][a-z0-9+.-]{1,20}:\/\/)[^\s/@:'"]*:[^\s/@'"]+@/gi, '$1***@')
     .replace(/\b(Bearer|Basic|token)(\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1$2***')
-    .replace(/(^|[\s;&|("'])([^\s=;&|"']+)=("[^"]*"|'[^']*'|[^\s;&|)"']+)/g,
+    .replace(/(^|[\s;&|("'])([^\s=;&|("']+)=("[^"]*"|'[^']*'|[^\s;&|)"']+)/g,
       (all, lead, key) => (SECRET_KEY.test(key) ? `${lead}${key}=***` : all))
     .replace(/(--?(?:pass(?:word|wd)?|token|secret|api-?key|access-?key|auth)(?:=|\s+))("[^"]*"|'[^']*'|[^\s;&|)]+)/gi, '$1***')
     .replace(TOKEN_SHAPES, '***');

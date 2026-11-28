@@ -22,7 +22,7 @@ function tar(fn) {
 }
 
 /** Base layer, an apt RUN that leaves its lists, a COPY, and a chown -R that re-stores the copy. */
-async function wastefulImage() {
+async function wastefulImage({ git = false } = {}) {
   const lists = 'L'.repeat(5000);
   const data = 'd'.repeat(3000);
   const own = { uid: 1000, gid: 1000 };
@@ -33,7 +33,10 @@ async function wastefulImage() {
       tar((b) => b.dir('var/').dir('var/lib/').dir('var/lib/apt/').dir('var/lib/apt/lists/')
         .file('var/lib/apt/lists/deb.debian.org_dists_stable_InRelease', lists)
         .dir('usr/').dir('usr/bin/').file('usr/bin/curl', 'curl-binary', { mode: 0o755 })),
-      tar((b) => b.dir('app/').file('app/data.bin', data).file('app/main.py', 'print(1)\n')),
+      tar((b) => {
+        b.dir('app/').file('app/data.bin', data).file('app/main.py', 'print(1)\n');
+        if (git) b.dir('app/.git/').file('app/.git/HEAD', 'ref: refs/heads/main\n').file('app/.git/pack', 'p'.repeat(4000));
+      }),
       tar((b) => b.dir('app/', own).file('app/data.bin', data, own).file('app/main.py', 'print(1)\n', own)),
     ],
     history: [
@@ -265,3 +268,216 @@ test('action.yml: every unquoted value is a plain scalar a YAML parser reads as 
   assert.ok(main, 'runs.main is set');
   await access(new URL(main[1], root));
 });
+
+test('cli: --fix writes nothing when the .dockerignore it has to extend cannot be read', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { mkdtemp, mkdir, readFile, rm, writeFile } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { main } = await import('../cli/main.mjs');
+  const dir = await mkdtemp(join(tmpdir(), 'reslim-test-'));
+  const run = async (args) => {
+    let out = '';
+    let err = '';
+    const code = await main(args, { stdout: { write: (s) => { out += s; } }, stderr: { write: (s) => { err += s; } } });
+    return { code, out, err };
+  };
+  try {
+    // COPY . brought .git along: the review-level fix adds it to .dockerignore, and the safe ones rewrite the Dockerfile.
+    const text = DOCKERFILE;
+    await writeFile(join(dir, 'image.tar'), (await wastefulImage({ git: true })).tar);
+    const dockerfile = join(dir, 'Dockerfile');
+    await writeFile(dockerfile, text);
+    const args = [join(dir, 'image.tar'), '-f', dockerfile, '--fix', '--fix-level', 'review'];
+
+    await mkdir(join(dir, '.dockerignore'));
+    const broken = await run(args);
+    assert.equal(broken.code, 2, broken.out + broken.err);
+    assert.match(broken.err, /\.dockerignore/);
+    assert.equal(await readFile(dockerfile, 'utf8'), text, 'the Dockerfile is as it was');
+
+    // The same run with a readable .dockerignore does apply the fix.
+    await rm(join(dir, '.dockerignore'), { recursive: true });
+    const ok = await run(args);
+    assert.equal(ok.code, 0, ok.err);
+    assert.match(await readFile(join(dir, '.dockerignore'), 'utf8'), /\*\*\/\.git/);
+    assert.match(ok.out, /predicted saving/);
+    assert.notEqual(await readFile(dockerfile, 'utf8'), text, 'the same run does rewrite the Dockerfile');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}, { timeoutMs: 60_000 });
+
+test('cli: supervised --fix --fix-level review names the real .dockerignore, never the staging directory', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { mkdtemp, readFile, rm, writeFile } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { spawn } = await import('node:child_process');
+  const dir = await mkdtemp(join(tmpdir(), 'ws-'));
+  try {
+    await writeFile(join(dir, 'image.tar'), (await wastefulImage({ git: true })).tar);
+    await writeFile(join(dir, 'Dockerfile'), DOCKERFILE);
+    const bin = new URL('../bin/reslim.mjs', import.meta.url).pathname;
+    const r = await new Promise((resolve) => {
+      const c = spawn(process.execPath, [bin, 'image.tar', '-f', 'Dockerfile', '--fix', '--fix-level', 'review'], { cwd: dir, stdio: ['ignore', 'pipe', 'pipe'] });
+      let out = '';
+      c.stdout.on('data', (d) => { out += d; });
+      c.stderr.on('data', (d) => { out += d; });
+      c.on('close', (code) => resolve({ code, out }));
+    });
+    assert.equal(r.code, 0, r.out);
+    const note = r.out.split('\n').find((l) => /added \*\*\/\.git/.test(l));
+    assert.ok(note, r.out);
+    assert.ok(note.includes(join(dir, '.dockerignore')), note);
+    assert.ok(!r.out.includes('/reslim-'), r.out);
+    assert.match(await readFile(join(dir, '.dockerignore'), 'utf8'), /\*\*\/\.git/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}, { timeoutMs: 60_000 });
+
+test('cli: --pull-base says when a base image was not pulled, and the text it carries is escaped', async (t) => {
+  if (!isNode || process.platform === 'win32') t.skip('Node on a POSIX system only');
+  const { chmod, mkdtemp, readFile, rm, writeFile } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { main } = await import('../cli/main.mjs');
+  const dir = await mkdtemp(join(tmpdir(), 'reslim-test-'));
+  const run = async (args) => {
+    let out = '';
+    let err = '';
+    const code = await main(args, { stdout: { write: (s) => { out += s; } }, stderr: { write: (s) => { err += s; } } });
+    return { code, out, err };
+  };
+  // A `docker` that has no image and fails every pull with a line an attacker could have chosen.
+  const bin = join(dir, 'bin');
+  const hostile = '::error::pwned @someone <img src=x onerror=alert(1)> [x](https://evil.example) #123';
+  await (await import('node:fs/promises')).mkdir(bin);
+  await writeFile(join(bin, 'docker'), `#!/bin/sh
+case "$1" in
+  --version) echo 'Docker version 0'; exit 0 ;;
+  pull) echo 'trying' >&2; echo '${hostile}' >&2; exit 1 ;;
+esac
+echo 'Error: No such image' >&2; exit 1
+`);
+  await chmod(join(bin, 'docker'), 0o755);
+  const savedPath = process.env.PATH;
+  try {
+    process.env.PATH = `${bin}:${savedPath}`;
+    const image = join(dir, 'image.tar');
+    await writeFile(image, (await wastefulImage()).tar);
+    const withFrom = async (from) => {
+      const f = join(dir, 'Dockerfile');
+      await writeFile(f, DOCKERFILE.replace('FROM testbase:1', from));
+      return f;
+    };
+    const warnings = (report) => report.warnings.filter((w) => w.code.startsWith('BASE_PULL_'));
+
+    // Refused: the registry is an IP address, and the Dockerfile (not --base) named it.
+    let f = await withFrom('FROM 10.0.0.5:5000/x:1');
+    const refused = await run([image, '-f', f, '--pull-base', '--format', 'json']);
+    assert.equal(refused.code, 0, refused.err);
+    const refusedReport = JSON.parse(refused.out);
+    assert.deepEqual(warnings(refusedReport).map((w) => [w.code, w.severity, w.module]), [['BASE_PULL_REFUSED', 'warn', 'cli']]);
+    assert.match(warnings(refusedReport)[0].message, /10\.0\.0\.5:5000\/x:1 was not pulled: its registry 10\.0\.0\.5:5000 is a local or private address/);
+    assert.match((await run([image, '-f', f, '--pull-base'])).out, /BASE_PULL_REFUSED: --pull-base: 10\.0\.0\.5:5000\/x:1 was not pulled/);
+
+    // Without --pull-base, nothing is said about a pull.
+    assert.deepEqual(warnings(JSON.parse((await run([image, '-f', f, '--format', 'json'])).out)), []);
+
+    // Failed: a public registry, an engine that errors; its last stderr line is in the warning.
+    f = await withFrom('FROM registry.example/x:1');
+    const failedJson = await run([image, '-f', f, '--pull-base', '--format', 'json']);
+    assert.equal(failedJson.code, 0, failedJson.err);
+    const failedReport = JSON.parse(failedJson.out);
+    assert.deepEqual(warnings(failedReport).map((w) => w.code), ['BASE_PULL_FAILED']);
+    assert.ok(warnings(failedReport)[0].message.includes('docker pull registry.example/x:1 failed: '));
+
+    // The schema accepts the new warnings (report-schema.test.js validates the full report).
+    const schema = JSON.parse(await readFile(new URL('../schemas/report.v1.schema.json', import.meta.url), 'utf8'));
+    assert.equal(schema.$defs.warning.properties.code.type, 'string');
+
+    // The stderr line reaches no output as markup, a mention, a link or a workflow command.
+    const text = await run([image, '-f', f, '--pull-base']);
+    assert.match(text.out, /BASE_PULL_FAILED: /);
+    assert.ok(!/^\s*::/m.test(text.out), 'no workflow command at a line start of the text report');
+    for (const format of ['markdown', 'github']) {
+      const r = await run([image, '-f', f, '--pull-base', '--format', format]);
+      assert.equal(r.code, 0, r.err);
+      // The github format is annotations for the Dockerfile's lines: it carries no report warnings at all.
+      if (format === 'markdown') assert.match(r.out, /BASE\\_PULL\\_FAILED/);
+      assert.ok(!r.out.includes('<img'), `${format}: no raw HTML`);
+      assert.ok(!/@someone/.test(r.out), `${format}: no live mention`);
+      assert.ok(!/^::error::/m.test(r.out), `${format}: no workflow command at a line start`);
+      assert.ok(!r.out.includes('https://evil.example'), `${format}: no live link`);
+      assert.ok(!/(?<!\\)#123/.test(r.out), `${format}: no issue link`);
+    }
+    const sarif = await run([image, '-f', f, '--pull-base', '--format', 'sarif']);
+    assert.equal(sarif.code, 0, sarif.err);
+    assert.equal(JSON.parse(sarif.out).version, '2.1.0');
+
+    // --base names the image on purpose: when it still cannot be inspected the error says why.
+    const base = await run([image, '-f', f, '--base', 'registry.example/x:1', '--pull-base']);
+    assert.equal(base.code, 2, base.out + base.err);
+    assert.match(base.err, /--base registry\.example\/x:1: not a file and not an image docker can inspect \(--pull-base: docker pull registry\.example\/x:1 failed: /);
+    assert.ok(!/^::error::/m.test(base.err), 'no workflow command on stderr');
+  } finally {
+    process.env.PATH = savedPath;
+    await rm(dir, { recursive: true, force: true });
+  }
+}, { timeoutMs: 60_000 });
+
+test('cli: markdown appended to the job summary is rendered within the summary limit, in bytes', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { mkdtemp, readFile, rm, writeFile } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { main, markdownForSummary, SUMMARY_BYTES } = await import('../cli/main.mjs');
+  const { SUMMARY_LIMIT } = await import('../cli/host.mjs');
+  assert.ok(SUMMARY_BYTES <= 900_000 && SUMMARY_BYTES < SUMMARY_LIMIT);
+  const dir = await mkdtemp(join(tmpdir(), 'reslim-test-'));
+  const saved = process.env.GITHUB_STEP_SUMMARY;
+  const run = async (args) => {
+    let out = '';
+    let err = '';
+    const code = await main(args, { stdout: { write: (s) => { out += s; } }, stderr: { write: (s) => { err += s; } } });
+    return { code, out, err };
+  };
+  try {
+    const image = join(dir, 'image.tar');
+    const dockerfile = join(dir, 'Dockerfile');
+    await writeFile(image, (await wastefulImage()).tar);
+    await writeFile(dockerfile, DOCKERFILE);
+
+    // The run itself: the summary is appended to (never replaced) and is within the limit.
+    const summary = join(dir, 'summary.md');
+    await writeFile(summary, 'earlier step\n');
+    process.env.GITHUB_STEP_SUMMARY = summary;
+    const r = await run([image, '-f', dockerfile, '--markdown', summary]);
+    assert.equal(r.code, 0, r.err);
+    const written = await readFile(summary, 'utf8');
+    assert.ok(written.startsWith('earlier step\n'));
+    assert.ok(Buffer.byteLength(written) <= SUMMARY_LIMIT);
+    assert.ok(written.includes(MARKDOWN_MARKER));
+
+    // The limit is applied: a small one drops detail sections, then falls back to a one-line note.
+    const jsonPath = join(dir, 'r.json');
+    assert.equal((await run([image, '-f', dockerfile, '--json', jsonPath])).code, 0);
+    const report = JSON.parse(await readFile(jsonPath, 'utf8'));
+    const full = renderMarkdown(report, {});
+    for (const limit of [full.length - 1, Math.floor(full.length / 2), 1200, 300].filter((n) => n < full.length)) {
+      const text = markdownForSummary((maxLength) => renderMarkdown(report, { maxLength }), limit);
+      assert.ok(Buffer.byteLength(text) <= Math.max(limit, 200), `${limit}: ${Buffer.byteLength(text)} bytes`);
+      assert.ok(text.length < full.length, `${limit}: shortened`);
+    }
+    // Characters are counted in bytes: text of three-byte characters is rendered again, shorter, until it fits.
+    const wide = (maxLength) => `${'日'.repeat(Math.min(maxLength, 1000))}`;
+    assert.ok(Buffer.byteLength(markdownForSummary(wide, 900)) <= 900);
+    assert.equal(markdownForSummary((n) => 'x'.repeat(Math.min(n, 50)), 100).length, 50);
+  } finally {
+    if (saved === undefined) delete process.env.GITHUB_STEP_SUMMARY;
+    else process.env.GITHUB_STEP_SUMMARY = saved;
+    await rm(dir, { recursive: true, force: true });
+  }
+}, { timeoutMs: 60_000 });

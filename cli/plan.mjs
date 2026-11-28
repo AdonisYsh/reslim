@@ -14,8 +14,23 @@
 // base image. A name that is a valid image reference is therefore never read
 // as a file: a file is written as a path (`./myapp.tar`, `dir/image.tar`,
 // `/abs/base.json`), and a name that could be either stops the run.
+//
+// The analysis process is not given those paths, nor this tool's own: Node's
+// permission model checks a path as it is spelled, and the system then follows
+// every link on the way. `x/link/../Dockerfile` is spelled as the granted
+// Dockerfile, yet the system reads `x/<where link points>/../Dockerfile`, which
+// the author of the working directory can make a link to anything; and any
+// granted path that can be guessed (this tool's own directory, a runner's
+// workspace) can be rebuilt, link included, under a directory that author
+// writes, and reached the same way. A directory copied through such a link
+// (fs.cp keeps links and is not held to the rule that denies fs.symlink) puts
+// the link into the work directory, and from there everything is open, for
+// reading and for writing. So `stage` copies what the analysis reads into a
+// new directory whose name cannot be guessed and which holds no link, and
+// `grants` gives the analysis that directory's paths only.
 
-import { lstat, readFile, realpath, stat } from 'node:fs/promises';
+import { constants, lstatSync, readdirSync, realpathSync } from 'node:fs';
+import { access, copyFile, link, lstat, mkdir, readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, join, parse, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { InputError, isImageReference } from './acquire.mjs';
@@ -127,7 +142,7 @@ export async function makePlan(o, { cwd = process.cwd(), workdir, env = process.
   if (given !== null) {
     // Annotations and SARIF want the path relative to the repository root, which is where CI runs.
     const rel = relative(cwd, resolve(cwd, given));
-    dockerfile = { given, path: await guard(given, 'Dockerfile'), shown: rel === '' || rel.startsWith('..') ? given : rel };
+    dockerfile = { given, path: await guard(given, 'Dockerfile'), shown: (rel === '' || rel.startsWith('..') ? given : rel).split(sep).join('/') };
   }
 
   const baseIsFile = o.base !== undefined && await namesFile(o.base, '--base', /\.json$/i, cwd);
@@ -158,12 +173,142 @@ export async function makePlan(o, { cwd = process.cwd(), workdir, env = process.
   };
 }
 
-/** The files and directories the analysis process reads, and the one directory it writes. */
+/** Where this tool is installed. */
+export const TOOL_ROOT = fileURLToPath(new URL('..', import.meta.url));
+// What of it the analysis process runs: its code, and package.json for the module type and the version.
+const TOOL_PARTS = ['cli', 'engine', 'package.json'];
+
+/** The analysis process cannot be confined as it must be: the installation or the temporary directory is not as expected (exit 3). */
+export class SandboxError extends Error {}
+
+const kindOf = (info) => (info.isSymbolicLink() ? 'a symbolic link' : 'neither a file nor a directory');
+
+/** Copies `from` to `to`, directories and plain files only; a link or anything else in this tool's own files stops the run. */
+async function copyTree(from, to) {
+  const info = await lstat(from).catch((e) => {
+    throw new SandboxError(`reslim's own files are incomplete: ${from} (${e.code ?? e.message}). Reinstall reslim.`);
+  });
+  if (info.isDirectory()) {
+    await mkdir(to);
+    for (const name of await readdir(from)) await copyTree(join(from, name), join(to, name));
+  } else if (info.isFile()) {
+    await copyFile(from, to);
+  } else {
+    throw new SandboxError(`reslim's own files are not as shipped: ${from} is ${kindOf(info)}. `
+      + 'The analysis could read through it to wherever it leads, so it is not started. Reinstall reslim.');
+  }
+}
+
+/** Puts the input file `from` at `to`: the same file when the system allows a hard link there, a copy otherwise. Nothing is put for a file that is not there. */
+async function stageInput(from, to, what, shown) {
+  let info;
+  try {
+    info = await lstat(from);
+  } catch (e) {
+    // Not there: the analysis reports it as missing, under the name it was given.
+    if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return;
+    throw new InputError(`${what} ${shown}: ${e.message}`);
+  }
+  // `from` is where guardPath found the file to really be; a link here was put there since.
+  if (!info.isFile()) throw new InputError(`${what} ${shown}: not a regular file`);
+  try {
+    await access(from, constants.R_OK);
+  } catch (e) {
+    throw new InputError(`${what} ${shown}: ${e.message}`);
+  }
+  try {
+    await link(from, to);
+  } catch {
+    try {
+      await copyFile(from, to, constants.COPYFILE_FICLONE);
+    } catch (e) {
+      throw new SandboxError(`${what} ${shown}: cannot be copied into ${dirname(to)} (${e.code ?? e.message}); `
+        + 'set TMPDIR to a directory with room for it, on the same filesystem if it is large');
+    }
+  }
+  const staged = await lstat(to);
+  if (!staged.isFile() || staged.size !== info.size) throw new InputError(`${what} ${shown}: changed while it was being read`);
+}
+
+/**
+ * Copies what the analysis process reads into `dir` and returns the plan it is given: the same
+ * plan, with `tool` (its copy of this tool's code, cli/child.mjs the program to start) and the
+ * input files at their copies (a hard link where the system allows it). The work directory stays
+ * where it is; the supervisor keeps the original plan, the one with the paths it writes.
+ * @param {Awaited<ReturnType<typeof makePlan>>} plan
+ * @param {string} dir   new and empty, spelled as it really is, under a name that cannot be guessed; holds plan.workdir
+ * @param {{ root?: string }} [from]   the installation to copy the code from (TOOL_ROOT)
+ */
+export async function stage(plan, dir, { root = TOOL_ROOT } = {}) {
+  const tool = join(dir, 'tool');
+  const inputs = join(dir, 'in');
+  await mkdir(tool);
+  for (const part of TOOL_PARTS) await copyTree(join(root, part), join(tool, part));
+  await mkdir(inputs);
+  // `what` and `shown` as the analysis names each file when it reads it.
+  const put = async (path, name, what, shown) => {
+    if (path === null) return null;
+    await stageInput(path, join(inputs, name), what, shown);
+    return join(inputs, name);
+  };
+  const o = plan.options;
+  return {
+    ...plan,
+    tool,
+    image: plan.image.kind === 'file' ? { ...plan.image, path: await put(plan.image.path, 'image', 'image', o.image) } : plan.image,
+    dockerfile: plan.dockerfile === null ? null
+      : { ...plan.dockerfile, path: await put(plan.dockerfile.path, 'Dockerfile', 'Dockerfile', plan.dockerfile.given) },
+    baseFile: await put(plan.baseFile, 'base.json', 'base inspect', o.base),
+    baseline: await put(plan.baseline, 'baseline.json', 'baseline', o.baseline),
+    dockerignore: await put(plan.dockerignore, '.dockerignore', '.dockerignore', plan.dockerignore),
+    // Where the supervisor writes .dockerignore, for the analysis to name it.
+    dockerignoreShown: plan.dockerignore,
+  };
+}
+
+/** What, at or below `path`, is neither a plain file nor a directory. Links are reported, never followed. */
+function oddEntries(path) {
+  const info = lstatSync(path, { throwIfNoEntry: false });
+  if (info === undefined || info.isFile()) return [];
+  if (!info.isDirectory()) return [path];
+  return readdirSync(path).flatMap((name) => oddEntries(join(path, name)));
+}
+
+/**
+ * The files and directories the analysis process reads, and the one directory it writes, for a
+ * plan from `stage`. Each is checked as the permission model will use it: inside the staged
+ * directory, spelled as it really is (no link on the way, no `..`), without `*` (a wildcard to
+ * Node), and with no link or special file at or below it. Anything else is a SandboxError.
+ * @param {Awaited<ReturnType<typeof stage>>} plan
+ * @returns {{ read: string[], write: string[] }}
+ */
 export function grants(plan) {
-  const root = fileURLToPath(new URL('..', import.meta.url));
-  const read = [join(root, 'cli'), join(root, 'engine'), join(root, 'package.json'), plan.workdir];
-  for (const path of [plan.image.path, plan.dockerfile?.path, plan.baseFile, plan.baseline, plan.dockerignore]) {
-    if (path) read.push(path);
+  if (typeof plan.tool !== 'string') throw new SandboxError('the analysis process is only started on a staged plan');
+  const box = dirname(plan.tool);
+  const code = TOOL_PARTS.map((part) => join(plan.tool, part));
+  const inputs = [plan.image.kind === 'file' ? plan.image.path : null, plan.dockerfile?.path ?? null, plan.baseFile, plan.baseline, plan.dockerignore]
+    .filter((path) => path !== null);
+  const read = [...code, plan.workdir, ...inputs];
+  let real;
+  try {
+    real = realpathSync.native(box);
+  } catch (e) {
+    throw new SandboxError(`${box}: ${e.code ?? e.message}`);
+  }
+  for (const path of read) {
+    if (path.includes('*')) {
+      throw new SandboxError(`${path}: Node's permission model reads "*" as a wildcard; set TMPDIR to a directory whose path has none`);
+    }
+    if (real !== box || resolve(path) !== path || path === box || !inside(path, box)) {
+      throw new SandboxError(`${path}: not a path in the staged directory ${box} as it really is`);
+    }
+  }
+  for (const path of [...code, plan.workdir]) {
+    if (lstatSync(path, { throwIfNoEntry: false }) === undefined) throw new SandboxError(`${path}: missing from the staged directory`);
+  }
+  const odd = read.flatMap(oddEntries);
+  if (odd.length > 0) {
+    throw new SandboxError(`${odd[0]}: a symbolic link or a special file where the analysis process reads; it would lead past its permissions`);
   }
   return { read, write: [plan.workdir] };
 }

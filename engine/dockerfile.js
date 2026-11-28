@@ -80,7 +80,9 @@ const HEREDOC_KEYWORDS = new Set(['RUN', 'COPY', 'ADD']);
 const ARGS_OPTIONAL = new Set(['CMD', 'ENTRYPOINT']);
 const ONBUILD_FORBIDDEN = new Set(['ONBUILD', 'FROM', 'MAINTAINER']);
 
-const DIRECTIVE = /^#[ \t]*([a-zA-Z][a-zA-Z0-9]*)[ \t]*=[ \t]*(.+?)[ \t]*$/;
+// The value's trailing blanks are trimmed in code (directiveMatch): `(.+?)[ \t]*$` backtracks
+// quadratically on a long run of blanks.
+const DIRECTIVE = /^#[ \t]*([a-zA-Z][a-zA-Z0-9]*)[ \t]*=[ \t]*(.+)$/;
 const KNOWN_DIRECTIVES = new Set(['escape', 'syntax', 'check']);
 const HEREDOC_WORD = /^(\d*)<<(-?)([^<]*)$/;
 const STAGE_NAME = /^[a-z][a-z0-9-_.]*$/;
@@ -129,7 +131,7 @@ class Parser {
   readDirectives() {
     const seen = new Set();
     for (let n = 0; n < this.lines.length; n++) {
-      const m = DIRECTIVE.exec(this.lines[n].replace(/^\s+/, ''));
+      const m = directiveMatch(this.lines[n].replace(/^\s+/, ''));
       if (!m) return;
       const key = m[1].toLowerCase();
       if (!KNOWN_DIRECTIVES.has(key)) return;
@@ -600,7 +602,19 @@ function parseJsonArray(args) {
   return v.every((x) => typeof x === 'string') ? v : false;
 }
 
+/** DIRECTIVE match as [whole, key, value] with the value's trailing blanks removed, or null. */
+function directiveMatch(line) {
+  const m = DIRECTIVE.exec(line);
+  if (!m) return null;
+  const v = m[2];
+  let end = v.length;
+  while (end > 1 && (v[end - 1] === ' ' || v[end - 1] === '\t')) end--;
+  return [m[0], m[1], v.slice(0, end)];
+}
+
 const EXPANSION_MAX = 65536;
+const BRACED_OR_BARE_VAR = /\$(?:\{([A-Za-z_][A-Za-z0-9_]*)(?:(:?[-+])([^}]*))?\}|([A-Za-z_][A-Za-z0-9_]*))/g;
+const BARE_VAR = /\$([A-Za-z_][A-Za-z0-9_]*)/g;
 
 /** $X, ${X}, ${X:-w}, ${X-w}, ${X:+w}, ${X+w} against ARG defaults. */
 function expandVars(s, vars) {
@@ -612,18 +626,23 @@ function expandVars(s, vars) {
     room -= text.length;
     return room >= 0 ? text : '';
   };
-  const value = s.replace(/\$(?:\{([A-Za-z_][A-Za-z0-9_]*)(?:(:?[-+])([^}]*))?\}|([A-Za-z_][A-Za-z0-9_]*))/g,
-    (_, braced, op, word, bare) => {
-      const name = braced ?? bare;
-      const v = vars.get(name) ?? null;
-      if (!op) {
-        if (v === null) unresolved.push(name);
-        return within(v ?? '');
-      }
-      const set = v !== null && (op[0] !== ':' || v !== '');
-      if (op.endsWith('-')) return within(set ? v : word);
-      return within(set ? word : '');
-    });
+  const substitute = (braced, op, word, bare) => {
+    const name = braced ?? bare;
+    const v = vars.get(name) ?? null;
+    if (!op) {
+      if (v === null) unresolved.push(name);
+      return within(v ?? '');
+    }
+    const set = v !== null && (op[0] !== ':' || v !== '');
+    if (op.endsWith('-')) return within(set ? v : word);
+    return within(set ? word : '');
+  };
+  // A `${…` can only match up to a `}` after it, so only text up to the last `}` can hold a
+  // braced form. Past it only a bare `$name` can match; trying the braced form there rescans
+  // `[^}]*` to the end of the line from every `${A:-`, which is quadratic on a long line.
+  const cut = s.lastIndexOf('}') + 1;
+  const value = s.slice(0, cut).replace(BRACED_OR_BARE_VAR, (_, braced, op, word, bare) => substitute(braced, op, word, bare))
+    + s.slice(cut).replace(BARE_VAR, (_, bare) => substitute(undefined, undefined, undefined, bare));
   if (room < 0 || value.length > EXPANSION_MAX) return { value: null, unresolved: ['a value too long to expand'] };
   return { value, unresolved };
 }

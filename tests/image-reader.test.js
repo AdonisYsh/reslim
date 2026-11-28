@@ -1,5 +1,5 @@
 import { test, assert } from './runner.js';
-import { indexImage, hashEntries, matchesCapture, normalizePath } from '../engine/image-reader.js';
+import { indexImage, hashEntries, matchesCapture, normalizePath, layerDecompressor, registerLayerDecompressor, unregisterLayerDecompressor } from '../engine/image-reader.js';
 import { TarBuilder, buildImage, buildArchive, gzip, sha256Hex, concatBytes, headerBlock, putOctal, padded } from './helpers/tar-builder.js';
 import { buildElf, SAMPLE_SECTIONS } from './helpers/elf-builder.js';
 import { bytesToSource } from './helpers/source.js';
@@ -474,8 +474,16 @@ test('image-reader: zstd and unknown layer encodings stop before any layer is re
     layerMediaType: 'application/vnd.oci.image.layer.v1.tar+zstd',
   });
   const source = bytesToSource(built.tar);
-  const err = await assert.rejects(indexImage(source, {}),
-    { code: 'UNSUPPORTED_LAYER_ENCODING', message: /zstd-compressed, which this environment cannot inflate/ });
+  // The registry is process-wide (the CLI registers zstd); this test is about an environment without it.
+  const registered = layerDecompressor('zstd');
+  unregisterLayerDecompressor('zstd');
+  let err;
+  try {
+    err = await assert.rejects(indexImage(source, {}),
+      { code: 'UNSUPPORTED_LAYER_ENCODING', message: /zstd-compressed, which this environment cannot inflate/ });
+  } finally {
+    if (registered) registerLayerDecompressor('zstd', registered);
+  }
   assert.deepEqual([err.details.magic, err.details.layer], ['28b52ffd', 1]);
   const fullReads = source.opened.filter((o) => o.end - o.start > 64 * 1024);
   assert.deepEqual(fullReads, [], 'no layer blob was streamed');
@@ -483,6 +491,57 @@ test('image-reader: zstd and unknown layer encodings stop before any layer is re
   const weird = await buildImage({ layers: [tar((t) => t.file('a', 'a'))], blobs: { 0: new Uint8Array(700).fill(0x42) } });
   await assert.rejects(indexImage(bytesToSource(weird.tar), {}),
     { code: 'UNSUPPORTED_LAYER_ENCODING', message: /neither a tar nor gzip/ });
+});
+
+/** A hand-laid docker-save archive whose layer and config sit under names too long for a plain header. */
+async function longNamedImage(format, { padPax = 0 } = {}) {
+  const layer = tar((t) => t.file('etc/os-release', 'ID=long\n'));
+  const diffId = await sha256Hex(layer);
+  const config = enc.encode(JSON.stringify({
+    architecture: 'amd64', os: 'linux', config: {}, rootfs: { type: 'layers', diff_ids: [`sha256:${diffId}`] },
+    history: [{ created: '2026-01-01T00:00:00Z', created_by: 'ADD x' }],
+  }));
+  const deep = (tag) => `blobs/${('d'.repeat(60) + '/').repeat(20)}${tag}`;
+  const layerPath = deep('layer.tar');
+  const configPath = deep('config.json');
+  const pad = padPax ? { pax: [['comment', 'p'.repeat(padPax)]] } : {};
+  const tb = new TarBuilder({ format });
+  tb.file(layerPath, layer, pad);
+  tb.file(configPath, config, pad);
+  // The layer is reached through a symlink whose target is long too (a GNU 'K' entry in gnu format).
+  tb.symlink('layer.tar', layerPath);
+  tb.file('manifest.json', JSON.stringify([{ Config: configPath, RepoTags: ['long/name:1'], Layers: ['layer.tar'] }]));
+  return { archive: tb.bytes(), layerPath, configPath, length: layerPath.length };
+}
+
+test('image-reader: PAX and GNU long names over 1 KiB in the outer tar index correctly', async () => {
+  for (const [format, padPax] of [['pax', 0], ['pax', 40_000], ['gnu', 0]]) {
+    const { archive, length } = await longNamedImage(format, { padPax });
+    assert.ok(length > 1024, 'the name is longer than the first header window');
+    const source = bytesToSource(archive, { chunkSize: 4096 });
+    const index = await indexImage(source, {});
+    assert.deepEqual(listing(index), ['0:0:file:etc/os-release'], `${format} pad ${padPax}`);
+    assert.deepEqual(index.repoTags, ['long/name:1']);
+    assert.deepEqual(codes(index), []);
+  }
+});
+
+test('image-reader: an extension header that outgrows every window still fails as truncated', async () => {
+  const { archive } = await longNamedImage('pax', { padPax: 40_000 });
+  const cut = archive.subarray(0, 512 + 20_000);
+  await assert.rejects(indexImage(bytesToSource(cut), {}), { code: 'TRUNCATED_TAR', message: /inside a tar header/ });
+});
+
+test('image-reader: walking an archive of many small members reads about as much as the archive holds', async () => {
+  const layer = tar((t) => t.file('a', 'a'));
+  const extra = [];
+  for (let i = 0; i < 5000; i++) extra.push({ name: `extra/m${i}`, data: '' });
+  const built = await buildImage({ layers: [layer], extra });
+  const source = bytesToSource(built.tar);
+  const index = await indexImage(source, {});
+  assert.equal(index.files.length, 1);
+  const pulled = source.opened.reduce((n, o) => n + o.pulled, 0);
+  assert.ok(pulled < 4 * built.tar.length, `read ${pulled} bytes of a ${built.tar.length}-byte archive`);
 });
 
 test('image-reader: NOT_A_TAR, NO_MANIFEST, TRUNCATED_TAR and UNSUPPORTED_LAYOUT', async () => {

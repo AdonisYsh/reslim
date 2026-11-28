@@ -27,10 +27,24 @@ working directory can make reslim
 line and nothing else. It starts the analysis in a second process under Node's
 permission model with:
 
-- read access to the files named on the command line and to the tool's own code;
-- write access to one temporary directory;
+- read access to a copy of the tool's own code (`cli/`, `engine/`, `package.json`)
+  and to a copy of each input file the command line named;
+- read and write access to a work directory beside those copies, and nothing else;
 - no permission to start a process, load native code, start a worker or open the inspector;
 - an environment without the job's variables (no `GITHUB_TOKEN`, no cloud credentials).
+
+The supervisor makes the copies in one new temporary directory whose path
+includes 128 random bits. Each input is a hard link or a copy, under a fixed
+name. It refuses to start if any of the sources holds a symbolic link or a
+special file. The reason is that Node's permission model checks a path as it is
+written, while the system follows every link on the way. A link the analysis
+could reach from a granted path, or a granted path that someone could rebuild
+with a link in it, would let it past those permissions. `fs.cp` keeps a link
+it copies, so a copy made that way could carry one in. The copies hold no link,
+and the random name stops the path from being guessed.
+
+Operational consequence: an input on a different filesystem from `TMPDIR` is
+copied, not linked, so it takes its size again in disk space.
 
 The analysis asks the supervisor for the two things it cannot do itself: run
 the container engine on an image reference (checked against the reference

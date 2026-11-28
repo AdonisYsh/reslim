@@ -803,3 +803,60 @@ test('dockerfile: a split give-up names its construct in a field of its own', ()
   for (const i of issues) assert.ok(i.message.includes(i.construct), 'the message quotes the same phrase');
   assert.ok(model.issues.every((i) => i.code === 'SHELL_SPLIT_UNCERTAIN' || i.construct === undefined));
 });
+
+// ---------------------------------------------------------------- quadratic-time inputs
+
+const MIB = 1 << 20;
+/** Parses `text` and returns the model; fails when it takes 200 ms or more. */
+function parseQuickly(text, what) {
+  const t0 = performance.now();
+  const model = parseDockerfile(text);
+  const ms = performance.now() - t0;
+  assert.ok(ms < 200, `${what} took ${ms.toFixed(0)} ms`);
+  return model;
+}
+
+test('dockerfile: a 1 MiB FROM line of unclosed ${A:- parses in linear time', () => {
+  for (const unit of ['${A:-', '${', '${A:-x', '${A:-${B:-']) {
+    const text = `FROM ${unit.repeat(Math.ceil(MIB / unit.length))}\n`;
+    parseQuickly(text, `FROM of ${JSON.stringify(unit)}`);
+  }
+  // A closing brace at the very end, and one in the middle, still resolve like before.
+  parseQuickly(`FROM ${'${A:-'.repeat(MIB / 5)}}\n`, 'FROM of ${A:- closed once');
+  parseQuickly(`FROM ${'${A:-}'.repeat(MIB / 6)}\n`, 'FROM of ${A:-}');
+});
+
+test('dockerfile: ARG defaults expand in a FROM line as before', () => {
+  const from = (text) => parseDockerfile(text).stages[0].from;
+  const a = from('ARG BASE=debian\nARG TAG=12\nFROM ${BASE:-alpine}:${TAG}\n');
+  assert.deepEqual([a.raw, a.image, a.tag], ['${BASE:-alpine}:${TAG}', 'debian', '12']);
+  const b = from('ARG TAG=1\nFROM ${BASE:-alpine}:${TAG}\n');
+  assert.deepEqual([b.image, b.tag], ['alpine', '1']);
+  const c = from('ARG A=\nFROM ${A:-${A:-d}}:$A${A-z}\n');
+  assert.deepEqual([c.image, c.tag], ['${A:-d}', '']);
+  const d = from('ARG A=x\nFROM ${B:-${A}}:${A:+yes}\n');
+  assert.deepEqual([d.image, d.tag], ['${A}', 'yes']);
+  // an unclosed ${ stays literal, a bare $name after the last brace still expands
+  const e = from('ARG V=3\nFROM img:${V:-1}$V${X:-\n');
+  assert.deepEqual([e.image, e.tag], ['img:33${X', '-']);
+});
+
+test('dockerfile: a 1 MiB parser directive line of trailing blanks parses in linear time', () => {
+  parseQuickly(`# a=b${' '.repeat(MIB)}x\nFROM a\n`, 'directive then blanks then x');
+  parseQuickly(`# a=b${' '.repeat(MIB)}\nFROM a\n`, 'directive then blanks');
+  parseQuickly(`# escape=\`${'\t'.repeat(MIB)}x\nFROM a\n`, 'escape then tabs then x');
+  parseQuickly(`# syntax=${' \t'.repeat(MIB / 2)}x\nFROM a\n`, 'syntax then blanks then x');
+});
+
+test('dockerfile: parser directives ignore trailing blanks and keep the value', () => {
+  const syntax = parseDockerfile('# syntax=docker/dockerfile:1   \nFROM a\n');
+  assert.deepEqual(issueCodes(syntax), []);
+  const tick = parseDockerfile('# escape=`  \t\nFROM a\nRUN a `\n b\n');
+  assert.equal(tick.escapeChar, '`');
+  assert.deepEqual(issueCodes(tick), []);
+  assert.equal(parseDockerfile('# escape=`\nFROM a\n').escapeChar, '`');
+  const bad = parseDockerfile('# escape=x  \nFROM a\n');
+  assert.match(bad.issues[0].message, /not "x"; using \\/);
+  const dup = parseDockerfile('# escape=`\n# escape=\\ \nFROM a\n');
+  assert.deepEqual(issueCodes(dup), ['2:DIRECTIVE_DUPLICATE']);
+});

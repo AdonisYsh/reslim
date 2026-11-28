@@ -76,7 +76,7 @@ export function cleanDeep(value, key = '') {
  * Neither may be formed by text of ours that carries data.
  */
 export function guardLines(text) {
-  return String(text).replace(/^(\s*):(?=:)/gm, '$1: ').replaceAll('##[', '## [');
+  return String(text).replace(/^([^\S\n\r\u2028\u2029]*):(?=:)/gm, '$1: ').replaceAll('##[', '## [');
 }
 
 /** One safe log line (or several, when `text` has line breaks of our own making). */

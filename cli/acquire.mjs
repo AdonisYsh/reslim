@@ -45,8 +45,150 @@ const INFLATE_CHUNK = 4 * MiB;
 export function enableZstd() {
   registerLayerDecompressor('gzip', () => zlibPair(zlib.createGunzip({ chunkSize: INFLATE_CHUNK })));
   if (typeof zlib.createZstdDecompress === 'function') {
-    registerLayerDecompressor('zstd', () => zlibPair(zlib.createZstdDecompress({ chunkSize: INFLATE_CHUNK })));
+    registerLayerDecompressor('zstd', () => zlibPair(zlib.createZstdDecompress({ chunkSize: INFLATE_CHUNK }), zstdFrameWalker()));
   }
+}
+
+// The states of a zstd stream's frame structure (RFC 8878 section 3), see zstdFrameWalker().
+const Z_MAGIC = 0; // between frames, or reading the 4 bytes that open one
+const Z_DESCRIPTOR = 1; // the Frame_Header_Descriptor byte
+const Z_SKIP = 2; // over `remaining` bytes, then on to `then`
+const Z_BLOCK = 3; // the 3-byte Block_Header
+const Z_SKIPPABLE_SIZE = 4; // the 4-byte size of a skippable frame
+const Z_CHECKSUM = 5; // the 4-byte Content_Checksum that closes a frame (only ever entered, never rested in)
+const Z_PADDING = 6; // zero bytes after the last frame, which are dropped like gzip's trailing zeros
+const Z_BAD = 7; // not a frame structure; the decompressor reports that itself
+const ZSTD_MAGIC = [0x28, 0xb5, 0x2f, 0xfd];
+const SKIPPABLE_MAGIC = [0x50, 0x2a, 0x4d, 0x18]; // 0x184D2A5? little-endian; the low nibble of the first byte is free
+const ZSTD_BLOCK_MAX = 128 * 1024;
+
+/**
+ * Follows the frame structure of a zstd stream without decoding it. node:zlib's zstd decompressor
+ * has two faults here, measured on Node 22.23 and 24.19 (Node 24.22 has neither):
+ *   - input that ends inside a frame ends the stream without an error (a cut gzip stream raises
+ *     "unexpected end of file"), so a layer cut in half indexes as the files whose bytes arrived;
+ *   - when one write holds the end of a frame and the start of the next, the rest of the write is
+ *     dropped: a layer of several frames (pzstd, concatenated .zst files) comes out as its first.
+ * `split(chunk)` returns the chunk in pieces, none of which has a frame end before its last
+ * byte, so that each can be written on its own, and without zero bytes that follow a frame
+ * (padding; gzip ignores trailing zeros too, and Node 24.22 does for zstd); `cut` tells whether
+ * the input so far stops inside a frame. A byte that does not fit the frame format puts the
+ * walker in a state that never splits and never reports a cut: the decompressor's own error is
+ * the one to show.
+ * @returns {{ split(chunk: Uint8Array): Uint8Array[], readonly cut: boolean }}
+ */
+export function zstdFrameWalker() {
+  let state = Z_MAGIC;
+  let have = 0; // bytes taken of the field being read (magic, block header, size)
+  let acc = 0;
+  let skippable = false;
+  let remaining = 0;
+  let then = Z_MAGIC;
+  let checksum = false;
+  let frameEnded = false;
+  let sawFrame = false;
+
+  function enter(next) {
+    state = next;
+    have = 0;
+    acc = 0;
+    if (next === Z_MAGIC) frameEnded = sawFrame = true;
+    else if (next === Z_CHECKSUM) skip(4, Z_MAGIC);
+  }
+  function skip(count, next) {
+    if (count === 0) {
+      enter(next);
+      return;
+    }
+    state = Z_SKIP;
+    remaining = count;
+    then = next;
+  }
+
+  return {
+    split(chunk) {
+      const pieces = [];
+      let start = 0;
+      let i = 0;
+      while (i < chunk.length && state !== Z_BAD) {
+        switch (state) {
+          case Z_SKIP: {
+            const n = Math.min(remaining, chunk.length - i);
+            i += n;
+            remaining -= n;
+            if (remaining === 0) enter(then);
+            break;
+          }
+          case Z_MAGIC: {
+            const b = chunk[i++];
+            if (have === 0 && b === 0 && sawFrame) {
+              state = Z_PADDING;
+              start = i;
+              break;
+            }
+            if (have === 0) skippable = (b & 0xf0) === SKIPPABLE_MAGIC[0];
+            if (have === 0 ? !skippable && b !== ZSTD_MAGIC[0] : b !== (skippable ? SKIPPABLE_MAGIC : ZSTD_MAGIC)[have]) {
+              state = Z_BAD;
+            } else if (++have === 4) {
+              enter(skippable ? Z_SKIPPABLE_SIZE : Z_DESCRIPTOR);
+            }
+            break;
+          }
+          case Z_DESCRIPTOR: {
+            const d = chunk[i++];
+            if (d & 0x08) { // the reserved bit
+              state = Z_BAD;
+              break;
+            }
+            const single = (d & 0x20) !== 0;
+            const sizeFlag = d >> 6;
+            const contentSize = sizeFlag === 0 ? (single ? 1 : 0) : [0, 2, 4, 8][sizeFlag];
+            checksum = (d & 0x04) !== 0;
+            skip((single ? 0 : 1) + [0, 1, 2, 4][d & 3] + contentSize, Z_BLOCK);
+            break;
+          }
+          case Z_BLOCK: {
+            acc |= chunk[i++] << (8 * have);
+            if (++have < 3) break;
+            const last = (acc & 1) !== 0;
+            const type = (acc >> 1) & 3;
+            const size = acc >> 3;
+            if (type === 3 || size > ZSTD_BLOCK_MAX) {
+              state = Z_BAD;
+              break;
+            }
+            // An RLE block's size is what it unpacks to; it is stored as one byte.
+            skip(type === 1 ? 1 : size, !last ? Z_BLOCK : checksum ? Z_CHECKSUM : Z_MAGIC);
+            break;
+          }
+          case Z_SKIPPABLE_SIZE:
+            acc += chunk[i++] * 2 ** (8 * have);
+            if (++have === 4) skip(acc, Z_MAGIC);
+            break;
+          case Z_PADDING:
+            while (i < chunk.length && chunk[i] === 0) i++;
+            start = i;
+            if (i < chunk.length) state = Z_BAD; // not padding: the rest goes to the decompressor, which says what it is
+            break;
+          default:
+            state = Z_BAD;
+        }
+        if (frameEnded) {
+          frameEnded = false;
+          if (i < chunk.length) {
+            pieces.push(chunk.subarray(start, i));
+            start = i;
+          }
+        }
+      }
+      if (start < chunk.length) pieces.push(chunk.subarray(start));
+      return pieces;
+    },
+    /** True when the bytes pushed end inside a frame (or inside the 4 bytes that open one): more are missing. */
+    get cut() {
+      return state !== Z_BAD && state !== Z_PADDING && !(state === Z_MAGIC && have === 0);
+    },
+  };
 }
 
 /**
@@ -55,9 +197,15 @@ export function enableZstd() {
  * the reader has not taken what it already produced. Through Duplex.toWeb (and Node's own
  * DecompressionStream) the file was read far ahead of the inflate: a 3.3 GB layer blob sat
  * in memory whole (measured on pytorch/pytorch:2.5.1-cuda12.4-cudnn9-devel, Node 22.23).
+ *
+ * `framing`, when given, sees every compressed chunk before zlib does: zlib is written the pieces
+ * it splits a chunk into, one at a time, and when the input has ended with `cut` the stream fails
+ * with zlib's own "unexpected end of file" error. That is for decompressors that make neither
+ * of those themselves (zstd, see zstdFrameWalker).
  * @param {import('node:zlib').Gunzip | import('node:stream').Transform} z
+ * @param {{ split(chunk: Uint8Array): Uint8Array[], readonly cut: boolean }} [framing]
  */
-export function zlibPair(z) {
+export function zlibPair(z, framing) {
   let out;
   const readable = new ReadableStream({
     start(controller) {
@@ -77,12 +225,19 @@ export function zlibPair(z) {
     },
   }, { highWaterMark: 2 });
   const writable = new WritableStream({
-    write(chunk) {
-      return new Promise((resolve, reject) => {
-        z.write(chunk, (err) => (err ? reject(err) : resolve()));
-      });
+    async write(chunk) {
+      for (const piece of framing ? framing.split(chunk) : [chunk]) {
+        await new Promise((resolve, reject) => {
+          z.write(piece, (err) => (err ? reject(err) : resolve()));
+        });
+      }
     },
     close() {
+      if (framing?.cut) {
+        const err = Object.assign(new Error('unexpected end of file'), { code: 'Z_BUF_ERROR', errno: -5 });
+        z.destroy(err);
+        return Promise.reject(err);
+      }
       return new Promise((resolve, reject) => {
         z.end((err) => (err ? reject(err) : resolve()));
       });
@@ -104,6 +259,54 @@ export function isImageReference(ref) {
   return typeof ref === 'string' && ref.length <= 512 && IMAGE_REFERENCE.test(ref);
 }
 
+// The only variables a container engine command is started with. In CI the supervisor's
+// environment carries the job's tokens and cloud keys (GITHUB_TOKEN, CI_JOB_TOKEN, AWS_*,
+// NPM_TOKEN, ...); none of that is the engine's business, and docker's CLI plugins and
+// credential helpers would be handed it too. What is kept is what docker, podman and nerdctl
+// read to find their daemon or socket, their configuration and credentials files, a proxy and
+// CA certificates, plus what any program needs to start. A credential helper that reads cloud
+// keys from the environment (docker-credential-ecr-login, -gcloud) gets none: log in first.
+export const ENGINE_ENV = Object.freeze([
+  // Any program: where to find executables, the user and home (docker and podman find
+  // ~/.docker, ~/.config/containers and rootless storage from these), temporary files, locale.
+  'PATH', 'HOME', 'USER', 'LOGNAME', 'TMPDIR', 'TEMP', 'TMP', 'LANG', 'LC_ALL', 'LC_CTYPE',
+  // Rootless podman, docker and nerdctl: the runtime directory holds the socket, and
+  // XDG_CONFIG_HOME / XDG_DATA_HOME move the configuration and the image storage;
+  // podman's systemd cgroup manager talks to the user's bus.
+  'XDG_RUNTIME_DIR', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'DBUS_SESSION_BUS_ADDRESS',
+  // docker: the daemon and context, the config directory (credentials), TLS to a remote
+  // daemon, the API version, the platform a pull picks, content trust. An ssh:// DOCKER_HOST
+  // starts ssh, which needs the agent.
+  'DOCKER_HOST', 'DOCKER_CONTEXT', 'DOCKER_CONFIG', 'DOCKER_CERT_PATH', 'DOCKER_TLS', 'DOCKER_TLS_VERIFY',
+  'DOCKER_API_VERSION', 'DOCKER_DEFAULT_PLATFORM', 'DOCKER_CONTENT_TRUST', 'DOCKER_CONTENT_TRUST_SERVER', 'SSH_AUTH_SOCK',
+  // podman: a remote service or named connection, its configuration, storage and registries
+  // files, the registry credentials file.
+  'CONTAINER_HOST', 'CONTAINER_CONNECTION', 'CONTAINER_SSHKEY', 'CONTAINERS_CONF', 'CONTAINERS_CONF_OVERRIDE',
+  'CONTAINERS_STORAGE_CONF', 'CONTAINERS_REGISTRIES_CONF', 'REGISTRY_AUTH_FILE',
+  // nerdctl: the containerd socket, namespace and snapshotter, its configuration file.
+  'CONTAINERD_ADDRESS', 'CONTAINERD_NAMESPACE', 'CONTAINERD_SNAPSHOTTER', 'NERDCTL_TOML',
+  // A pull through a proxy (Go reads either case) and a private CA.
+  'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'no_proxy', 'SSL_CERT_FILE', 'SSL_CERT_DIR',
+  // Windows: what a process needs to start and Go needs to find the profile and its folders.
+  'SystemRoot', 'SystemDrive', 'windir', 'ComSpec', 'PATHEXT', 'USERNAME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA',
+  'ProgramData', 'ProgramFiles',
+]);
+
+/**
+ * The environment for a container engine command: the ENGINE_ENV variables that `env` has.
+ * Windows names are matched without regard to case, as Windows does.
+ * @returns {Record<string, string>}
+ */
+export function engineEnv(env = process.env, platform = process.platform) {
+  const fold = platform === 'win32' ? (k) => k.toUpperCase() : (k) => k;
+  const keep = new Set(ENGINE_ENV.map(fold));
+  const out = {};
+  for (const [k, v] of Object.entries(env)) {
+    if (typeof v === 'string' && keep.has(fold(k))) out[k] = v;
+  }
+  return out;
+}
+
 const running = new Set();
 
 /** Ends the container engine commands still running (the run was stopped). */
@@ -117,7 +320,7 @@ function run(cmd, args) {
     let stderr = '';
     let child;
     try {
-      child = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'], shell: false, windowsHide: true });
+      child = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'], shell: false, windowsHide: true, env: engineEnv() });
     } catch (e) {
       resolve({ code: 127, stdout, stderr: String(e.message) });
       return;
@@ -260,20 +463,74 @@ export async function resolveImage(image, { workdir, host, gunzipFloor = GUNZIP_
   return { tarPath, name };
 }
 
+// Domain suffixes reserved for names that never resolve on the public internet: loopback
+// (RFC 6761), multicast DNS (RFC 6762), home networks (RFC 8375), private use (ICANN, 2024).
+const LOCAL_SUFFIXES = ['.localhost', '.local', '.home.arpa', '.internal'];
+
+/**
+ * The registry host of an image reference when it names a local or private network
+ * address, else null (Docker Hub, or a public name). The registry is the first path
+ * component when it has a `.` or `:`, is `localhost` or has a capital letter, as docker
+ * reads a reference; otherwise the image is on Docker Hub. A host is local when it is an
+ * IP literal (v6 in brackets; v4 in any form a resolver accepts, so any name whose last
+ * label is a number), `localhost`, a single label without a dot, or under a reserved
+ * suffix. A public name can still resolve to a private address; this does not ask DNS.
+ */
+export function localRegistry(ref) {
+  if (typeof ref !== 'string') return null;
+  const slash = ref.indexOf('/');
+  if (slash < 0) return null;
+  const first = ref.slice(0, slash);
+  if (!/[.:]/.test(first) && first !== 'localhost' && first === first.toLowerCase()) return null;
+  if (first.startsWith('[')) return first;
+  const host = first.replace(/:[0-9]*$/, '').toLowerCase().replace(/\.+$/, '');
+  const labels = host.split('.');
+  if (labels.length < 2 || /^(?:[0-9]+|0x[0-9a-f]*)$/.test(labels[labels.length - 1])
+    || LOCAL_SUFFIXES.some((s) => host.endsWith(s))) return first;
+  return null;
+}
+
+/** The last line an engine wrote to stderr, made short, or its exit code. */
+function engineMessage(r) {
+  const line = r.stderr.trim().split('\n').pop()?.trim() || `exit ${r.code}`;
+  return line.length > 300 ? `${line.slice(0, 300)}…` : line;
+}
+
 /**
  * `docker image inspect` of the base image, when it is present locally (or
- * after a pull, when `pull` is set), and the number of entries in its history;
- * null when the image cannot be inspected. Never throws.
- * @returns {Promise<{ inspect: string, historyCount: number|null }|null>}
+ * after a pull, when `pull` is set), and the number of entries in its history.
+ * A base image on a local or private registry is pulled only when it was named
+ * with --base (`explicit`): a FROM line comes from whoever wrote the Dockerfile,
+ * a pull request's included, and must not make the runner reach into its network.
+ * Null when the image cannot be inspected and there is nothing to say; when a
+ * pull was refused or failed, `inspect` is null and `warning` says why. Never throws.
+ * @returns {Promise<{ inspect: string|null, historyCount: number|null, warning?: string, pullWarning?: 'refused'|'failed' }|null>}
  */
-export async function inspectBase(engine, ref, { pull = false, platform = null } = {}) {
+export async function inspectBase(engine, ref, { pull = false, platform = null, explicit = false } = {}) {
   if (engine === null || !isImageReference(ref)) return null;
   let r = await run(engine, ['image', 'inspect', '--', ref]);
+  let warning;
+  /** @type {'refused'|'failed'|undefined} */
+  let pullWarning;
   if (r.code !== 0 && pull) {
-    const args = ['pull', '--quiet', ...(platform && PLATFORM.test(platform) ? ['--platform', platform] : []), '--', ref];
-    if ((await run(engine, args)).code === 0) r = await run(engine, ['image', 'inspect', '--', ref]);
+    const local = explicit ? null : localRegistry(ref);
+    if (local !== null) {
+      pullWarning = 'refused';
+      warning = `--pull-base: ${ref} was not pulled: its registry ${local} is a local or private address `
+        + '(an IP address, localhost or a name without a dot). Pull it before the run, or name it with --base.';
+    } else {
+      const args = ['pull', '--quiet', ...(platform && PLATFORM.test(platform) ? ['--platform', platform] : []), '--', ref];
+      const pulled = await run(engine, args);
+      if (pulled.code === 0) r = await run(engine, ['image', 'inspect', '--', ref]);
+      else {
+        pullWarning = 'failed';
+        warning = `--pull-base: ${engine} pull ${ref} failed: ${engineMessage(pulled)}`;
+      }
+    }
   }
-  if (r.code !== 0 || r.stdout.length >= ENGINE_OUTPUT_LIMIT) return null;
+  if (r.code !== 0 || r.stdout.length >= ENGINE_OUTPUT_LIMIT) {
+    return warning === undefined ? null : { inspect: null, historyCount: null, warning, pullWarning };
+  }
   const h = await run(engine, ['history', '--format', '{{.ID}}', '--', ref]);
   const entries = h.code === 0 ? h.stdout.split('\n').filter((l) => l.trim() !== '').length : 0;
   return { inspect: r.stdout, historyCount: entries > 0 ? entries : null };

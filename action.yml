@@ -61,6 +61,9 @@ inputs:
     description: With fix, safe (default) or review.
     required: false
     default: ''
+  engine:
+    description: "Container engine to run the image with: docker, podman or nerdctl (default: whichever is installed)."
+    required: false
   timeout:
     description: Seconds after which the analysis is stopped and the step fails (default 900; 0 for no limit).
     required: false

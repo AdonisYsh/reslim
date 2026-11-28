@@ -336,6 +336,142 @@ test('cli: image references are checked before a container engine sees them', as
   }
 });
 
+/**
+ * A stand-in container engine: a shell script that logs each call's arguments and
+ * environment, answers `image inspect` once the image is "present", and pulls (or fails to).
+ */
+async function fakeEngine() {
+  const { chmod, mkdtemp, readFile, rm, writeFile } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = await mkdtemp(join(tmpdir(), 'reslim-engine-'));
+  const engine = join(dir, 'docker');
+  const q = (s) => `'${s.replace(/'/g, "'\\''")}'`;
+  await writeFile(engine, `#!/bin/sh
+printf '%s\\n' "$*" >> ${q(join(dir, 'calls'))}
+env > ${q(join(dir, 'env'))}
+case "$1" in
+  image) if [ -f ${q(join(dir, 'present'))} ]; then echo '[{"Id":"sha256:0"}]'; exit 0; fi
+         echo 'Error: No such image' >&2; exit 1 ;;
+  pull) if [ -f ${q(join(dir, 'pull-fails'))} ]; then
+          echo 'pulling' >&2; echo 'Error response from daemon: unauthorized: authentication required' >&2; exit 1
+        fi
+        : > ${q(join(dir, 'present'))}; exit 0 ;;
+  history) echo a; echo b; exit 0 ;;
+esac
+exit 0
+`);
+  await chmod(engine, 0o755);
+  const read = async (name) => readFile(join(dir, name), 'utf8').catch(() => '');
+  return {
+    engine,
+    calls: async () => (await read('calls')).split('\n').filter(Boolean),
+    env: () => read('env'),
+    reset: async () => {
+      for (const name of ['calls', 'env', 'present', 'pull-fails']) await rm(join(dir, name), { force: true });
+    },
+    set: (name) => writeFile(join(dir, name), ''),
+    remove: () => rm(dir, { recursive: true, force: true }),
+  };
+}
+
+test('cli: a container engine is started with its own variables, not the job\'s secrets', async (t) => {
+  if (!isNode || process.platform === 'win32') t.skip('Node on a POSIX system only');
+  const { ENGINE_ENV, engineEnv, findEngine } = await import('../cli/acquire.mjs');
+  assert.deepEqual(engineEnv({ PATH: '/bin', GITHUB_TOKEN: 't', DOCKER_HOST: 'unix:///d', AWS_SECRET_ACCESS_KEY: 'k', https_proxy: 'p' }, 'linux'),
+    { PATH: '/bin', DOCKER_HOST: 'unix:///d', https_proxy: 'p' });
+  assert.deepEqual(engineEnv({ Path: 'C:\\w', SYSTEMROOT: 'C:\\Windows', NPM_TOKEN: 'n' }, 'win32'), { Path: 'C:\\w', SYSTEMROOT: 'C:\\Windows' });
+  assert.deepEqual(engineEnv({ Path: '/bin' }, 'linux'), {}, 'case matters outside Windows');
+  for (const name of ENGINE_ENV) assert.ok(!/TOKEN|SECRET|PASSWORD|PASSPHRASE|CREDENTIAL/i.test(name), name);
+
+  const fake = await fakeEngine();
+  const saved = { SOME_SECRET_TOKEN: process.env.SOME_SECRET_TOKEN, DOCKER_HOST: process.env.DOCKER_HOST, GITHUB_TOKEN: process.env.GITHUB_TOKEN };
+  try {
+    process.env.SOME_SECRET_TOKEN = 'canary';
+    process.env.GITHUB_TOKEN = 'canary';
+    process.env.DOCKER_HOST = 'unix:///run/fake-docker.sock';
+    assert.equal(await findEngine(fake.engine), fake.engine);
+    const env = await fake.env();
+    assert.ok(!env.includes('canary'), 'no secret reached the engine');
+    assert.match(env, /^DOCKER_HOST=unix:\/\/\/run\/fake-docker\.sock$/m);
+    assert.match(env, /^PATH=/m);
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    await fake.remove();
+  }
+});
+
+test('cli: --pull-base does not pull from a local or private registry a Dockerfile names', async (t) => {
+  if (!isNode || process.platform === 'win32') t.skip('Node on a POSIX system only');
+  const { inspectBase, localRegistry } = await import('../cli/acquire.mjs');
+  const local = {
+    '10.0.0.5:5000/x:1': '10.0.0.5:5000', '10.0.0.5/x': '10.0.0.5', 'localhost/x': 'localhost', 'localhost:5000/x': 'localhost:5000',
+    '[::1]:5000/x': '[::1]:5000', 'registry:5000/x': 'registry:5000', 'Registry/x': 'Registry', '127.1/x': '127.1', '0x7f.1/x': '0x7f.1',
+    'reg.localhost/x': 'reg.localhost', 'nas.local:5000/x': 'nas.local:5000', 'localhost./x': 'localhost.',
+  };
+  for (const [ref, registry] of Object.entries(local)) assert.equal(localRegistry(ref), registry, ref);
+  // Docker reads a first component without `.` or `:` as a Docker Hub namespace, not a host.
+  for (const ref of ['alpine', 'alpine:3', 'registry/x', 'library/alpine', 'docker.io/library/alpine:3', 'ghcr.io/o/x', 'registry.example:5000/a/b', 'localhost:5000']) {
+    assert.equal(localRegistry(ref), null, ref);
+  }
+
+  const fake = await fakeEngine();
+  try {
+    const pulls = async () => (await fake.calls()).filter((c) => c.startsWith('pull'));
+    for (const ref of ['10.0.0.5:5000/x:1', 'localhost/x', 'registry:5000/x']) {
+      await fake.reset();
+      const r = await inspectBase(fake.engine, ref, { pull: true });
+      assert.deepEqual(await pulls(), [], `${ref} was not pulled`);
+      assert.equal(r?.inspect, null, ref);
+      assert.match(r?.warning ?? '', /was not pulled: its registry .* is a local or private address/, ref);
+      assert.ok(r.warning.includes(ref), ref);
+    }
+    // Not a reference the engine is given at all.
+    await fake.reset();
+    assert.equal(await inspectBase(fake.engine, '[::1]:5000/x', { pull: true }), null);
+    assert.deepEqual(await fake.calls(), []);
+
+    for (const ref of ['docker.io/library/alpine:3', 'ghcr.io/o/x', 'registry/x']) {
+      await fake.reset();
+      const r = await inspectBase(fake.engine, ref, { pull: true, platform: 'linux/arm64' });
+      assert.deepEqual(await pulls(), [`pull --quiet --platform linux/arm64 -- ${ref}`], ref);
+      assert.equal(r?.inspect, '[{"Id":"sha256:0"}]\n', ref);
+      assert.equal(r.historyCount, 2);
+      assert.equal(r.warning, undefined);
+    }
+
+    // Named with --base, a local registry is the user's own choice.
+    await fake.reset();
+    const explicit = await inspectBase(fake.engine, '10.0.0.5:5000/x:1', { pull: true, explicit: true });
+    assert.deepEqual(await pulls(), ['pull --quiet -- 10.0.0.5:5000/x:1']);
+    assert.equal(explicit?.warning, undefined);
+    assert.ok(explicit.inspect !== null);
+
+    // An image already present is inspected wherever it came from; nothing is pulled.
+    await fake.reset();
+    await fake.set('present');
+    assert.ok((await inspectBase(fake.engine, '10.0.0.5:5000/x:1', { pull: true }))?.inspect);
+    assert.deepEqual(await pulls(), []);
+
+    // Without --pull-base nothing is pulled and nothing is said.
+    await fake.reset();
+    assert.equal(await inspectBase(fake.engine, 'ghcr.io/o/x'), null);
+    assert.deepEqual(await pulls(), []);
+
+    // A pull that fails says so, with the engine's last line.
+    await fake.reset();
+    await fake.set('pull-fails');
+    const failed = await inspectBase(fake.engine, 'ghcr.io/o/x', { pull: true });
+    assert.equal(failed?.inspect, null);
+    assert.equal(failed.warning, `--pull-base: ${fake.engine} pull ghcr.io/o/x failed: Error response from daemon: unauthorized: authentication required`);
+  } finally {
+    await fake.remove();
+  }
+});
+
 test('cli: the supervised command ends on time and never exits 1 for a failure of its own', async (t) => {
   if (!isNode) t.skip('Node only');
   const { timeoutOf } = await import('../cli/supervise.mjs');

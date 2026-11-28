@@ -5,37 +5,35 @@ there, and writes the Dockerfile change that removes them. Built for CI:
 offline, no dependencies, one command or one GitHub Action step.
 
 ```
-$ reslim myapp:ci -f Dockerfile
+$ reslim fixtures/real/run.tar -f fixtures/real/run.Dockerfile
+reslim 0.1.0
 
-Image    myapp:ci  linux/amd64
-Size     142.7 MB in 4 layers, 72.3 MB compressed
-           base image     78.2 MB  (1 layer)
-           your layers    64.5 MB  (3 layers)
+Image    reslim-fixture/run:1  linux/amd64
+Size     28.0 kB in 4 layers, 1.2 kB compressed
+Hidden   8.2 kB shipped but not visible in the final filesystem
 
 Layers
    #       size     hidden  source
-   0    78.2 MB   788.5 kB  base             #(nop) ADD file:eed88e94d6aa7c9da62836e137f889e03988c1a6b237b0cedb6ca…
-   1    55.3 MB          -  Dockerfile:2     RUN /bin/sh -c apt-get update
-   2     9.2 MB          -  Dockerfile:3     RUN /bin/sh -c apt-get install -y curl
-   3       21 B          -  Dockerfile:4     COPY hello.sh /usr/local/bin/hello.sh
+   0     8.6 kB          -  fixtures/real/run.Dockerfile:4 COPY rootfs/ /
+   1    16.4 kB     8.2 kB  fixtures/real/run.Dockerfile:5 RUN /bin/sh -c mk /opt/build/blob && mk /var/lib/apt/lists/index
+   3     3.0 kB          -  fixtures/real/run.Dockerfile:7 COPY app /app
 
-55.3 MB (38.7%) can be removed with no change in behaviour. A further 582.8 kB to 1.6 MB is possible with trade-offs to review.
+16.4 kB (58.5%) can be removed with no change in behaviour.
 
 SAFE: NO CHANGE IN BEHAVIOUR
 
-  R1  −55.3 MB  Dockerfile:2-3
-      Run apt-get update and the installs that use it as one RUN, and remove the package lists at its end (lines 2–3)
-      55.3 MB of package lists under /var/lib/apt/lists are stored in this layer.
+  R1 merge-create-delete  −8.2 kB  fixtures/real/run.Dockerfile:5-6
+      Merge the steps on lines 5–6 into one RUN so the files deleted on line 6 are never stored
+      8.2 kB stored by line 5 under /opt/build is deleted by line 6 but still shipped in its layer.
       Dockerfile:
-        -RUN apt-get update
-        -RUN apt-get install -y curl
-        +RUN apt-get update \
-        + && apt-get install -y curl \
-        + && rm -rf /var/lib/apt/lists/*
+        -RUN mk /opt/build/blob && mk /var/lib/apt/lists/index
+        -RUN rm /opt/build/blob
+        +RUN mk /opt/build/blob && mk /var/lib/apt/lists/index \
+        + && rm /opt/build/blob
 ```
 
 (Shortened: the full report also says where each layer's bytes come from, by
-package. Rebuilt with that change, the image is 55.3 MB smaller.)
+package, and lists a second safe rewrite for the same bytes.)
 
 Every recommendation has one of three levels:
 
@@ -75,10 +73,15 @@ SARIF, GitHub annotations), checks (`--max-size`, `--max-compressed-size`,
 
 Exit codes: 0 all checks passed, 1 a check failed, 2 usage or input error, 3
 the analysis itself failed (an internal error, the `--timeout` of 900 seconds,
-out of memory). Only 1 means the image is over a limit.
+out of memory), 130 or 143 when interrupted (SIGINT, SIGTERM). Only 1 means
+the image is over a limit.
 
 Needs Node 22 or newer. Nothing to install: clone the repository and run
-`bin/reslim.mjs`, or use the container image.
+`bin/reslim.mjs`, or use the container image `ghcr.io/adonisysh/reslim`, tagged
+`X.Y.Z` and `latest`. It is published from a `vX.Y.Z` git tag by
+`.github/workflows/release.yml`, after CI passes on that commit, with a
+provenance attestation and an SBOM. Pin the action to the commit SHA of a
+release (see the repository's Releases).
 
 ### GitHub Actions
 
@@ -103,6 +106,69 @@ as an artifact and pass it as `baseline` with `max-growth: 5%` to stop size
 regressions; a missing baseline file fails the step unless
 `allow-missing-baseline: true` is set (for the first run).
 
+Upload the SARIF report to code scanning. When the step ends with exit code 2
+or 3 it writes no report files, so the upload is guarded with `hashFiles`
+(which only sees files inside the workspace, hence the `report-dir`):
+
+```yaml
+permissions:
+  contents: read
+  security-events: write
+steps:
+  - run: docker build -t myapp:ci .
+  - id: reslim
+    uses: AdonisYsh/reslim@<commit SHA of a release>
+    with:
+      image: myapp:ci
+      dockerfile: Dockerfile
+      report-dir: reslim-reports
+  - if: always() && hashFiles('reslim-reports/report.sarif') != ''
+    uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+    with:
+      sarif_file: ${{ steps.reslim.outputs.sarif }}
+```
+
+Size baseline: keep the default branch's JSON report as an artifact, and
+compare pull requests against it.
+
+```yaml
+# on the default branch
+- id: reslim
+  uses: AdonisYsh/reslim@<commit SHA of a release>
+  with:
+    image: myapp:ci
+    dockerfile: Dockerfile
+    report-dir: reslim-reports
+- uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+  with:
+    name: reslim-baseline
+    path: reslim-reports/report.json
+
+# in a pull request (the job needs `permissions: actions: read`)
+- name: Fetch the default branch's report
+  env:
+    GH_TOKEN: ${{ github.token }}
+    BRANCH: ${{ github.event.repository.default_branch }}
+    WORKFLOW: ${{ github.workflow }}
+  run: |
+    run_id="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "$WORKFLOW" --branch "$BRANCH" \
+      --status success --limit 1 --json databaseId --jq '.[0].databaseId')"
+    if [ -n "$run_id" ]; then
+      gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name reslim-baseline --dir baseline || true
+    fi
+- uses: AdonisYsh/reslim@<commit SHA of a release>
+  with:
+    image: myapp:ci
+    dockerfile: Dockerfile
+    baseline: baseline/report.json
+    max-growth: 5%
+    allow-missing-baseline: true
+```
+
+The fetch step takes the newest successful run of the same workflow on the
+default branch. Until one has uploaded a report there is nothing to compare
+against, and `allow-missing-baseline` lets the check pass.
+
 ### Any other CI
 
 ```sh
@@ -114,14 +180,72 @@ docker save myapp:ci | docker run --rm -i --network none --read-only --tmpfs /tm
 The image holds the Node binary and this tool, no shell and no package
 manager, and needs neither the network nor a writable filesystem.
 
+## Versioning
+
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html). The
+Compatibility section of [CHANGELOG.md](CHANGELOG.md) lists what a major
+version protects: the CLI flags, the exit codes, the `schemaVersion` of the
+JSON report, and the action's inputs and outputs. The JSON report is
+described in [docs/json.md](docs/json.md) and fixed by
+[schemas/report.v1.schema.json](schemas/report.v1.schema.json). Text,
+Markdown and SARIF output and the wording of recommendations may change in
+any release.
+
+## Limits and configuration
+
+There is no configuration file: everything is a command-line option (or an
+action input).
+
+- **Environment**: `NO_COLOR` turns colour off (as does `--no-color`;
+  `FORCE_COLOR`, `TERM`, `COLORTERM`, `LANG`, `LC_ALL`, `LC_CTYPE` and `TZ`
+  are also passed to the analysis process, which sees nothing else).
+  Temporary files go where Node puts them (`TMPDIR` on Linux and macOS). An
+  input on another filesystem than `TMPDIR` is copied there, so `TMPDIR` needs
+  room for a copy of the image. The action reads its `INPUT_*` values and `GITHUB_OUTPUT`, `GITHUB_STEP_SUMMARY`,
+  `GITHUB_REPOSITORY`, `GITHUB_EVENT_NAME`, `GITHUB_EVENT_PATH`,
+  `GITHUB_API_URL` and `RUNNER_TEMP`, which the runner sets.
+- **Container engine**: only needed when the image is a reference, not an
+  archive. `--engine docker|podman|nerdctl` picks one; without it, docker if
+  `docker --version` runs, else podman.
+- **Engine environment**: the container engine (docker, podman, nerdctl) is
+  started with an allowlisted environment, not the job's. It gets what it needs
+  to find its daemon, socket, configuration and credentials files (`PATH`,
+  `HOME`, `XDG_*`, `DOCKER_*`, `CONTAINER*`, `REGISTRY_AUTH_FILE`,
+  `CONTAINERD_*`), a proxy and CA certificates (`HTTP(S)_PROXY`, `NO_PROXY`,
+  `SSL_CERT_FILE`, `SSL_CERT_DIR`), and on Windows the variables a process needs
+  to start; the list is `ENGINE_ENV` in `cli/acquire.mjs`. Nothing else is
+  passed on, so a credential helper that reads cloud keys from the environment
+  (`docker-credential-ecr-login` with `AWS_*`, `gcloud` with
+  `GOOGLE_APPLICATION_CREDENTIALS`) does not receive them. Log in to the registry
+  before running reslim: `docker login`, or for ECR
+  `aws ecr get-login-password | docker login --username AWS --password-stdin <registry>`.
+- **`--pull-base`**: pulls a base image only from a registry on the public
+  network. A `FROM` line comes from whoever wrote the Dockerfile, so it is not
+  pulled from an IP address, `localhost`, a name without a dot or a
+  `.local`/`.internal` host unless you name the base yourself with `--base`.
+  The report then has a `BASE_PULL_REFUSED` warning (or `BASE_PULL_FAILED`,
+  with the engine's last error line, when the pull itself failed).
+- **Input sizes**: the Dockerfile and `.dockerignore` up to 1 MiB each, the
+  output of `docker image inspect` up to 16 MiB, a baseline report up to
+  256 MiB. File names in an archive are capped at 4096 characters. A gzip'd
+  archive may unpack to 1 GiB plus 100 times its size
+  ([SECURITY.md](SECURITY.md)). A `.dockerignore` that is a directory or
+  another non-regular file stops the run with exit 2.
+- **Time**: the run ends after `--timeout` seconds, 900 by default (0 means
+  no limit).
+- **Platforms**: CI tests Linux. macOS and Windows are untested.
+
 ## Security
 
 The image, the Dockerfile and the working directory are treated as hostile.
-The analysis runs in a second process that can read the files named on the
-command line, write one temporary directory, and nothing else: it cannot start
-a program, and it does not see the job's environment. Symbolic links that lead
-out of the working directory are refused, nothing from the inputs reaches a
-log, a pull request comment or a report unescaped, and credentials in the
+The analysis runs in a second process that can read copies of the tool's code
+and of the input files, write a work directory beside those copies, and
+nothing else: it cannot start a program, and it does not see the job's
+environment. The copies sit in a new temporary directory whose name includes
+128 random bits, and no link is in it ([SECURITY.md](SECURITY.md) gives the
+reason). A path that enters the working directory and leaves it again through
+a symbolic link is refused, nothing from the inputs reaches a log, a pull
+request comment or a report unescaped, and credentials in the
 image's history are printed as `***`. [SECURITY.md](SECURITY.md) has the
 threat model, what is and is not defended, and how to report a problem.
 
@@ -142,9 +266,7 @@ rewrite it then builds the fixed Dockerfile and checks that the image shrank
 by the predicted number of bytes, that every remaining file has the same
 content, owner and mode, and that a second run finds nothing left.
 
-On the last full run all 101 passed. 45 images had safe rewrites: rebuilt,
-they were 1,351.0 MB smaller in total against a predicted 1,350.8 MB, and no
-image of the third group got safe advice. Five cases are marked as known
+101 of 101 passed on 2026-11-28 (commit f71e104). Five cases are marked as known
 limits: what they contain is only avoidable if one knows what the image is for.
 
 `tests/adversarial.test.js` and `tests/sandbox.test.js` hold the inputs built

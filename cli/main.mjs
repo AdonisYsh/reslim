@@ -12,7 +12,7 @@
 
 import { applyAll } from '../engine/dockerfile-edit.js';
 import { parseDockerfile } from '../engine/dockerfile.js';
-import { EngineError } from '../engine/errors.js';
+import { EngineError, WarningCode, makeWarning } from '../engine/errors.js';
 import { analyze } from '../engine/pipeline.js';
 import { REPORT_SCHEMA_VERSION, buildReport } from '../engine/report.js';
 import { RULE_ORDER, fmt } from '../engine/rules.js';
@@ -64,6 +64,37 @@ function baseReference(model) {
   // The FROM line is the Dockerfile author's: only a plain reference goes anywhere near the engine.
   if (!raw || raw === 'scratch' || !isImageReference(raw)) return null;
   return { ref: raw, platform: stage.from.platform && !/[$]/.test(stage.from.platform) ? stage.from.platform : null };
+}
+
+/**
+ * The warning for a --pull-base pull that inspectBase refused or the engine failed. The text carries a
+ * reference from the Dockerfile and the engine's stderr: it is capped here and reaches every output
+ * through the renderers' escaping, like any other warning.
+ * @returns {import('../engine/types.js').Warning|null}
+ */
+function baseWarning(text, kind) {
+  if (typeof text !== 'string' || text === '') return null;
+  const message = text.length > 600 ? `${text.slice(0, 600)}…` : text;
+  const code = kind === 'refused' ? WarningCode.BASE_PULL_REFUSED : WarningCode.BASE_PULL_FAILED;
+  return makeWarning('cli', code, 'warn', message);
+}
+
+/** The most bytes of markdown appended to the job summary; the supervisor's own limit (SUMMARY_LIMIT) is 1 MiB. */
+export const SUMMARY_BYTES = 900_000;
+
+/**
+ * Markdown for the job summary: `render(maxLength)` is asked for text of at most SUMMARY_BYTES
+ * characters, and again for fewer while the text, counted in bytes, is still over.
+ * @param {(maxLength: number) => string} render
+ */
+export function markdownForSummary(render, limit = SUMMARY_BYTES) {
+  let maxLength = limit;
+  let text = render(maxLength);
+  for (let i = 0; i < 8 && Buffer.byteLength(text) > limit; i++) {
+    maxLength = Math.floor((maxLength * limit) / Buffer.byteLength(text)) - 1;
+    text = render(maxLength);
+  }
+  return text;
 }
 
 /**
@@ -146,16 +177,20 @@ export async function run(plan, io, host) {
 
     let baseInspect = null;
     let baseHistoryCount = null;
+    let basePullWarning = null;
     const useBase = (found) => {
       if (found === null) return;
       baseInspect = found.inspect;
       baseHistoryCount = found.historyCount;
+      basePullWarning = baseWarning(found.warning, found.pullWarning);
     };
     if (plan.baseFile !== null) baseInspect = await readTextFile(plan.baseFile, 'base inspect', INSPECT_LIMIT, o.base);
     else if (plan.baseRef !== null) {
       const engine = await host.engine();
       useBase(await host.inspectBase(plan.baseRef));
-      if (baseInspect === null) throw new InputError(`--base ${o.base}: not a file and not an image ${engine ?? 'a container engine'} can inspect`);
+      if (baseInspect === null) {
+        throw new InputError(`--base ${o.base}: not a file and not an image ${engine ?? 'a container engine'} can inspect${basePullWarning === null ? '' : ` (${basePullWarning.message})`}`);
+      }
     } else if (dockerfile !== null && await host.engine() !== null) {
       const base = baseReference(parseDockerfile(dockerfile));
       if (base !== null) useBase(await host.inspectBase(base.ref, base.platform));
@@ -178,6 +213,7 @@ export async function run(plan, io, host) {
       result = await analyze({ ...input, baseInspect: null, baseHistoryCount: null });
     }
     const { report, ops } = buildReport(result, { ignore: o.ignore, toolVersion: plan.version });
+    if (basePullWarning !== null) report.warnings.push(basePullWarning);
     report.meta = { ...report.meta, dockerfilePath: dockerfilePath === null ? null : shownDockerfile };
 
     if (o.limits.maxCompressedSize !== null && report.totals.compressedBytes === null && result.mode === 'full') {
@@ -224,10 +260,12 @@ export async function run(plan, io, host) {
       const fixed = applyAll(result.ctx.model, sets);
       const target = o['fix-output'] ?? dockerfilePath;
       const changed = fixed.text !== result.ctx.model.text;
-      if (changed) await host.write('fix', restoreText(fixed.text, source));
+      // Read and work out everything first; nothing is written unless all of it was readable.
+      const fixText = changed ? restoreText(fixed.text, source) : null;
       let ignoreNote = '';
+      let ignoreText = null;
       if (fixed.dockerignore.length > 0) {
-        const current = await readTextFile(plan.dockerignore, '.dockerignore', DOCKERIGNORE_LIMIT).catch((e) => {
+        const current = await readTextFile(plan.dockerignore, '.dockerignore', DOCKERIGNORE_LIMIT, plan.dockerignoreShown ?? plan.dockerignore).catch((e) => {
           if (/no such file$/.test(e.message)) return '';
           throw e;
         });
@@ -235,14 +273,16 @@ export async function run(plan, io, host) {
         const have = new Set(current.split(/\r?\n/).map((l) => l.trim()));
         const add = fixed.dockerignore.filter((l) => !have.has(l));
         if (add.length > 0) {
-          await host.write('dockerignore', `${current}${current === '' || current.endsWith('\n') ? '' : nl}${add.join(nl)}${nl}`);
-          ignoreNote = `; added ${add.join(', ')} to ${plan.dockerignore}`;
+          ignoreText = `${current}${current === '' || current.endsWith('\n') ? '' : nl}${add.join(nl)}${nl}`;
+          ignoreNote = `; added ${add.join(', ')} to ${plan.dockerignoreShown ?? plan.dockerignore}`;
         }
       }
+      if (ignoreText !== null) await host.write('dockerignore', ignoreText);
+      if (fixText !== null) await host.write('fix', fixText);
       const saved = report.recommendations.filter((r) => fixed.applied.includes(r.id) && r.countsTowardTotal && r.prediction.kind === 'exact')
         .reduce((s, r) => s + r.prediction.bytes, 0);
       fixNote = changed || ignoreNote
-        ? `Fixed ${target}: applied ${fixed.applied.join(', ')} (${fmt(saved)} measured saving; rebuild to take effect)${ignoreNote}.`
+        ? `Fixed ${target}: applied ${fixed.applied.join(', ')} (${fmt(saved)} predicted saving; rebuild to take effect)${ignoreNote}.`
         : 'Nothing to fix automatically.';
       for (const s of fixed.skipped) fixNote += `\nNot applied: ${s.id} (${s.reason}).`;
       const edited = report.alignment.editedLines;
@@ -259,11 +299,13 @@ export async function run(plan, io, host) {
 
     const view = { dockerfile: shownDockerfile, gates, comparison, verbose: Boolean(o.verbose) };
     const markdown = () => renderMarkdown(report, view);
+    // The job summary (GITHUB_STEP_SUMMARY) is appended to, and the supervisor refuses more than 1 MiB of it.
+    const summary = () => markdownForSummary((maxLength) => renderMarkdown(report, { ...view, maxLength }));
     const json = () => safeJson(report);
     const sarif = () => renderSarif(report, view);
     if (plan.outputs.json !== null) await host.write('json', json());
     if (plan.outputs.sarif !== null) await host.write('sarif', sarif());
-    if (plan.outputs.markdown !== null) await host.write('markdown', markdown());
+    if (plan.outputs.markdown !== null) await host.write('markdown', plan.outputs.markdownAppend ? summary() : markdown());
     const color = o.format === 'text' && Boolean(io.stdout.isTTY) && !o['no-color'] && !process.env.NO_COLOR;
     if (o.format === 'text') io.stdout.write(renderText(report, { ...view, color }));
     else if (o.format === 'markdown') io.stdout.write(markdown());

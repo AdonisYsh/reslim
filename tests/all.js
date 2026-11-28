@@ -28,6 +28,9 @@ import './cli-safety.test.js';
 import './real-archive.test.js';
 import './sandbox.test.js';
 import './adversarial.test.js';
+import './apt-logs.test.js';
+import './zstd.test.js';
+import './host.test.js';
 
 import { run } from './runner.js';
 

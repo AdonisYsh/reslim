@@ -8,7 +8,7 @@
 import { test, assert } from './runner.js';
 import { FIXTURE_NAMES, readText } from './env.js';
 import { analyze, analyzeIndex } from '../engine/pipeline.js';
-import { TarBuilder, buildImage } from './helpers/tar-builder.js';
+import { TarBuilder, buildImage, gzip } from './helpers/tar-builder.js';
 import { bytesToSource } from './helpers/source.js';
 import { loadImage, runPipeline } from './helpers/fixture-pipeline.js';
 
@@ -131,4 +131,45 @@ test('pipeline: analyze on a synthetic tar hashes the size-collision candidates'
   assert.equal(unhashed.meta.hashingRan, false);
   assert.ok(unhashed.ctx.index.files.every((f) => f.hash === null), 'no hashes without the hash pass');
   assert.ok(!unhashed.ctx.waste.some((f) => f.proof === 'hash'));
+});
+
+// ---------------------------------------------------------------- gzipped apt history logs
+
+const APT_STATUS = 'Package: curl\nStatus: install ok installed\nArchitecture: amd64\nVersion: 7.88\nInstalled-Size: 100\n\n';
+const APT_EVENT = 'Start-Date: 2026-01-01  00:00:00\nCommandline: apt-get install -y curl\nInstall: curl:amd64 (7.88)\nEnd-Date: 2026-01-01  00:00:05\n\n';
+
+async function aptImage(logPath, logBytes) {
+  const built = await buildImage({
+    layers: [tar((b) => b
+      .dir('var/').dir('var/lib/').dir('var/lib/dpkg/').dir('var/log/').dir('var/log/apt/')
+      .file('var/lib/dpkg/status', APT_STATUS)
+      .file(logPath, logBytes))],
+  });
+  return bytesToSource(built.tar, { name: 'apt.tar' });
+}
+
+test('pipeline: a gzipped apt history log gives the same result as the plain history.log', async () => {
+  const plain = await analyze({ source: await aptImage('var/log/apt/history.log', APT_EVENT), options: { hash: false } });
+  const zipped = await analyze({ source: await aptImage('var/log/apt/history.log.1.gz', await gzip(new TextEncoder().encode(APT_EVENT))), options: { hash: false } });
+
+  const events = zipped.ctx.packages.events;
+  assert.equal(events.length, 1, 'the compressed log yields its event');
+  assert.equal(events[0].commandLine, 'apt-get install -y curl');
+  assert.deepEqual(events[0].installed, ['curl']);
+  assert.equal(events[0].changeLayer, 0);
+  assert.deepEqual(events, plain.ctx.packages.events, 'same events as the uncompressed log');
+  assert.ok(!zipped.warnings.some((w) => /^APT_LOG_GZIP/.test(w.code)), 'no gzip warning');
+  assert.ok(!zipped.warnings.some((w) => w.code === 'APT_LOG_GZIP'), 'the log is not skipped as compressed');
+});
+
+test('pipeline: a corrupt gzipped apt history log warns APT_LOG_GZIP_FAILED and the run completes', async () => {
+  const good = await gzip(new TextEncoder().encode(APT_EVENT));
+  const bad = good.slice(0, 10).map((x, i) => (i < 2 ? x : x ^ 0xff)); // keep the magic, break the stream
+  const res = await analyze({ source: await aptImage('var/log/apt/history.log.1.gz', bad), options: { hash: false } });
+  assert.equal(res.mode, 'full');
+  const w = res.warnings.filter((x) => x.code === 'APT_LOG_GZIP_FAILED');
+  assert.equal(w.length, 1);
+  assert.equal(w[0].details.path, 'var/log/apt/history.log.1.gz');
+  assert.deepEqual(res.ctx.packages.events, [], 'no events from an unreadable log');
+  assert.ok(res.ctx.packages.packages.some((p) => p.name === 'curl'), 'the dpkg status is still read');
 });

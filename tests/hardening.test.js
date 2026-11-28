@@ -219,6 +219,121 @@ test('action: started through a symbolic link, it still runs (a missing image in
   }
 }, { timeoutMs: 30_000 });
 
+test('action: the github-token, the other inputs and the runner credentials do not reach the container engine', async (t) => {
+  if (!isNode || process.platform === 'win32') t.skip('Node on a POSIX system only (the engine is a shell script)');
+  const { mkdtemp, readFile, realpath, rm, writeFile } = await import('node:fs/promises');
+  const { spawn } = await import('node:child_process');
+  const { tmpdir } = await import('node:os');
+  const { delimiter, join } = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'reslim-test-')));
+  try {
+    const dump = join(dir, 'engine-env');
+    // A docker that answers --version, records its environment on every call and has no image.
+    await writeFile(join(dir, 'docker'), `#!/bin/sh\nenv >> '${dump}'\n[ "$1" = --version ] && exit 0\necho 'Error: No such image: example:latest' >&2\nexit 1\n`, { mode: 0o755 });
+    await writeFile(join(dir, 'output'), '');
+    const r = await new Promise((resolve) => {
+      const child = spawn(process.execPath, [fileURLToPath(new URL('../action/main.mjs', import.meta.url))], {
+        cwd: dir,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: {
+          PATH: `${dir}${delimiter}${process.env.PATH ?? ''}`, HOME: dir, RUNNER_TEMP: dir, GITHUB_OUTPUT: join(dir, 'output'),
+          DOCKER_HOST: 'unix:///kept-canary.sock', GITHUB_REPOSITORY: 'o/r', GITHUB_EVENT_NAME: 'push',
+          INPUT_IMAGE: 'example:latest', 'INPUT_GITHUB-TOKEN': 'canary-token', INPUT_COMMENT: 'true', INPUT_TIMEOUT: '60',
+          ACTIONS_RUNTIME_TOKEN: 'canary-runtime', ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'canary-oidc',
+        },
+      });
+      let out = '';
+      child.stdout.on('data', (d) => { out += d; });
+      child.stderr.on('data', (d) => { out += d; });
+      child.on('exit', (code) => resolve({ code, out }));
+    });
+    assert.equal(r.code, 2, r.out);
+    const env = await readFile(dump, 'utf8');
+    assert.match(env, /^DOCKER_HOST=unix:\/\/\/kept-canary\.sock$/m, 'the engine is started, with the environment it needs');
+    assert.match(env, /^HOME=/m);
+    assert.ok(!env.includes('canary-token'), 'the github-token reaches the engine');
+    assert.ok(!/^INPUT_/m.test(env), 'an action input reaches the engine');
+    assert.ok(!env.includes('canary-runtime') && !env.includes('canary-oidc'), 'a runner credential reaches the engine');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}, { timeoutMs: 60_000 });
+
+test('action: the command environment drops every input and the runner credentials, whatever their case', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { commandEnv } = await import('../action/main.mjs');
+  const env = commandEnv({
+    PATH: '/bin', HOME: '/h', DOCKER_CONFIG: '/d', GITHUB_STEP_SUMMARY: '/s', 'INPUT_GITHUB-TOKEN': 't', input_image: 'i',
+    ACTIONS_RUNTIME_TOKEN: 'r', actions_id_token_request_token: 'o', ACTIONS_RUNTIME_URL: 'u',
+  });
+  assert.deepEqual(env, { PATH: '/bin', HOME: '/h', DOCKER_CONFIG: '/d', GITHUB_STEP_SUMMARY: '/s', ACTIONS_RUNTIME_URL: 'u' });
+});
+
+test('action: only the workflow bot\'s report from this step, or one without a key, is a comment to replace', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { commentKey, isOwnComment } = await import('../action/main.mjs');
+  const marker = '<!-- reslim-report -->';
+  const env = { GITHUB_WORKFLOW_REF: 'o/r/.github/workflows/ci.yml@refs/pull/7/merge', GITHUB_JOB: 'size', GITHUB_ACTION: 'reslim' };
+  const key = commentKey(env, 'ghcr.io/o/app:pr-7');
+  assert.match(key, /^[0-9a-f]{64}$/);
+  // Another run of the same step, with a new tag or a digest: the same key.
+  assert.equal(commentKey({ ...env, GITHUB_WORKFLOW_REF: 'o/r/.github/workflows/ci.yml@refs/pull/8/merge' }, 'ghcr.io/o/app@sha256:ab'), key);
+  assert.equal(commentKey({ ...env, GITHUB_JOB: 'size' }, 'localhost:5000/o/app:1'), commentKey(env, 'localhost:5000/o/app'));
+  // Another workflow, job, step or image: another key.
+  const other = commentKey({ ...env, GITHUB_WORKFLOW_REF: 'o/r/.github/workflows/nightly.yml@refs/heads/main' }, 'ghcr.io/o/app:pr-7');
+  for (const k of [other, commentKey({ ...env, GITHUB_JOB: 'lint' }, 'ghcr.io/o/app'), commentKey({ ...env, GITHUB_ACTION: 'reslim_2' }, 'ghcr.io/o/app'), commentKey(env, 'ghcr.io/o/web')]) {
+    assert.notEqual(k, key);
+  }
+
+  const bot = { login: 'github-actions[bot]', type: 'Bot' };
+  const report = (k) => `${marker}\n### reslim\nbody\n<!-- reslim-key: ${k} -->\n`;
+  const installation = { viewer: null, key };
+  assert.ok(isOwnComment({ body: report(key), user: bot }, installation), 'our bot comment with our key');
+  assert.ok(isOwnComment({ body: report(key).replace(/\n/g, '\r\n'), user: bot }, installation), 'line endings rewritten');
+  assert.ok(isOwnComment({ body: `${marker}\nan old report\n`, user: bot }, installation), 'a report from before keys');
+  assert.ok(!isOwnComment({ body: report(other), user: bot }, installation), 'another workflow\'s report');
+  const app = { login: 'my-app[bot]', type: 'Bot' };
+  assert.ok(isOwnComment({ body: report(key), user: app }, installation), 'a GitHub App token: its own bot, with this step\'s key');
+  assert.ok(!isOwnComment({ body: report(other), user: app }, installation), 'another app\'s bot with another key');
+  assert.ok(!isOwnComment({ body: `${marker}\nno key\n`, user: app }, installation), 'another app\'s bot without a key');
+  assert.ok(!isOwnComment({ body: report(key), user: { login: 'github-actions[bot]', type: 'User' } }, installation), 'a user named like the bot');
+  assert.ok(!isOwnComment({ body: report(key), user: { login: 'mallory', type: 'User' } }, installation), 'a person copying the text');
+  assert.ok(!isOwnComment({ body: `quoted: ${report(key)}`, user: bot }, installation), 'the marker not at the start');
+  // A user token: that user's report with this key or none, nobody else's.
+  assert.ok(isOwnComment({ body: report(key), user: { login: 'ci-user', type: 'User' } }, { viewer: 'ci-user', key }));
+  assert.ok(!isOwnComment({ body: report(other), user: { login: 'ci-user', type: 'User' } }, { viewer: 'ci-user', key }));
+  assert.ok(!isOwnComment({ body: report(key), user: bot }, { viewer: 'ci-user', key }));
+});
+
+test('action: the comment carries its key, and the report with this key is replaced before one without', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { commentKey, upsertComment } = await import('../action/main.mjs');
+  const marker = '<!-- reslim-report -->';
+  const key = commentKey({ GITHUB_WORKFLOW: 'CI', GITHUB_JOB: 'size' }, 'app:1');
+  const other = commentKey({ GITHUB_WORKFLOW: 'Nightly', GITHUB_JOB: 'size' }, 'app:1');
+  const bot = { login: 'github-actions[bot]', type: 'Bot' };
+  const run = async (comments) => {
+    const calls = [];
+    const request = async (method, path, body) => {
+      calls.push([method, path.split('?')[0], body?.body ?? null]);
+      if (path === '/user') throw new Error('GET /user: HTTP 403');
+      if (method === 'GET') return comments.slice((Number(/[?&]page=(\d+)/.exec(path)[1]) - 1) * 100).slice(0, 100);
+      return { id: 999 };
+    };
+    const result = await upsertComment({ repo: 'o/r', number: 7, body: `${marker}\nnew\n`, key, request });
+    return { result, last: calls[calls.length - 1] };
+  };
+  const legacy = { id: 1, body: `${marker}\nold\n`, user: bot };
+  const theirs = { id: 2, body: `${marker}\nnightly\n<!-- reslim-key: ${other} -->\n`, user: bot };
+  const ours = { id: 3, body: `${marker}\nold\n<!-- reslim-key: ${key} -->\n`, user: bot };
+  const sent = `${marker}\nnew\n<!-- reslim-key: ${key} -->\n`;
+  assert.deepEqual(await run([legacy, theirs, ours]), { result: 'updated', last: ['PATCH', '/repos/o/r/issues/comments/3', sent] });
+  assert.deepEqual(await run([theirs, legacy]), { result: 'updated', last: ['PATCH', '/repos/o/r/issues/comments/1', sent] });
+  assert.deepEqual(await run([theirs]), { result: 'created', last: ['POST', '/repos/o/r/issues/7/comments', sent] });
+  await assert.rejects(upsertComment({ repo: 'o/r', number: 7, body: 'b', key: 'not-a-key', request: async () => [] }), { message: /sha256/ });
+});
+
 test('options: an output option given - is a usage error, not a file named -', async (t) => {
   if (!isNode) t.skip('Node only');
   const { readOptions, UsageError } = await import('../cli/options.mjs');

@@ -13,12 +13,11 @@ permissions:
 
 jobs:
   ci:
-    # The caller has to grant what the called jobs ask for. The action job asks
-    # for pull-requests: write, and posts nothing here: its comment is for pull
-    # requests only.
+    # The caller has to grant what the called jobs ask for; none asks for more
+    # than reading the repository (pull request comments are posted by
+    # pr-report.yml, which runs no code from the pull request).
     permissions:
       contents: read
-      pull-requests: write # asked for by the action job in ci.yml, unused on a tag
     uses: ./.github/workflows/ci.yml # zizmor: ignore[self-repository] the workflow of this very commit is what is under test
 
   image:

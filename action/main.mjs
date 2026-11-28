@@ -8,7 +8,7 @@
 // published only when this run produced it.
 
 import { spawn } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { appendFile, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -26,6 +26,32 @@ const COMMENT_PAGES = 10;
 
 const input = (name) => (process.env[`INPUT_${name.toUpperCase()}`] ?? '').trim();
 const flag = (name) => input(name).toLowerCase() === 'true';
+
+// The token is read once, by `takeToken`, and taken out of this process's environment: nothing this
+// action starts (the command, and the container engine the command starts) needs it.
+let githubToken = '';
+function takeToken() {
+  githubToken = input('github-token');
+  for (const key of Object.keys(process.env)) if (key.toUpperCase() === 'INPUT_GITHUB-TOKEN') delete process.env[key];
+}
+
+// The runner's own credentials (its cache and artifact service, an OIDC token), which no engine command needs.
+const RUNNER_SECRETS = new Set(['ACTIONS_RUNTIME_TOKEN', 'ACTIONS_ID_TOKEN_REQUEST_TOKEN']);
+
+/**
+ * The environment the command is started with: this one without the action's inputs (the command is
+ * given every input as an option) and without the runner's credentials. The rest (PATH, HOME, DOCKER_*,
+ * GITHUB_*) is kept for the command and the container engine it starts.
+ */
+export function commandEnv(env) {
+  const out = {};
+  for (const [key, value] of Object.entries(env)) {
+    const upper = key.toUpperCase();
+    if (upper.startsWith('INPUT_') || RUNNER_SECRETS.has(upper)) continue;
+    out[key] = value;
+  }
+  return out;
+}
 
 // Workflow command data, escaped as the runner unescapes it.
 const escapeData = (s) => visible(s, { newlines: true }).replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
@@ -49,7 +75,7 @@ async function setOutputs(values) {
 
 function runCommand(args) {
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, [BIN, ...args], { stdio: 'inherit', windowsHide: true });
+    const child = spawn(process.execPath, [BIN, ...args], { stdio: 'inherit', env: commandEnv(process.env), windowsHide: true });
     child.on('error', () => resolve(3));
     child.on('exit', (code) => resolve(Number.isInteger(code) ? code : 3));
   });
@@ -76,44 +102,90 @@ async function api(method, path, token, body) {
 }
 
 /** Posts the report on the pull request, replacing the comment an earlier run of this action left. */
-async function comment(body) {
-  const token = input('github-token');
+async function comment(body, image) {
+  const token = githubToken;
   const repo = process.env.GITHUB_REPOSITORY ?? '';
   if (!token) throw new Error('no github-token');
   const event = JSON.parse(await readFile(process.env.GITHUB_EVENT_PATH, 'utf8'));
-  await upsertComment({ repo, number: event?.pull_request?.number, body, request: (method, path, payload) => api(method, path, token, payload) });
+  await upsertComment({
+    repo, number: event?.pull_request?.number, body, key: commentKey(process.env, image),
+    request: (method, path, payload) => api(method, path, token, payload),
+  });
+}
+
+// The account that posts with a workflow's GITHUB_TOKEN.
+const ACTIONS_BOT = 'github-actions[bot]';
+// The hidden last line of a report comment, naming the step that posted it.
+const KEY_LINE = /\r?\n<!-- reslim-key: ([0-9a-f]{64}) -->\s*$/;
+
+/**
+ * The key of the step posting a report: its workflow file (else name), job and step, and the image's
+ * name without its tag or digest, which tells matrix legs apart but stays the same from run to run.
+ * It tells this step's report from another workflow's; it is not a secret.
+ */
+export function commentKey(env, image) {
+  const workflow = (env.GITHUB_WORKFLOW_REF ?? '').replace(/@.*$/, '') || (env.GITHUB_WORKFLOW ?? '');
+  const name = String(image ?? '').replace(/@[^@]*$/, '').replace(/:[^:/]*$/, '');
+  return createHash('sha256').update(JSON.stringify([workflow, env.GITHUB_JOB ?? '', env.GITHUB_ACTION ?? '', name])).digest('hex');
 }
 
 /**
- * Creates the report comment on a pull request, or replaces the one an earlier run left.
+ * Whether `c` is a report comment this step may replace: it starts with the marker, it was written by
+ * the token's user (`viewer`) or, for an installation token (which has no user), by the workflow bot,
+ * and it carries `key` or no key at all (a report from before reports carried one).
+ * Anyone can post a comment that starts with the marker, and any app's bot one with a key in it.
+ */
+export function isOwnComment(c, { viewer, key }) {
+  if (typeof c?.body !== 'string' || !c.body.startsWith(MARKDOWN_MARKER)) return false;
+  const found = KEY_LINE.exec(c.body)?.[1] ?? null;
+  if (viewer !== null) return c.user?.login === viewer && (found === null || found === key);
+  if (c.user?.type !== 'Bot') return false;
+  // The Actions bot: its keyless comments are the ones earlier versions wrote. Another app's bot (an
+  // installation token of a GitHub App, which cannot read /user) only with this step's own key.
+  if (c.user?.login === ACTIONS_BOT) return found === null || found === key;
+  return key !== undefined && found === key;
+}
+
+/**
+ * Creates the report comment on a pull request, or replaces the one an earlier run of this step left.
+ * `key` (from `commentKey`) is written into the comment as a hidden last line.
  * `request(method, path, body?)` performs one GitHub REST call and returns its JSON.
  * @returns {Promise<'created'|'updated'>}
  */
-export async function upsertComment({ repo, number, body, request }) {
+export async function upsertComment({ repo, number, body, key, request }) {
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) throw new Error('GITHUB_REPOSITORY is not owner/name');
   if (!Number.isInteger(number)) throw new Error('the event has no pull request number');
+  if (key !== undefined && !/^[0-9a-f]{64}$/.test(key)) throw new Error('the comment key is not a sha256 hex digest');
+  const text = key === undefined ? body : `${body}${body.endsWith('\n') ? '' : '\n'}<!-- reslim-key: ${key} -->\n`;
 
-  // Anyone can post a comment that starts with the marker. Only one written by this token's user is
-  // replaced, or, for an installation token (which has no user), one written by a bot.
   const viewer = await request('GET', '/user').then((u) => u?.login ?? null, () => null);
-  const ours = (c) => typeof c?.body === 'string' && c.body.startsWith(MARKDOWN_MARKER)
-    && (viewer !== null ? c.user?.login === viewer : c.user?.type === 'Bot');
-  let existing = null;
-  for (let page = 1; page <= COMMENT_PAGES && existing === null; page++) {
+  // A comment with this key is taken over one without (the first found of either).
+  let keyed = null;
+  let unkeyed = null;
+  for (let page = 1; page <= COMMENT_PAGES && keyed === null; page++) {
     const batch = await request('GET', `/repos/${repo}/issues/${number}/comments?per_page=100&page=${page}`);
     if (!Array.isArray(batch) || batch.length === 0) break;
-    existing = batch.find(ours) ?? null;
+    for (const c of batch) {
+      if (!isOwnComment(c, { viewer, key }) || !Number.isInteger(c.id)) continue;
+      if (KEY_LINE.test(c.body)) {
+        keyed = c;
+        break;
+      }
+      unkeyed ??= c;
+    }
     if (batch.length < 100) break;
   }
-  if (existing !== null && Number.isInteger(existing.id)) {
-    await request('PATCH', `/repos/${repo}/issues/comments/${existing.id}`, { body });
+  const existing = keyed ?? unkeyed;
+  if (existing !== null) {
+    await request('PATCH', `/repos/${repo}/issues/comments/${existing.id}`, { body: text });
     return 'updated';
   }
-  await request('POST', `/repos/${repo}/issues/${number}/comments`, { body });
+  await request('POST', `/repos/${repo}/issues/${number}/comments`, { body: text });
   return 'created';
 }
 
 async function main() {
+  takeToken();
   const image = input('image');
   if (!image) {
     annotate('error', 'the `image` input is required');
@@ -144,7 +216,7 @@ async function main() {
     }
     args.push('--dockerfile', dockerfile);
   }
-  for (const name of ['context', 'base', 'max-size', 'max-compressed-size', 'max-savings', 'ignore', 'timeout', 'fix-level']) {
+  for (const name of ['context', 'base', 'max-size', 'max-compressed-size', 'max-savings', 'ignore', 'timeout', 'fix-level', 'engine']) {
     if (input(name)) args.push(`--${name}`, input(name));
   }
   if (flag('pull-base')) args.push('--pull-base');
@@ -211,7 +283,7 @@ async function main() {
   const isPullRequest = ['pull_request', 'pull_request_target'].includes(process.env.GITHUB_EVENT_NAME ?? '');
   if (flag('comment') && isPullRequest) {
     try {
-      await comment(renderMarkdown(report, { ...view, maxLength: COMMENT_LIMIT }));
+      await comment(renderMarkdown(report, { ...view, maxLength: COMMENT_LIMIT }), image);
     } catch (e) {
       // A pull request from a fork has a read-only token: the report is still in the job summary.
       annotate('warning', `could not post the pull request comment (${e.message}); it needs \`pull-requests: write\``);

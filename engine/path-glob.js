@@ -14,6 +14,18 @@
 
 const SPECIAL = /[.+^${}()|\\?[\]]/g;
 
+// Every pattern list is tried on the same path in turn (junk tries one row after another):
+// the path is split once, not once per pattern. The parts are never modified.
+let lastPath = null;
+let lastParts = [];
+function partsOf(path) {
+  if (path !== lastPath) {
+    lastPath = path;
+    lastParts = path.split('/');
+  }
+  return lastParts;
+}
+
 function segmentTest(seg) {
   if (!seg.includes('*')) return (s) => s === seg;
   const parts = seg.split('*');
@@ -36,7 +48,7 @@ export function compilePathGlob(pattern) {
   const steps = segs.map((seg, i) => (seg !== '**' ? segmentTest(seg) : i === segs.length - 1 ? 'rest' : 'any'));
   return {
     test(path) {
-      const parts = path.split('/');
+      const parts = partsOf(path);
       let i = 0;
       let j = 0;
       let star = -1;

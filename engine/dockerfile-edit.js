@@ -136,6 +136,9 @@ export function applyEdits(model, ops) {
       body = next;
     }
     body = body.trimEnd();
+    // `cmd;` runs as `cmd` does: a lone trailing `;` is a style (mastodon ends every RUN so).
+    // Not `\;` (an argument: find -exec … \;), not `;;` (the end of a case branch).
+    if (/(?:^|[^;\\]);$/.test(body)) body = body.slice(0, -1).trimEnd();
     if (/[;&|\\]$/.test(body)) throw new EditError(`line ${ins.lineStart}: the command ends with an operator`);
     // A command the RUN already ends with is not appended again (a second --fix before a rebuild).
     const tail = s.body !== null ? [] : ins.commands.map((c) => c.text);
@@ -189,7 +192,17 @@ export function applyEdits(model, ops) {
       }
     }
     const head = flags.length === 0 ? 'RUN ' : `RUN ${flags.join(' \\\n    ')} \\\n    `;
-    const text = head + members.map((m) => m.body.replace(/^\s+/, '')).join(' \\\n && ');
+    const piece = (m, i) => {
+      const body = m.body.replace(/^\s+/, '');
+      // `x && a; b` runs b when x fails, and `x && a || b` succeeds: a later step that is more than
+      // one `&&` chain would no longer stop the build when an earlier step fails.
+      if (i > 0 && (m.bodyReplaced || m.ins.commands.slice(1).some((c) => c.joiner !== '&&' && c.joiner !== '|'))) {
+        throw new EditError(`line ${m.ins.lineStart}: its commands are not joined by &&, so after a merge a failing earlier step would go unnoticed`);
+      }
+      // A comment that opens the RUN keeps a line of its own, or it swallows the rest of that line.
+      return (i > 0 || flags.length === 0) && body.startsWith('#') ? `\\\n  ${body}` : body;
+    };
+    const text = head + members.map(piece).join(' \\\n && ');
     changes.push({ lineStart: instructions[from].lineStart, lineEnd: instructions[to].lineEnd, lines: [...kept, ...text.split('\n')] });
     plan.groups.push({
       first: members[0].ins.index,

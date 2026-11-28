@@ -77,7 +77,7 @@ const INTERPRETERS = /^(?:node|nodejs|deno|bun|python[\d.]*|pypy[\d.]*|java|ruby
 // Longest first: the directory a cache lives in, as the path up to and including the marker.
 const CACHE_MARKERS = ['go/pkg/mod/cache/download', '.local/share/pnpm/store', '.gradle/wrapper/dists', '.cache/go-build',
   '.cache/composer', '.cache/pypoetry', '.cargo/registry', '.composer/cache', '.gradle/caches', '.m2/repository',
-  '.cache/ccache', '.cache/yarn', '.cache/node', '.cache/pipx', '.yarn/cache', '.pnpm-store', '.cache/pip', '.cache/uv',
+  '.cache/ccache', '.cache/yarn', '.cache/pnpm', '.cache/pipx', '.yarn/cache', '.pnpm-store', '.cache/pip', '.cache/uv',
   '.cargo/git', '.ccache', '.npm'];
 const CACHE_TOOLS = {
   'npm-cache': ['npm', 'npx', 'node', 'corepack', 'yarn', 'pnpm'],
@@ -265,7 +265,33 @@ function mergeOps(env, first, last) {
   if (last.index - first.index !== span.length - 1) return { why: 'other instructions sit between them' };
   const stateful = span.slice(0, -1).find((ins) => !noState(env, ins));
   if (stateful) return { why: `the RUN on ${lines(stateful)} changes shell state (cd, export, …) that would leak into the next step` };
+  const relinked = relinkedFile(env, span);
+  if (relinked) return { why: `the RUN on ${lines(relinked)} changes a hard-linked file: in its own layer the change leaves the other links as they were, in one RUN it would reach them too` };
   return { ops: [{ op: 'merge', from: first.index, to: last.index }] };
+}
+
+/**
+ * The first RUN of the span whose layer writes a path that an earlier step of
+ * the span stored as part of a hard-link group. A later layer stores its own
+ * copy of the changed name and the other names keep the old file (owner, mode,
+ * content); one RUN changes the shared file, so every name would see it.
+ */
+function relinkedFile(env, span) {
+  const linked = new Set();
+  for (const ins of span) {
+    const layer = env.layerOf.get(ins.index);
+    const L = layer === undefined ? null : env.index.layers[layer];
+    if (!L) continue;
+    for (let i = L.fileStart; i < L.fileEnd; i++) {
+      const e = env.index.files[i];
+      if ((e.type === 'file' || e.type === 'hardlink') && linked.has(e.path)) return ins;
+    }
+    for (let i = L.fileStart; i < L.fileEnd; i++) {
+      const e = env.index.files[i];
+      if (e.type === 'hardlink' && e.linkTarget) { linked.add(e.path); linked.add(e.linkTarget); }
+    }
+  }
+  return null;
 }
 
 // ---------------------------------------------------------------- tier 1
@@ -277,7 +303,8 @@ function mergeCreateDelete(env) {
     && env.model.instructions[w.storedInstruction].keyword === 'RUN'
     && env.model.instructions[w.hidingInstruction].keyword === 'RUN'
     && env.pos.get(w.storedInstruction) < env.pos.get(w.hidingInstruction);
-  const removed = env.waste.filter((w) => (w.kind === 'deleted' || w.kind === 'opaque') && between(w));
+  // A deleted hard link or empty file frees nothing: it is no reason to merge, nor to widen a merge.
+  const removed = env.waste.filter((w) => (w.kind === 'deleted' || w.kind === 'opaque') && w.bytes > 0 && between(w));
   // Files one RUN writes and a later RUN writes again (an append, an in-place edit, a second
   // download): both versions are stored. Worth a merge only when they are large.
   const rewritten = new Map();
@@ -526,7 +553,23 @@ function cacheMount(env) {
     const files = found.flatMap((j) => j.files);
     const roots = cacheRoots(files.map((f) => env.index.files[f].path));
     const tools = [...new Set(found.flatMap((j) => CACHE_TOOLS[j.category]))];
-    const mountable = env.alignment.builder === 'buildkit' && env.hasProgram(ins, tools)
+    const under = (f) => roots !== null && roots.some((r) => env.index.files[f].path.startsWith(`${r}/`));
+    // pnpm and uv link what they install to the file in their store, and identical files of the
+    // project share that one inode. A store in a cache mount is another filesystem: each of them
+    // becomes a copy of its own (umami: 2,949 files, 18 MB more in node_modules). Removing the
+    // store at the end of the RUN keeps the project's files linked to each other.
+    let relinked = 0;
+    // Bytes a name outside the cache still shows: removing the cache's name for them frees nothing.
+    const pinned = new Set();
+    for (const g of env.fs.hardlinks ?? []) {
+      if (g.layer !== layer) continue;
+      const members = [g.target, ...g.links];
+      if (!members.some(under)) continue;
+      const kept = members.filter((m) => !under(m) && env.fs.visible.get(env.index.files[m].path) === m);
+      if (kept.length > 1) relinked += (kept.length - 1) * env.index.files[g.target].size;
+      if (kept.length > 0) for (const m of members) pinned.add(m);
+    }
+    const mountable = env.alignment.builder === 'buildkit' && env.hasProgram(ins, tools) && relinked === 0
       && files.every((f) => env.index.files[f].uid === 0) && roots !== null && roots.every((r) => /^[\w./-]+$/.test(r));
     let ops = null;
     if (roots !== null) {
@@ -543,10 +586,15 @@ function cacheMount(env) {
       const L = env.index.layers[layer];
       for (let i = L.fileStart; i < L.fileEnd; i++) {
         const e = env.index.files[i];
-        if (e.type !== 'file' || counted.has(i) || env.fs.visible.get(e.path) !== i) continue;
+        if (e.type !== 'file' || counted.has(i) || pinned.has(i) || env.fs.visible.get(e.path) !== i) continue;
         if (roots.some((r) => e.path.startsWith(`${r}/`))) beside += e.size;
       }
     }
+    // Cache files this layer stored and a later step deleted (`npm cache clean` in the next RUN)
+    // are still shipped in this layer. Kept out of the layer, they are never stored at all.
+    const hidden = ops === null ? [] : env.waste.filter((w) => w.storedIn === layer && (w.kind === 'deleted' || w.kind === 'opaque')
+      && w.scope === 'user' && w.bytes > 0 && w.files.length > 0
+      && w.files.every((f) => roots.some((r) => env.index.files[f].path.startsWith(`${r}/`))));
     out.push({
       rule: 'cache-mount',
       tier: used ? 2 : 1,
@@ -555,15 +603,17 @@ function cacheMount(env) {
         : `Remove the build tool's cache in the RUN that fills it (${lines(ins)})`,
       instructions: [ins.index],
       layers: [layer],
-      claims: found.map((j) => claim('junk', j)),
+      claims: [...found.map((j) => claim('junk', j)), ...hidden.map((w) => claim('waste', w))],
       predict: (claims) => ({ kind: 'exact', bytes: sum(claims.map((c) => c.bytes)) + beside }),
       cache: mountable ? 'improves' : 'none',
       cacheReason: null,
       breakage: used ? `The image starts with \`${used}\`, which reads this cache at run time: without it the first start downloads or compiles again.` : null,
       evidence: [
         `${fmt(sum(found.map((j) => j.bytes)) + beside)} of cache files${roots ? ` under ${roots.map((r) => `/${r}`).join(', ')}` : ''} are stored in this layer.`,
+        ...hidden.map((w) => `${fmt(w.bytes)} more is deleted by line ${env.model.instructions[w.hidingInstruction]?.lineStart ?? '?'} but still shipped in this layer.`),
         ...(mountable ? ['A cache mount persists between builds on the same builder and is never part of the image.',
           'RUN --mount is a BuildKit feature (docker build since 23.0, buildx); this image was built with BuildKit. A build with another tool (kaniko, an old buildah) may reject it.'] : []),
+        ...(relinked > 0 ? [`The installed files are hard-linked to the cache and to each other: in a cache mount (another filesystem) they would be copied one by one, ${fmt(relinked)} more. Removed in the same RUN, they stay linked.`] : []),
       ],
       ops,
       why: 'the cache directory could not be derived from the files',
@@ -935,7 +985,7 @@ function removeDevDeps(env) {
   };
   const groups = new Map();
   for (const j of env.junk) {
-    if (j.category !== 'dev-dependencies') continue;
+    if (j.category !== 'dev-dependencies' || !String(j.packageId).startsWith('npm:')) continue;
     const ins = origin(j.layers[0]);
     if (ins === null) continue;
     if (!groups.has(ins.index)) groups.set(ins.index, { ins, found: [] });
@@ -985,6 +1035,131 @@ function removeDevDeps(env) {
       ],
       ops: builds || installs.length !== 1 ? null : [{ op: 'sub', ins: ins.index, pattern: sub[0], with: sub[1] }],
       why: builds ? 'a later build step needs the development tools' : 'the install command could not be edited mechanically',
+    });
+  }
+  return out;
+}
+
+// The Python project installers that put a `dev` dependency group into the environment
+// unless told not to, and the flag that tells them. `chosen`: options with which the
+// command already picks its groups itself.
+const PY_INSTALLERS = {
+  uv: { sub: 'sync', pattern: /((?:^|[\s;&|(])uv[ \t]+sync)(?=[ \t\\]|$)/g, with: '$1 --no-dev', flag: '--no-dev',
+    chosen: ['--no-dev', '--only-dev', '--dev', '--group', '--only-group', '--all-groups', '--no-default-groups', '--no-group'],
+    env: ['UV_NO_DEV', 'UV_NO_DEFAULT_GROUPS', 'UV_ONLY_DEV'] },
+  poetry: { sub: 'install', pattern: /((?:^|[\s;&|(])poetry[ \t]+install)(?=[ \t\\]|$)/g, with: '$1 --without dev', flag: '--without dev',
+    chosen: ['--without', '--with', '--only', '--no-dev', '--all-groups', '--only-root'], env: [] },
+  pdm: { sub: 'install', pattern: /((?:^|[\s;&|(])pdm[ \t]+install)(?=[ \t\\]|$)/g, with: '$1 --prod', flag: '--prod',
+    chosen: ['--prod', '--production', '-G', '--group', '--dev', '-d', '--no-default', '--without'], env: [] },
+};
+// A pin to Poetry before 1.2, which has no --without.
+const OLD_POETRY = /\bpoetry(?:[ \t]*(?:==|@)|_VERSION[ \t]*=)[ \t]*["']?(?:0\.|1\.[01](?:\.|\b))/i;
+
+/** The project install a command runs ({program, words, adjacent}), or null. */
+function pyInstall(an) {
+  const spec = PY_INSTALLERS[an.programName];
+  if (!spec) return null;
+  const words = an.args.map((w) => w.text);
+  const at = words.findIndex((w) => !w.startsWith('-'));
+  if (at < 0 || words[at] !== spec.sub) return null;
+  return { program: an.programName, words, adjacent: at === 0 };
+}
+
+function removePyDevDeps(env) {
+  const { model } = env;
+  if (!env.usable) return [];
+  const installsOf = (ins) => (ins.keyword === 'RUN' ? env.commands(ins).map(pyInstall).filter((x) => x !== null) : []);
+  const stageOf = (from) => model.stages.find((s) => s.name !== null && s.name.toLowerCase() === from.toLowerCase())
+    ?? (/^\d+$/.test(from) ? model.stages[Number(from)] ?? null : null);
+  // Where the packages were installed: the instructions of the stage that ran the install
+  // (the final image's own lineage, or the stage a COPY --from took the environment from).
+  const scopeOf = (layer) => {
+    const target = env.targetByLayer.get(layer);
+    if (!target) return null;
+    if (target.keyword === 'RUN') {
+      if (installsOf(target).length > 0) return { key: 'final', lineage: env.lineage };
+      // A layer that only re-owns files (chown -R): the install RUN that stored them.
+      const stored = new Set(env.waste.filter((w) => w.kind === 'modified-copy' && w.hiddenBy === layer && w.storedInstruction !== null)
+        .map((w) => w.storedInstruction));
+      return [...stored].some((i) => installsOf(model.instructions[i]).length > 0) ? { key: 'final', lineage: env.lineage } : null;
+    }
+    if (target.keyword === 'COPY' && typeof target.flags?.from === 'string') {
+      const stage = stageOf(target.flags.from);
+      return stage ? { key: `stage:${stage.index}`, lineage: lineageInstructions(model, stage) } : null;
+    }
+    return null;
+  };
+  const byId = new Map((env.packages?.packages ?? []).map((p) => [p.id, p]));
+  const groups = new Map();
+  for (const j of env.junk) {
+    if (j.category !== 'dev-dependencies' || !byId.get(j.packageId) || byId.get(j.packageId).manager !== 'pip') continue;
+    const scope = scopeOf(j.layers[0]);
+    if (scope === null) continue;
+    if (!groups.has(scope.key)) groups.set(scope.key, { scope, found: [] });
+    groups.get(scope.key).found.push(j);
+  }
+  const out = [];
+  for (const { scope, found } of groups.values()) {
+    const runs = scope.lineage.filter((ins) => installsOf(ins).length > 0);
+    if (runs.length === 0) continue;
+    const installs = runs.flatMap(installsOf);
+    const programs = new Set(installs.map((x) => x.program));
+    // A command that already picks its groups, or an ENV that does: the dev packages came
+    // from a choice this rule cannot second-guess.
+    const chosen = installs.some((x) => x.words.some((w) => PY_INSTALLERS[x.program].chosen
+      .some((f) => w === f || w.startsWith(`${f}=`) || (f.length === 2 && w.startsWith(f)))));
+    const envSet = scope.lineage.some((ins) => ins.keyword === 'ENV' && [...programs].some((p) => PY_INSTALLERS[p].env
+      .some((v) => new RegExp(`(?:^|\\s)${v}[=\\s]`).test(ins.args))));
+    if (chosen || envSet) continue;
+    const pkgs = [...new Set(found.map((j) => j.packageId))].map((id) => byId.get(id));
+    const devNames = new Set(pkgs.map((p) => p.name.toLowerCase().replace(/[-_.]+/g, '-')));
+    const named = (word) => devNames.has(String(word).toLowerCase().replace(/[-_.]+/g, '-'));
+    // A later step or the container's command that runs one of them needs them installed.
+    const firstAt = scope.lineage.indexOf(runs[0]);
+    const later = scope.lineage.slice(firstAt).filter((ins) => ins.keyword === 'RUN')
+      .find((ins) => env.commands(ins).some((an) => named(an.programName ?? '')
+        || an.args.some((w, k) => k > 0 && ['-m', 'run', 'x', 'exec'].includes(an.args[k - 1].text) && named(w.text))));
+    const words = (ins) => (ins.argv ?? ins.args.split(/[\s"',[\]]+/)).filter((w) => w !== '');
+    const started = env.lineage.filter((ins) => ins.keyword === 'CMD' || ins.keyword === 'ENTRYPOINT')
+      .find((ins) => words(ins).some((w) => named(w.split('/').pop())));
+    const user = later ?? started ?? null;
+    const program = programs.size === 1 ? [...programs][0] : null;
+    const old = program === 'poetry' && OLD_POETRY.test(model.text);
+    const bytes = sum(found.map((j) => j.bytes));
+    const locations = new Set(pkgs.map((p) => p.location));
+    const undecided = (env.packages?.packages ?? []).filter((p) => p.manager === 'pip' && p.dev === null && locations.has(p.location));
+    const maybe = sum(undecided.map((p) => p.measuredBytes));
+    const where = [...locations].map((l) => `/${l}`).join(', ');
+    out.push({
+      rule: 'remove-dev-deps',
+      tier: 2,
+      title: `Leave the development dependency group out of the image (${runs.map(lines).join(', ')})`,
+      instructions: runs.map((ins) => ins.index),
+      layers: [...new Set(found.flatMap((j) => j.layers))],
+      claims: found.map((j) => claim('junk', j)),
+      predict: (claims) => {
+        const b = sum(claims.map((c) => c.bytes));
+        return maybe === 0 ? { kind: 'exact', bytes: b }
+          : { kind: 'range', min: b, max: b + maybe, basis: 'the dev group\'s own packages, measured; the upper bound adds every package no pyproject.toml in the image accounts for' };
+      },
+      cache: 'none',
+      cacheReason: null,
+      breakage: user !== null
+        ? `Line ${user.lineStart} runs a tool only the dev group installs: keep the group where that step runs, or install the tool there on its own.`
+        : 'Anything that runs tests, linters or type checks inside the image needs the dev group.',
+      evidence: [
+        `${pkgs.length} packages (${fmt(bytes)}) in ${where} are there only because of the dev dependency group, `
+          + `for example ${pkgs.sort((a, b) => b.measuredBytes - a.measuredBytes).slice(0, 4).map((p) => p.name).join(', ')}.`,
+        ...(program !== null ? [`${program} installs that group by default; ${PY_INSTALLERS[program].flag} leaves it out.`] : []),
+        ...(maybe > 0 ? [`${undecided.length} more packages (${fmt(maybe)}) come from requirements no pyproject.toml in the image lists `
+          + '(a workspace root, another group); they leave too if they are development tools.'] : []),
+      ],
+      ops: user !== null || program === null || old || installs.some((x) => !x.adjacent) ? null
+        : runs.map((ins) => ({ op: 'sub', ins: ins.index, pattern: PY_INSTALLERS[program].pattern, with: PY_INSTALLERS[program].with })),
+      why: user !== null ? `line ${user.lineStart} runs one of the development tools`
+        : program === null ? 'the environment is installed by more than one tool'
+          : old ? 'the Dockerfile pins a Poetry older than 1.2, which has no --without'
+            : 'an install command puts options before its subcommand',
     });
   }
   return out;
@@ -1383,7 +1558,7 @@ function reorderInstructions(env) {
 // ---------------------------------------------------------------- driver
 
 const RULES = [mergeCreateDelete, cleanApt, cleanApk, cleanRpm, pipNoCache, cacheMount, copyChown, chownBeforeRun, dockerignoreGit,
-  noInstallRecommends, removeDocs, removeArchive, stripBinaries, removeDevDeps, removePycache, multiStageSplit, removeCompilers,
+  noInstallRecommends, removeDocs, removeArchive, stripBinaries, removeDevDeps, removePyDevDeps, removePycache, multiStageSplit, removeCompilers,
   baseSwapSlim, baseSwapJre, baseSwapDistroless, reorderInstructions];
 
 /** The instruction indices a set of edit operations touches. */

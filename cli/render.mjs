@@ -30,7 +30,7 @@ const RULE_HELP = {
   'no-install-recommends': 'Packages installed only because another package recommends them.',
   'remove-docs': 'Documentation, man pages and translations installed by a RUN.',
   'strip-binaries': 'Unstripped binaries.',
-  'remove-dev-deps': 'Development dependencies in node_modules.',
+  'remove-dev-deps': 'Development dependencies: npm devDependencies, the dev group of uv, Poetry and PDM.',
   'remove-pycache': 'Compiled Python bytecode written during the build.',
   'multi-stage-split': 'Compilers and build caches in the final image.',
   'remove-compilers': 'Compiler toolchain installed by a RUN stays in the image.',

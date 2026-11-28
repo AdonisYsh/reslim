@@ -53,7 +53,8 @@ caches; pip, uv, poetry, npm, yarn, pnpm, Go, Cargo, Maven, Gradle, Composer
 and ccache caches; a recursive `chown`/`chmod` that stores files twice; `.git`
 in the image; archives left beside what was unpacked from them; recommended
 packages nothing asked for; documentation; unstripped binaries; development
-dependencies; Python bytecode; compilers and a JDK in a run-time image.
+dependencies (npm, yarn, pnpm, and the dev group of uv, Poetry and PDM);
+Python bytecode; compilers and a JDK in a run-time image.
 
 ## Use
 
@@ -142,7 +143,7 @@ by the predicted number of bytes, that every remaining file has the same
 content, owner and mode, and that a second run finds nothing left.
 
 On the last full run all 101 passed. 45 images had safe rewrites: rebuilt,
-they were 1,429.5 MB smaller in total against a predicted 1,429.4 MB, and no
+they were 1,351.0 MB smaller in total against a predicted 1,350.8 MB, and no
 image of the third group got safe advice. Five cases are marked as known
 limits: what they contain is only avoidable if one knows what the image is for.
 

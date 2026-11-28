@@ -36,7 +36,7 @@ const PATH_ROWS = {
   'rpm-cache': pathMatcher(['var/cache/dnf/**', 'var/cache/yum/**', 'var/cache/libdnf5/**', 'var/cache/zypp/**', 'var/cache/PackageKit/**']),
   'pip-cache': pathMatcher(['**/.cache/pip/**', '**/.cache/uv/**', '**/.cache/pypoetry/**', '**/.cache/pipx/**', 'tmp/pip-*/**']),
   'npm-cache': pathMatcher(['**/.npm/**', '**/.cache/yarn/**', '**/.yarn/cache/**', '**/.pnpm-store/**',
-    '**/.local/share/pnpm/store/**', '**/.cache/node/**', 'tmp/node-compile-cache/**', 'tmp/npm-*/**', 'tmp/yarn-*/**']),
+    '**/.local/share/pnpm/store/**', '**/.cache/pnpm/**', 'tmp/node-compile-cache/**', 'tmp/npm-*/**', 'tmp/yarn-*/**']),
   'build-cache': pathMatcher(['**/.cache/go-build/**', '**/go/pkg/mod/cache/download/**', 'tmp/go-build*/**',
     '**/.cargo/registry/**', '**/.cargo/git/**', '**/.ccache/**', '**/.cache/ccache/**', '**/.gradle/caches/**',
     '**/.gradle/wrapper/dists/**', '**/.composer/cache/**', '**/.cache/composer/**', '**/.m2/repository/**']),
@@ -147,7 +147,7 @@ export function classifyJunk(ctx) {
         }
         if (TOOLCHAIN_PATHS(path)) return { category, packageId: pid };
       } else if (category === 'dev-dependencies') {
-        if (pkg && pkg.manager === 'npm' && pkg.dev === true) return { category, packageId: pid };
+        if (pkg && (pkg.manager === 'npm' || pkg.manager === 'pip') && pkg.dev === true) return { category, packageId: pid };
       } else if (category === 'recommends-only') {
         const set = recommends.get(e.layer);
         if (pkg && pkg.manager === 'dpkg' && set?.R.has(pid)) return { category, packageId: pid, leaf: set.leaf.has(pid) };
@@ -162,6 +162,16 @@ export function classifyJunk(ctx) {
     }
     return null;
   };
+  // A development package leaves as a whole: its package.json or dist-info (never junk on
+  // their own) and, for pip, its bytecode and static libraries, which other rows would take.
+  const categoryOf = (path, e, i) => {
+    const pid = owner.get(i) ?? null;
+    const pkg = pid === null ? null : pkgById.get(pid);
+    if (pkg && pkg.dev === true && (pkg.manager === 'pip' || (pkg.manager === 'npm' && NEVER(path)))) {
+      return { category: 'dev-dependencies', packageId: pid };
+    }
+    return NEVER(path) ? null : classify(path, e, i);
+  };
 
   // The visible hard links to each file. Its bytes leave the image only when every name for
   // them does: a cache whose files are also linked into site-packages or node_modules (uv,
@@ -175,17 +185,10 @@ export function classifyJunk(ctx) {
   for (const [path, i] of fs.visible) {
     const e = files[i];
     if (e.type !== 'file') continue;
-    let hit;
-    if (NEVER(path)) {
-      // Never junk on its own; but a development package leaves as a whole, its package.json with it.
-      const pid = owner.get(i) ?? null;
-      const pkg = pid === null ? null : pkgById.get(pid);
-      if (!(pkg && pkg.manager === 'npm' && pkg.dev === true)) continue;
-      hit = { category: 'dev-dependencies', packageId: pid };
-    } else hit = classify(path, e, i);
+    const hit = categoryOf(path, e, i);
     if (hit === null) continue;
     const { category } = hit;
-    if ((linksOf.get(i) ?? []).some((l) => NEVER(files[l].path) || classify(files[l].path, e, l)?.category !== category)) continue;
+    if ((linksOf.get(i) ?? []).some((l) => categoryOf(files[l].path, e, l)?.category !== category)) continue;
     const partial = hit.range !== undefined;
     const key = JSON.stringify([hit.category, e.layer, hit.packageId, partial]);
     let b = buckets.get(key);

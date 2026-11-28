@@ -23,7 +23,7 @@
 
 import { spawn } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { tmpdir, totalmem } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { stopEngines } from './acquire.mjs';
@@ -53,7 +53,20 @@ export function confinement(plan) {
   const { read, write } = grants(plan);
   // `--permission` since Node 22.13; before that the same model under its first name.
   const flag = process.allowedNodeEnvironmentFlags.has('--permission') ? '--permission' : '--experimental-permission';
-  return [flag, ...read.map((p) => `--allow-fs-read=${p}`), ...write.map((p) => `--allow-fs-write=${p}`), '--disable-warning=ExperimentalWarning'];
+  return [flag, ...read.map((p) => `--allow-fs-read=${p}`), ...write.map((p) => `--allow-fs-write=${p}`), '--disable-warning=ExperimentalWarning',
+    `--max-old-space-size=${heapMegabytes()}`];
+}
+
+/**
+ * Three quarters of the memory this process may use (a container's limit when there is one):
+ * Node's default heap stops near 2 GB on a small runner, and an image of a few million files
+ * needs more. The heap only grows as far as the analysis needs it.
+ */
+export function heapMegabytes() {
+  const limit = process.constrainedMemory?.() || 0;
+  const total = totalmem();
+  const bytes = limit > 0 && limit < total ? limit : total;
+  return Math.max(512, Math.floor((bytes * 0.75) / 2 ** 20));
 }
 
 /**

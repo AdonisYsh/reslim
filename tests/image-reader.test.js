@@ -223,11 +223,13 @@ test('image-reader: capture patterns are exact', () => {
     'a/node_modules/b/node_modules/c/package.json', 'usr/src/app/node_modules/.package-lock.json',
     'node_modules/.package-lock.json', 'usr/src/app/package.json', 'package.json', 'usr/src/app/package-lock.json',
     'var/log/apt/history.log', 'var/log/apt/history.log.1.gz',
+    'usr/lib/python3/dist-packages/six-1.16.dist-info/METADATA', 'pyproject.toml', 'app/backend/pyproject.toml',
   ];
   const no = [
     'var/lib/dpkg/status-old', 'var/lib/dpkg/info/bash.md5sums', 'var/lib/dpkg/info/sub/x.list', 'etc/var/lib/dpkg/status',
     'lib/apk/db/scripts.tar', 'usr/lib/python3/site-packages/six/RECORD', 'x/site-packages/a/b.dist-info/RECORD',
-    'usr/lib/python3/dist-packages/six-1.16.dist-info/METADATA', 'node_modules/express/lib/package.json',
+    'usr/lib/python3/six-1.16.dist-info/METADATA', 'node_modules/express/lib/package.json',
+    'app/.venv/lib/python3.12/site-packages/foo/pyproject.toml', 'node_modules/x/pyproject.toml', 'app/pyproject.toml.bak',
     'node_modules/package.json', 'node_modules/express/node_modules/package-lock.json', 'app/.package-lock.json',
     'var/log/apt/term.log', 'var/log/apt/history.log1', 'var/log/dpkg.log', 'var/log/dpkg.log.1', 'usr/src/app/package.json5',
     'node_modules/@scope/package.json.bak',
@@ -450,6 +452,17 @@ test('image-reader: MULTI_IMAGE_TAR only when more than one complete image is pr
 
   const partial = await buildArchive([one, { ...two, omit: ['layer:0'] }]);
   assert.equal((await indexImage(bytesToSource(partial.tar), {})).imageId, partial.images[0].configDigest);
+});
+
+test('image-reader: an attestation saved by the containerd store is not a second image', async () => {
+  const layer = tar((t) => t.file('a', 'a'));
+  for (const attestation of ['containerd', 'subject', 'bare']) {
+    for (const layout of ['docker', 'oci']) {
+      const built = await buildArchive([{ layers: [layer], repoTags: ['alpine:3.20'], attestation }], { layout });
+      const index = await indexImage(bytesToSource(built.tar), {});
+      assert.equal(index.imageId, built.images[0].configDigest, `${attestation} ${layout}`);
+    }
+  }
 });
 
 test('image-reader: zstd and unknown layer encodings stop before any layer is read', async () => {

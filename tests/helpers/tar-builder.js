@@ -231,7 +231,7 @@ function json(v) {
  *
  * image: { layers: Uint8Array[] (uncompressed tars), history?, config?, repoTags?,
  *          gzip?, blobs?: {[i]: Uint8Array} raw blob replacing layer i,
- *          layerMediaType?, attestation?, platform?,
+ *          layerMediaType?, attestation?: true (BuildKit) | 'containerd' | 'subject' | 'bare', platform?,
  *          omit?: Array<'config'|`layer:${i}`>, symlinkDuplicates? (legacy) }
  * opts:  { layout: 'docker' (OCI layout + manifest.json, like Docker 25+) | 'oci' | 'legacy',
  *          metadataFirst?, extra?: Array<{name, data}> }
@@ -320,7 +320,25 @@ export async function buildArchive(images, opts = {}) {
       size: manifestBytes.length,
       platform: img.platform ?? { architecture: 'amd64', os: 'linux' },
     }];
-    if (img.attestation) {
+    if (img.attestation && img.attestation !== true) {
+      // As Docker 29's containerd store saves one: an image config, in-toto layers, the subject
+      // in an annotation ('containerd'), in the manifest ('subject'), or nowhere ('bare').
+      const cfg = json({ architecture: 'unknown', os: 'unknown', rootfs: { type: 'layers', diff_ids: [] } });
+      const statement = json({ _type: 'https://in-toto.io/Statement/v1', subject: [] });
+      const att = json({
+        schemaVersion: 2,
+        mediaType: MT.manifest,
+        config: { mediaType: 'application/vnd.oci.image.config.v1+json', digest: await put(cfg), size: cfg.length },
+        layers: [{ mediaType: 'application/vnd.in-toto+json', digest: await put(statement), size: statement.length }],
+        ...(img.attestation === 'subject' ? { subject: { mediaType: MT.manifest, digest: manifestDigest, size: manifestBytes.length } } : {}),
+      });
+      inner.push({
+        mediaType: MT.manifest,
+        digest: await put(att),
+        size: att.length,
+        ...(img.attestation === 'containerd' ? { annotations: { 'io.containerd.manifest.subject': manifestDigest } } : {}),
+      });
+    } else if (img.attestation) {
       const empty = enc.encode('{}');
       const statement = json({ _type: 'https://in-toto.io/Statement/v1', subject: [] });
       const att = json({

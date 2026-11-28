@@ -34,6 +34,7 @@ async function advise(dockerfile, steps, config = {}) {
   const { recommendations } = runRules(result.ctx);
   return {
     recommendations,
+    ctx: result.ctx,
     one: (rule) => {
       const found = recommendations.filter((r) => r.rule === rule);
       assert.equal(found.length, 1, `${rule}: ${recommendations.map((r) => r.rule).join(', ') || 'nothing'}`);
@@ -190,4 +191,195 @@ test('rules: base image advice is the slim variant where there is one, a JRE for
   assert.deepEqual(java.one('base-swap-jre').prediction.min, 89000);
   // An image that compiles at run time needs its JDK.
   (await advise('FROM eclipse-temurin:21-jdk\nCOPY app.jar /app.jar\n', jdk, { config: { Cmd: ['javac', 'Main.java'] } })).none('base-swap-jre');
+});
+
+test('rules: a merge that would carry a later chmod to the other names of a hard link is not offered as safe', async () => {
+  const data = 'D'.repeat(2_000_000);
+  const df = 'FROM base:1\nRUN ./make.sh\nRUN rm -rf /opt/tmp\nRUN chmod 644 /a\n';
+  const steps = (third) => [
+    ['RUN /bin/sh -c ./make.sh', (b) => b.file('a', data, { mode: 0o600 }).hardlink('b', 'a').file('opt/tmp/x', 'T'.repeat(3_000_000))],
+    ['RUN /bin/sh -c rm -rf /opt/tmp', (b) => b.whiteout('opt/tmp')],
+    ['RUN /bin/sh -c chmod 644 /a', third],
+  ];
+  // Separate layers: /a gets its own copy with mode 644, /b keeps the old file with 600. One RUN would change both.
+  const linked = await advise(df, steps((b) => b.file('a', data, { mode: 0o644 })));
+  const r = linked.one('merge-create-delete');
+  assert.deepEqual([r.level, r.rewrite?.lineStart, r.rewrite?.lineEnd], ['safe', 2, 3], 'the span stops before the chmod');
+
+  // The chmod inside the span: no rewrite.
+  const inside = await advise('FROM base:1\nRUN ./make.sh\nRUN chmod 644 /a\nRUN rm -rf /opt/tmp\n', [
+    steps()[0], ['RUN /bin/sh -c chmod 644 /a', (b) => b.file('a', data, { mode: 0o644 })], ['RUN /bin/sh -c rm -rf /opt/tmp', (b) => b.whiteout('opt/tmp')]]);
+  const m = inside.one('merge-create-delete');
+  assert.equal(m.rewrite, null);
+  assert.ok(m.evidence.some((e) => /hard-linked file/.test(e)));
+});
+
+test('rules: the base boundary is read off an alignment that is partial only because the history spells variables out', async () => {
+  const tar = (fn) => { const tb = new TarBuilder({ format: 'pax' }); fn(tb); return tb.bytes(); };
+  const history = (copy) => [
+    { created_by: '/bin/sh -c #(nop) ADD file:0123 in / ' },
+    { created_by: 'ENV CATALINA_HOME=/usr/local/tomcat', comment: BUILDKIT, empty_layer: true },
+    { created_by: `${copy} # buildkit`, comment: BUILDKIT },
+  ];
+  const layers = [tar((b) => b.dir('bin/').file('bin/sh', 'sh', { mode: 0o755 })), tar((b) => b.file('usr/local/tomcat/lib/x.jar', 'J'.repeat(5000)))];
+  const run = async (dockerfile, copy) => {
+    const image = await buildImage({ layers, history: history(copy) });
+    return (await analyze({ source: bytesToSource(image.tar), dockerfile })).ctx.alignment;
+  };
+  // The history records the value of $CATALINA_HOME: matched by order, and the layer below is still the base.
+  const vars = await run('FROM base:1\nENV CATALINA_HOME=/usr/local/tomcat\nCOPY --from=tomcat:10 $CATALINA_HOME $CATALINA_HOME\n',
+    'COPY /usr/local/tomcat /usr/local/tomcat');
+  assert.equal(vars.status, 'partial');
+  assert.deepEqual([vars.baseLayerCount, vars.baseBoundaryMethod], [1, 'dockerfile-alignment']);
+  // A RUN edited after the build: the history may not be this Dockerfile's, so no boundary is guessed.
+  const edited = await run('FROM base:1\nENV CATALINA_HOME=/usr/local/tomcat\nRUN make install-all\n', 'RUN /bin/sh -c make install');
+  assert.equal(edited.status, 'partial');
+  assert.equal(edited.baseLayerCount, null);
+});
+
+test('rules: Corepack\'s downloads and a Plug\'n\'Play project\'s .yarn/cache are what the app runs on, not caches', async () => {
+  const df = 'FROM base:1\nRUN corepack enable && yarn install\nCMD ["yarn", "start"]\n';
+  const step = (fn) => [['RUN /bin/sh -c corepack enable && yarn install', fn], ['CMD ["yarn" "start"]', null]];
+  // Corepack keeps the yarn it runs in ~/.cache/node/corepack: without it `yarn start` downloads yarn again.
+  const corepack = await advise(df, step((b) => b.file('root/.cache/node/corepack/v1/yarn/4.5.0/yarn.js', 'Y'.repeat(3_000_000))
+    .file('app/node_modules/x/index.js', 'x')));
+  assert.deepEqual(corepack.recommendations.filter((r) => r.level !== 'structural').map((r) => r.rule), []);
+
+  // Under Plug'n'Play the zips in app/.yarn/cache are the dependencies themselves.
+  const junkOf = async (extra) => {
+    const tb = new TarBuilder({ format: 'pax' });
+    tb.file('app/.yarn/cache/lodash-npm-4.17.21-6382451519-eb835a2e51.zip', 'Z'.repeat(3_000_000));
+    extra(tb);
+    const base = new TarBuilder({ format: 'pax' });
+    base.dir('bin/').file('bin/sh', 'sh', { mode: 0o755 });
+    const image = await buildImage({ layers: [base.bytes(), tb.bytes()], history: [{ created_by: '/bin/sh -c #(nop) ADD file:0123 in / ' },
+      { created_by: 'RUN /bin/sh -c yarn install # buildkit', comment: BUILDKIT }] });
+    const { ctx } = await analyze({ source: bytesToSource(image.tar), dockerfile: 'FROM base:1\nRUN yarn install\n' });
+    return ctx.junk.filter((j) => j.category === 'npm-cache').reduce((n, j) => n + j.bytes, 0);
+  };
+  assert.equal(await junkOf((b) => b.file('app/.pnp.cjs', 'module.exports = {}')), 0);
+});
+
+test('rules: a cache mount also saves the cache files a later step deletes but the layer still ships', async () => {
+  const { recommendations } = await advise('FROM base:1\nRUN npm install -g nodemon\nCOPY package.json ./\nRUN npm ci && npm cache clean --force\n', [
+    ['RUN /bin/sh -c npm install -g nodemon', (b) => b.file('root/.npm/_cacache/content-v2/sha512/aa/x', 'C'.repeat(3_000_000))
+      .file('root/.npm/_cacache/index-v5/aa/y', 'I'.repeat(20_000)).file('usr/local/lib/node_modules/nodemon/index.js', 'n')],
+    ['COPY package.json ./', (b) => b.file('package.json', '{}')],
+    ['RUN /bin/sh -c npm ci && npm cache clean --force', (b) => b.whiteout('root/.npm/_cacache/content-v2').file('node_modules/x/i.js', 'x')],
+  ]);
+  const mount = recommendations.find((r) => r.rule === 'cache-mount' && r.instructions.length === 1);
+  assert.equal(mount.level, 'safe');
+  assert.deepEqual(mount.prediction, { kind: 'exact', bytes: 3_020_000 });
+  assert.ok(mount.evidence.some((e) => /more is deleted by line 4/.test(e)));
+  // The merge that would save the same bytes cannot be automated (a COPY sits between): it counts nothing twice.
+  const merge = recommendations.find((r) => r.rule === 'merge-create-delete');
+  assert.ok(!merge || merge.countsTowardTotal === false || merge.prediction.kind === 'none');
+});
+
+test('rules: a pnpm store its project files are hard-linked through is removed in the RUN, not mounted', async () => {
+  const store = 'root/.local/share/pnpm/store/v10/files/ab/cdef';
+  const steps = (b) => b
+    .file(store, 'L'.repeat(400_000))
+    // Two identical files of the project share the store's inode: one copy in the layer.
+    .hardlink('app/node_modules/.pnpm/a@1/node_modules/a/LICENSE', store)
+    .hardlink('app/node_modules/.pnpm/b@1/node_modules/b/LICENSE', store)
+    .file('root/.local/share/pnpm/store/v10/index/ab/cdef-index.json', 'I'.repeat(60_000))
+    .file('root/.cache/pnpm/v11/metadata/registry.npmjs.org/a.jsonl', 'M'.repeat(2_000_000));
+  const { one } = await advise('FROM base:1\nRUN pnpm install --frozen-lockfile\n', [['RUN /bin/sh -c pnpm install --frozen-lockfile', steps]]);
+  const r = one('cache-mount');
+  // In a cache mount (another filesystem) pnpm would copy both LICENSE files: 400 kB more.
+  assert.equal(r.level, 'safe');
+  assert.equal(r.rewrite.replacement, 'RUN pnpm install --frozen-lockfile \\\n && rm -rf /root/.cache/pnpm /root/.local/share/pnpm/store');
+  assert.deepEqual(r.prediction, { kind: 'exact', bytes: 2_060_000 });
+  assert.ok(r.evidence.some((e) => /copied one by one, 400(\.0)? kB more/.test(e)), r.evidence.join(' | '));
+
+  // The tar writer may name a project file first and the store as the link: the same answer.
+  const swapped = (b) => b
+    .file('app/node_modules/.pnpm/a@1/node_modules/a/LICENSE', 'L'.repeat(400_000))
+    .hardlink('app/node_modules/.pnpm/b@1/node_modules/b/LICENSE', 'app/node_modules/.pnpm/a@1/node_modules/a/LICENSE')
+    .hardlink(store, 'app/node_modules/.pnpm/a@1/node_modules/a/LICENSE')
+    .file('root/.local/share/pnpm/store/v10/index/ab/cdef-index.json', 'I'.repeat(60_000))
+    .file('root/.cache/pnpm/v11/metadata/registry.npmjs.org/a.jsonl', 'M'.repeat(2_000_000));
+  const other = await advise('FROM base:1\nRUN pnpm install --frozen-lockfile\n', [['RUN /bin/sh -c pnpm install --frozen-lockfile', swapped]]);
+  assert.deepEqual(other.one('cache-mount').prediction, { kind: 'exact', bytes: 2_060_000 });
+  assert.equal(other.one('cache-mount').rewrite.replacement, r.rewrite.replacement);
+});
+
+// One installed distribution: its module, bytecode, METADATA and RECORD. Returns the bytes it adds.
+const SP = 'app/.venv/lib/python3.12/site-packages';
+function dist(b, name, requires = [], size = 1000) {
+  const mod = name.replace(/-/g, '_');
+  const di = `${SP}/${mod}-1.0.dist-info`;
+  const meta = `Metadata-Version: 2.4\nName: ${name}\nVersion: 1.0\n${requires.map((r) => `Requires-Dist: ${r}\n`).join('')}\n${'D'.repeat(3000)}\n`;
+  const record = `${mod}/__init__.py,,${size}\n${mod}-1.0.dist-info/METADATA,,\n${mod}-1.0.dist-info/RECORD,,\n`;
+  b.file(`${SP}/${mod}/__init__.py`, 'P'.repeat(size)).file(`${SP}/${mod}/__pycache__/__init__.cpython-312.pyc`, 'C'.repeat(200))
+    .file(`${di}/METADATA`, meta).file(`${di}/RECORD`, record);
+  return size + 200 + meta.length + record.length;
+}
+const PYPROJECT = '[project]\nname = "app"\ndependencies = ["psycopg[binary]", "packaging"]\n\n'
+  + '[dependency-groups]\ndev = ["pytest", {include-group = "typing"}]\ntyping = ["mypy"]\n';
+
+test('rules: a uv project\'s dev group is left out with --no-dev on every uv sync, extras followed as asked', async () => {
+  let dev = 0;
+  let unknown = 0;
+  const deps = (b) => {
+    dist(b, 'psycopg', ['typing-extensions', 'psycopg-binary; extra == "binary"', 'mypy; extra == "dev"', 'psycopg-pool; extra == "pool"']);
+    dist(b, 'psycopg-binary', [], 5000);
+    dist(b, 'typing-extensions');
+    dist(b, 'packaging');
+    dev += dist(b, 'pytest', ['pluggy', 'packaging', 'colorama; sys_platform == "win32"'], 20000);
+    dev += dist(b, 'pluggy');
+    dev += dist(b, 'mypy', ['typing-extensions', 'mypy-extensions'], 40000);
+    dev += dist(b, 'mypy-extensions');
+    // Installed, but no pyproject.toml in the image says why (a workspace root's own dev group).
+    unknown += dist(b, 'zizmor', [], 7000);
+  };
+  const df = 'FROM base:1\nWORKDIR /app\nCOPY pyproject.toml uv.lock ./\nRUN uv sync --frozen --no-install-project\nCOPY . .\n'
+    + 'RUN uv sync --frozen\nCMD ["python", "-m", "app"]\n';
+  const steps = [
+    ['WORKDIR /app', (b) => b.dir('app/')],
+    ['COPY pyproject.toml uv.lock ./', (b) => b.file('app/pyproject.toml', PYPROJECT).file('app/uv.lock', 'version = 1\n')],
+    ['RUN /bin/sh -c uv sync --frozen --no-install-project', deps],
+    ['COPY . .', (b) => b.file('app/app/__main__.py', 'print(1)\n')],
+    ['RUN /bin/sh -c uv sync --frozen', (b) => { dist(b, 'app', ['psycopg[binary]', 'packaging']); }],
+    ['CMD ["python" "-m" "app"]', null],
+  ];
+  const { one, ctx } = await advise(df, steps);
+  const flagged = ctx.packages.packages.filter((p) => p.manager === 'pip' && p.dev === true).map((p) => p.name).sort();
+  assert.deepEqual(flagged, ['mypy', 'mypy_extensions', 'pluggy', 'pytest']);
+  assert.deepEqual(ctx.packages.packages.filter((p) => p.dev === null && p.manager === 'pip').map((p) => p.name), ['zizmor']);
+  const r = one('remove-dev-deps');
+  assert.equal(r.tier, 2);
+  assert.deepEqual(r.prediction, { kind: 'range', min: dev, max: dev + unknown, basis: r.prediction.basis });
+  assert.equal(r.rewrite.replacement, 'RUN uv sync --no-dev --frozen --no-install-project\nCOPY . .\nRUN uv sync --no-dev --frozen');
+
+  // A later step that runs one of the tools needs the group: no rewrite.
+  const tested = await advise(df.replace('RUN uv sync --frozen\n', 'RUN uv sync --frozen && uv run pytest\n'),
+    steps.map(([by, fn]) => [by === 'RUN /bin/sh -c uv sync --frozen' ? `${by} && uv run pytest` : by, fn]));
+  const t = tested.one('remove-dev-deps');
+  assert.equal(t.rewrite, null);
+  assert.match(t.breakage, /^Line 6 runs a tool only the dev group installs/);
+
+  // A command that already picks its groups is its author's choice.
+  const chosen = await advise(df.replace('uv sync --frozen --no-install-project', 'uv sync --frozen --group typing --no-install-project'),
+    steps.map(([by, fn]) => [by.replace('uv sync --frozen --no-install-project', 'uv sync --frozen --group typing --no-install-project'), fn]));
+  chosen.none('remove-dev-deps');
+});
+
+test('rules: poetry gets --without dev, and no rewrite when the Dockerfile pins a Poetry before 1.2', async () => {
+  const pyproject = '[tool.poetry]\nname = "svc"\n[tool.poetry.dependencies]\npython = "^3.12"\npackaging = "*"\n'
+    + '[tool.poetry.group.dev.dependencies]\npytest = "^8"\n';
+  const deps = (b) => {
+    b.file('app/pyproject.toml', pyproject);
+    dist(b, 'packaging');
+    dist(b, 'pytest', ['packaging', 'iniconfig']);
+    dist(b, 'iniconfig');
+  };
+  const modern = await advise('FROM base:1\nRUN poetry install --no-root\n', [['RUN /bin/sh -c poetry install --no-root', deps]]);
+  assert.equal(modern.one('remove-dev-deps').rewrite.replacement, 'RUN poetry install --without dev --no-root');
+  const old = await advise('FROM base:1\nENV POETRY_VERSION=1.1.15\nRUN poetry install --no-root\n',
+    [['ENV POETRY_VERSION=1.1.15', null], ['RUN /bin/sh -c poetry install --no-root', deps]]);
+  const r = old.one('remove-dev-deps');
+  assert.equal(r.rewrite, null);
+  assert.ok(r.evidence.includes('No automatic rewrite: the Dockerfile pins a Poetry older than 1.2, which has no --without.'), r.evidence.join(' / '));
 });

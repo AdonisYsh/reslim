@@ -36,8 +36,11 @@ test('dockerfile-edit: RUNs that cannot be edited mechanically are refused', () 
     assert.equal(editableRun(m, run), false, text);
     assert.ok(rewriteOf(m, [{ op: 'append', ins: run.index, command: 'true' }]).error, text);
   }
-  const m = D('FROM a\nRUN echo hi;\n');
-  assert.match(rewriteOf(m, [{ op: 'append', ins: 1, command: 'true' }]).error, /operator/);
+  // A lone trailing `;` is dropped (`cmd;` runs as `cmd`); `&`, `\;` and `;;` mean something and are refused.
+  assert.equal(rewriteOf(D('FROM a\nRUN echo hi;\n'), [{ op: 'append', ins: 1, command: 'true' }]).rewrites[0].replacement, 'RUN echo hi \\\n && true');
+  for (const text of ['FROM a\nRUN sleep 1 &\n', 'FROM a\nRUN find / -name x -exec rm {} \\;\n', 'FROM a\nRUN echo hi;;\n']) {
+    assert.match(rewriteOf(D(text), [{ op: 'append', ins: 1, command: 'true' }]).error ?? '', /operator|cannot be edited/, text);
+  }
 });
 
 test('dockerfile-edit: sub must change something and may be checked against the re-parsed RUN', () => {
@@ -113,4 +116,20 @@ test('dockerfile-edit: two edits on the same lines are refused, the input model 
   assert.throws(() => applyEdits(m, [{ op: 'lines', lineStart: 2, lineEnd: 3, text: 'RUN c' }, { op: 'append', ins: 1, command: 'x' }]),
     { message: /same lines/ });
   assert.equal(m.text, before);
+});
+
+test('dockerfile-edit: a merge keeps each step failing the build, and a RUN that opens with a comment stays valid', () => {
+  const merge = (text) => rewriteOf(D(text), [{ op: 'merge', from: 1, to: 2 }]);
+  // `make && mkdir /a || true` would succeed when make fails; `make && a; b` would run b anyway.
+  for (const second of ['mkdir /a || true', 'mkdir /a; chown u /a', 'a && b || c']) {
+    assert.match(merge(`FROM x\nRUN make\nRUN ${second}\n`).error ?? '', /not joined by &&/, second);
+  }
+  // The first step may be any list: its own status was the RUN's status, and it still is.
+  assert.equal(merge('FROM x\nRUN make; true\nRUN chown u /a\n').rewrites[0].replacement, 'RUN make; true \\\n && chown u /a');
+  assert.equal(merge('FROM x\nRUN make\nRUN a | b && c\n').rewrites[0].replacement, 'RUN make \\\n && a | b && c');
+  // Comments that open a RUN (mastodon writes every RUN so) keep a line of their own.
+  const r = merge('FROM x\nRUN \\\n  # build\n  make;\n\nRUN \\\n  # own it\n  chown -R u /app && \\\n  chmod 755 /app\n');
+  assert.equal(r.rewrites[0].replacement, 'RUN \\\n  # build\n  make \\\n && \\\n  # own it\n  chown -R u /app && \\\n  chmod 755 /app');
+  const again = D(`FROM x\n${r.rewrites[0].replacement}\n`);
+  assert.deepEqual(again.instructions[1].commands.map((c) => c.program), ['make', 'chown', 'chmod']);
 });

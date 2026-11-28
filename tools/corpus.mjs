@@ -48,7 +48,7 @@ const TOLERANCE = (predicted) => Math.max(0.02 * predicted, 32 * 1024);
 // package managers' own bookkeeping, compiled bytecode (it embeds a time), a git clone's
 // packs and index, tool telemetry and build fingerprints.
 const VOLATILE = new RegExp(`^(?:${[
-  'var/log/', 'var/cache/ldconfig/', '.*/gem_make\\.out$', '.*/mkmf\\.log$', '.*/pnpm-state\\.json$', '.*/\\.cache/', '.*/\\.bundle/cache/', '.*/\\.m2/', '.*\\.jar$', 'etc/ld\\.so\\.cache$', 'var/lib/dpkg/[^/]*-old$', 'var/cache/debconf/', 'tmp/',
+  'var/log/', 'var/cache/ldconfig/', '.*/gem_make\\.out$', '.*/mkmf\\.log$', '.*/pnpm-state\\.json$', '.*/\\.pnpm-workspace-state[^/]*\\.json$', '.*/\\.cache/', '.*/\\.bundle/cache/', '.*/\\.m2/', '.*\\.jar$', 'etc/ld\\.so\\.cache$', 'var/lib/dpkg/[^/]*-old$', 'var/cache/debconf/', 'tmp/',
   'var/lib/apt/extended_states$', 'var/lib/dpkg/status$', 'var/lib/dpkg/info/[^/]*\\.list$', 'etc/apk/world$', 'lib/apk/db/',
   'usr/lib/apk/db/', 'var/lib/systemd/', 'etc/machine-id$', 'var/lib/rpm/', 'usr/lib/sysimage/', 'var/lib/dnf/',
   '.*/__pycache__/', '.*\\.pyc$', '.*/\\.git/', '.*/\\.npm/_logs/', '.*/\\.config/go/telemetry/', '.*/\\.cargo/\\.global-cache$',

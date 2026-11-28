@@ -646,3 +646,77 @@ test('action: the pull request comment replaces only a comment of its own', asyn
   await assert.rejects(upsertComment({ repo: 'o/r/../../x', number: 7, body: 'b', request: a.request }), { message: /owner\/name/ });
   await assert.rejects(upsertComment({ repo: 'o/r', number: '7; rm', body: 'b', request: a.request }), { message: /pull request number/ });
 });
+
+test('cli: a pulled multi-platform image the containerd store holds one platform of is saved by that platform', async (t) => {
+  if (!isNode || process.platform === 'win32') t.skip('Node on a POSIX system only');
+  const { saveImage, savePlatforms } = await import('../cli/acquire.mjs');
+  const { readFile, writeFile, chmod } = await import('node:fs/promises');
+  const box = await sandbox();
+  try {
+    // A stand-in engine: the plain save fails as Docker 29 does, only linux/arm64 is present.
+    const engine = box.path('docker');
+    const log = box.path('calls.log');
+    await writeFile(engine, [
+      '#!/bin/sh',
+      `echo "$*" >> '${log}'`,
+      'if [ "$2" != "--platform" ]; then echo "Error response from daemon: unable to create manifests file: NotFound: content digest sha256:c64c not found" >&2; exit 1; fi',
+      'if [ "$3" != "linux/arm64" ]; then echo "does not provide the specified platform ($3)" >&2; exit 1; fi',
+      'echo saved > "$5"',
+    ].join('\n'));
+    await chmod(engine, 0o755);
+    const out = box.path('image.tar');
+    await saveImage(engine, 'alpine:3.20', out);
+    assert.equal(await readFile(out, 'utf8'), 'saved\n');
+    const calls = (await readFile(log, 'utf8')).trim().split('\n');
+    assert.equal(calls[0], `save -o ${out} -- alpine:3.20`);
+    assert.ok(calls.includes(`save --platform linux/arm64 -o ${out} -- alpine:3.20`));
+    assert.deepEqual(savePlatforms('arm64').slice(0, 2), ['linux/arm64', 'linux/amd64']);
+    assert.equal(savePlatforms('x64')[0], 'linux/amd64');
+    // Any other failure is reported as it is, without retries.
+    await writeFile(engine, `#!/bin/sh\necho "$*" >> '${log}'\necho "No such image: nope:1" >&2\nexit 1\n`);
+    await writeFile(log, '');
+    await assert.rejects(() => saveImage(engine, 'nope:1', out), /No such image/);
+    assert.equal((await readFile(log, 'utf8')).trim().split('\n').length, 1);
+  } finally {
+    await box.remove();
+  }
+});
+
+test('cli: a layer is inflated as it is read, never read whole ahead of the inflate', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { zlibPair } = await import('../cli/acquire.mjs');
+  const { randomBytes } = await import('node:crypto');
+  const zlib = await import('node:zlib');
+  // 32 MiB that does not compress: the compressed blob is as large as the content.
+  const blob = zlib.gzipSync(randomBytes(32 * 2 ** 20), { level: 1 });
+  let pulled = 0;
+  const source = new ReadableStream({
+    pull(controller) {
+      if (pulled >= blob.length) {
+        controller.close();
+        return;
+      }
+      const chunk = blob.subarray(pulled, pulled + 2 ** 20);
+      pulled += chunk.length;
+      controller.enqueue(chunk);
+    },
+  }, { highWaterMark: 0 });
+  const reader = source.pipeThrough(zlibPair(zlib.createGunzip({ chunkSize: 4 * 2 ** 20 }))).getReader();
+  await reader.read();
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  // Through Duplex.toWeb the whole blob was pulled by now (a 3.3 GB layer sat in memory whole).
+  assert.ok(pulled <= 12 * 2 ** 20, `read ${pulled} bytes ahead of a reader that took one chunk`);
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.length;
+  }
+  assert.ok(total > 0 && pulled === blob.length);
+  // A corrupt stream fails the read instead of hanging it.
+  const bad = new ReadableStream({ start(c) { c.enqueue(blob.subarray(0, 100)); c.enqueue(new Uint8Array(100).fill(7)); c.close(); } });
+  await assert.rejects(async () => {
+    const r = bad.pipeThrough(zlibPair(zlib.createGunzip())).getReader();
+    for (;;) if ((await r.read()).done) break;
+  });
+});

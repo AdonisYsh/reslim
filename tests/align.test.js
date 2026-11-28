@@ -616,3 +616,16 @@ test('align: a base image\'s SHELL is the shell of the RUNs before the Dockerfil
   assert.equal(b.status, 'partial');
   assert.equal(textMismatch(later.instructions[1], entries[1]), 'shell');
 });
+
+test('align: BuildKit leaves ONBUILD out of the history; the legacy builder records it', () => {
+  const model = parseDockerfile('FROM alpine:3.24.1\nONBUILD RUN echo later\nRUN echo x\nENV A=1\n');
+  const bk = makeIndex([...ALPINE_BASE, 'RUN /bin/sh -c echo x # buildkit', { createdBy: 'ENV A=1', empty: true }]);
+  const a = align(bk, model, baseRefOf(bk, 1));
+  assert.equal(a.status, 'aligned');
+  assert.deepEqual(view(a, model), [['base', null], ['base', null], ['normalized', 3], ['positional', 4]]);
+  const legacy = makeIndex([...ALPINE_BASE, { createdBy: '/bin/sh -c #(nop)  ONBUILD RUN echo later', empty: true, comment: '' },
+    { createdBy: '/bin/sh -c echo x', comment: '' }, { createdBy: '/bin/sh -c #(nop)  ENV A=1', empty: true, comment: '' }], { comment: '' });
+  const b = align(legacy, model, baseRefOf(legacy, 1));
+  assert.equal(b.status, 'aligned');
+  assert.deepEqual(view(b, model).slice(2), [['positional', 2], ['normalized', 3], ['positional', 4]]);
+});

@@ -5,6 +5,9 @@
 //   lib/apk/db/installed                         apk-installed  readApkInstalled
 //   etc/apk/world                                apk-world      readApkWorld
 //   **/{site,dist}-packages/*.dist-info/RECORD   pip-record     readPipRecord
+//   **/{site,dist}-packages/*.dist-info/METADATA pip-metadata   readPipMetadata
+//   pyproject.toml outside site-packages and node_modules
+//                                                pyproject      readPyproject
 //   package.json (any captured one)              package-json   readPackageJson
 //   var/log/apt/history.log, history.log.*       apt-history    readAptHistory
 //   package-lock.json, node_modules/.package-lock.json
@@ -19,7 +22,8 @@ import { readAptHistory } from './apt-history.js';
 import { readApkInstalled, readApkWorld } from './apk.js';
 import { readDpkgList, readDpkgStatus } from './dpkg.js';
 import { readPackageJson, readPackageLock } from './npm.js';
-import { readPipRecord } from './pip.js';
+import { readPipMetadata, readPipRecord } from './pip.js';
+import { readPyproject } from './pyproject.js';
 import { unparseable } from './text.js';
 
 const READERS = {
@@ -28,6 +32,8 @@ const READERS = {
   'apk-installed': readApkInstalled,
   'apk-world': readApkWorld,
   'pip-record': readPipRecord,
+  'pip-metadata': readPipMetadata,
+  pyproject: readPyproject,
   'package-json': readPackageJson,
   'apt-history': readAptHistory,
   'package-lock': readPackageLock,
@@ -45,6 +51,9 @@ export function pkgdbFormat(path) {
   if (path === 'lib/apk/db/installed') return 'apk-installed';
   if (path === 'etc/apk/world') return 'apk-world';
   if (/(?:^|\/)(?:site|dist)-packages\/[^/]+\.dist-info\/RECORD$/.test(path)) return 'pip-record';
+  if (/(?:^|\/)(?:site|dist)-packages\/[^/]+\.dist-info\/METADATA$/.test(path)) return 'pip-metadata';
+  if ((path === 'pyproject.toml' || path.endsWith('/pyproject.toml'))
+    && !/(?:^|\/)(?:site-packages|dist-packages|node_modules)\//.test(path)) return 'pyproject';
   if (path === 'package.json' || path.endsWith('/package.json')) return 'package-json';
   if (/^var\/log\/apt\/history\.log(?:\.[^/]+)?$/.test(path)) return 'apt-history';
   if (path === 'package-lock.json' || path.endsWith('/package-lock.json')

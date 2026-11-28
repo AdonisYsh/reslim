@@ -112,9 +112,12 @@ export function align(index, model, baseRef) {
     warnings.push(makeWarning(MODULE, 'NO_FINAL_STAGE', 'warn',
       'The Dockerfile has no FROM instruction, so there is no stage to align the image against.'));
   }
-  const instructions = finalStage === null ? [] : lineageInstructions(model, finalStage);
+  const lineage = finalStage === null ? [] : lineageInstructions(model, finalStage);
   const region = history.slice(regionStart);
-  const { baseShell, shellOf } = effectiveShells(index, instructions, baseRef);
+  const { baseShell, shellOf } = effectiveShells(index, lineage, baseRef);
+  // BuildKit keeps ONBUILD in the image config only; the legacy builder records it in the history.
+  const onbuildRecorded = region.some((h) => historyKeyword(h.createdBy, baseShell ?? undefined) === 'ONBUILD');
+  const instructions = onbuildRecorded ? lineage : lineage.filter((ins) => ins.keyword !== 'ONBUILD');
 
   const found = anchorMatches(instructions, region, shellOf);
   const anchors = found ?? [];

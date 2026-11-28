@@ -494,10 +494,19 @@
  * @property {string[][]} recommends           clauses of alternative names
  * @property {string[]} provides               flattened names
  * @property {boolean|null} autoInstalled      dpkg: from apt history `automatic`; apk: not in world; npm: not in root deps; else null
- * @property {boolean|null} dev                npm only. First hit wins, in this order:
+ * @property {boolean|null} dev                npm: first hit wins, in this order:
  *   `node_modules/.package-lock.json` entry with `dev:true`; then `package-lock.json` entry with
  *   `dev:true`; then membership of the root `package.json` `devDependencies`. A yarn or pnpm
  *   lockfile is not read in v1 → null.
+ *   pip: from the `dev` dependency groups of the image's pyproject.toml files and every
+ *   installed distribution's METADATA (packages.js markPipDev); else null.
+ * @property {PythonRequirement[]} requires     pip only: the METADATA `Requires-Dist` entries; else []
+ */
+/**
+ * @typedef {Object} PythonRequirement
+ * @property {string} name                     PEP 503 normalized
+ * @property {string[]} extras                 the extras asked for, normalized
+ * @property {string[]|null} [onExtras]        the requiring distribution's extras its marker ties it to; null: none
  */
 /**
  * @typedef {Object} InstallEvent
@@ -795,7 +804,7 @@
  * @property {string} message                human sentence
  * @property {number|null} line              1-based line of the problem; null when there is none
  */
-/** @typedef {DpkgStatusDb|DpkgFileList|ApkInstalledDb|ApkWorld|PipRecord|PackageJson|PackageLock|AptHistory|Unparseable} PkgdbResult */
+/** @typedef {DpkgStatusDb|DpkgFileList|ApkInstalledDb|ApkWorld|PipRecord|PipMetadata|Pyproject|PackageJson|PackageLock|AptHistory|Unparseable} PkgdbResult */
 
 /**
  * @typedef {Object} DpkgStatusDb
@@ -876,6 +885,26 @@
  * @property {string} location              the site-packages or dist-packages directory
  * @property {{ path: string, resolved: string, hash: string|null, size: number|null }[]} files
  *                                          path as written; resolved = the image path
+ * @property {Warning[]} warnings
+ */
+/**
+ * @typedef {Object} PipMetadata
+ * @property {'ok'} status
+ * @property {'pip-metadata'} format
+ * @property {string} name                  the Name header
+ * @property {string} normalizedName        PEP 503
+ * @property {string} location              the site-packages or dist-packages directory
+ * @property {string} distInfo              the dist-info directory name without `.dist-info`
+ * @property {PythonRequirement[]} requires
+ * @property {Warning[]} warnings
+ */
+/**
+ * @typedef {Object} Pyproject
+ * @property {'ok'} status
+ * @property {'pyproject'} format
+ * @property {string|null} name             [project] or [tool.poetry] name, normalized
+ * @property {PythonRequirement[]} prod     what installing the project always brings
+ * @property {{ name: string, requires: PythonRequirement[] }[]} groups   dependency groups by normalized name
  * @property {Warning[]} warnings
  */
 /**

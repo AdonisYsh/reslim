@@ -185,14 +185,17 @@ export async function analyzeIndex(index, input) {
 /**
  * align(), plus a base boundary read off the alignment itself when no base
  * inspect was given: with every final-stage instruction matched to history
- * (status 'aligned'), the layers below the first matched instruction can only
+ * (status 'aligned', or 'partial' only because the history spells build variables
+ * out — never when a line was edited after the build), the layers below the first matched instruction can only
  * be the base image's. The boundary is then fed back as a diff-id prefix so
  * every consumer sees one consistent Alignment; `baseBoundaryMethod` says
  * 'dockerfile-alignment' and BASE_BOUNDARY_UNKNOWN is dropped.
  */
 function alignWithFallback(index, model, baseRef) {
   const first = align(index, model, baseRef);
-  if (model === null || first.status !== 'aligned' || first.baseLayerCount !== null) return first;
+  const edited = first.warnings.some((w) => w.code === 'ALIGNMENT_PARTIAL' && w.severity !== 'info');
+  const usable = first.status === 'aligned' || (first.status === 'partial' && !edited);
+  if (model === null || !usable || first.baseLayerCount !== null) return first;
   const firstOwn = first.pairs.find((p) => p.instruction !== null);
   if (!firstOwn) return first;
   let k = 0;
@@ -203,7 +206,7 @@ function alignWithFallback(index, model, baseRef) {
   const diffIds = index.layers.slice(0, k).map((l) => l.diffId);
   if (k === 0 || diffIds.some((d) => typeof d !== 'string')) return first;
   const second = align(index, model, { id: null, repoTags: [], diffIds, shell: null, historyCount: null, warnings: [] });
-  if (second.status !== 'aligned' || second.baseLayerCount !== k) return first;
+  if (second.status !== first.status || second.baseLayerCount !== k) return first;
   return {
     ...second,
     baseBoundaryMethod: 'dockerfile-alignment',

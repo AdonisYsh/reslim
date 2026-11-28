@@ -16,7 +16,7 @@ import { createReadStream, createWriteStream } from 'node:fs';
 import { mkdtemp, open, readFile, realpath, rename, rm, stat, statfs } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
-import { Duplex, Transform } from 'node:stream';
+import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import zlib from 'node:zlib';
 import { registerLayerDecompressor } from '../engine/image-reader.js';
@@ -43,10 +43,56 @@ const INFLATE_CHUNK = 4 * MiB;
  * (containerd image store, registries), which needs Node 22.15 or newer.
  */
 export function enableZstd() {
-  registerLayerDecompressor('gzip', () => Duplex.toWeb(zlib.createGunzip({ chunkSize: INFLATE_CHUNK })));
+  registerLayerDecompressor('gzip', () => zlibPair(zlib.createGunzip({ chunkSize: INFLATE_CHUNK })));
   if (typeof zlib.createZstdDecompress === 'function') {
-    registerLayerDecompressor('zstd', () => Duplex.toWeb(zlib.createZstdDecompress({ chunkSize: INFLATE_CHUNK })));
+    registerLayerDecompressor('zstd', () => zlibPair(zlib.createZstdDecompress({ chunkSize: INFLATE_CHUNK })));
   }
+}
+
+/**
+ * A { writable, readable } pair over a node zlib stream, back-pressured on both sides. The
+ * next compressed chunk is taken once zlib has consumed the last, and zlib is paused while
+ * the reader has not taken what it already produced. Through Duplex.toWeb (and Node's own
+ * DecompressionStream) the file was read far ahead of the inflate: a 3.3 GB layer blob sat
+ * in memory whole (measured on pytorch/pytorch:2.5.1-cuda12.4-cudnn9-devel, Node 22.23).
+ * @param {import('node:zlib').Gunzip | import('node:stream').Transform} z
+ */
+export function zlibPair(z) {
+  let out;
+  const readable = new ReadableStream({
+    start(controller) {
+      out = controller;
+      z.on('data', (d) => {
+        controller.enqueue(new Uint8Array(d.buffer, d.byteOffset, d.byteLength));
+        if (controller.desiredSize <= 0) z.pause();
+      });
+      z.on('end', () => controller.close());
+      z.on('error', (e) => controller.error(e));
+    },
+    pull() {
+      z.resume();
+    },
+    cancel(reason) {
+      z.destroy(reason instanceof Error ? reason : undefined);
+    },
+  }, { highWaterMark: 2 });
+  const writable = new WritableStream({
+    write(chunk) {
+      return new Promise((resolve, reject) => {
+        z.write(chunk, (err) => (err ? reject(err) : resolve()));
+      });
+    },
+    close() {
+      return new Promise((resolve, reject) => {
+        z.end((err) => (err ? reject(err) : resolve()));
+      });
+    },
+    abort(reason) {
+      z.destroy(reason instanceof Error ? reason : undefined);
+      out.error(reason);
+    },
+  });
+  return { writable, readable };
 }
 
 // repository[:tag][@digest], with an optional registry host and port. Never starts with `-`.
@@ -148,10 +194,32 @@ function diskGuard(dir, what, limit = Infinity) {
   });
 }
 
+const PLATFORMS = ['linux/amd64', 'linux/arm64', 'linux/arm/v7', 'linux/arm/v6', 'linux/386', 'linux/ppc64le', 'linux/s390x', 'linux/riscv64'];
+const HOST_PLATFORM = { x64: 'linux/amd64', arm64: 'linux/arm64', arm: 'linux/arm/v7', ia32: 'linux/386', ppc64: 'linux/ppc64le', s390x: 'linux/s390x', riscv64: 'linux/riscv64' };
+
+/** The platforms to try saving one at a time, the host's first. */
+export function savePlatforms(arch = process.arch) {
+  const host = HOST_PLATFORM[arch];
+  return host ? [host, ...PLATFORMS.filter((p) => p !== host)] : PLATFORMS;
+}
+
 /** Saves an image through the container engine to `tarPath`. */
 export async function saveImage(engine, ref, tarPath) {
   if (!isImageReference(ref)) throw new InputError(`${ref}: not a valid image reference`);
-  const saved = await run(engine, ['save', '-o', tarPath, '--', ref]);
+  let saved = await run(engine, ['save', '-o', tarPath, '--', ref]);
+  // The containerd image store keeps a pulled multi-platform image as its index plus the
+  // platforms that were pulled; a plain save asks for every platform and fails on the missing
+  // ones. Then the platform that is present is saved: the host's first, as `docker run` would
+  // pick it (`docker save --platform`, Docker 28+). A platform that is absent fails at once.
+  if (saved.code !== 0 && /content digest \S+ not found/i.test(saved.stderr)) {
+    for (const platform of savePlatforms()) {
+      const retry = await run(engine, ['save', '--platform', platform, '-o', tarPath, '--', ref]);
+      if (retry.code === 0) {
+        saved = retry;
+        break;
+      }
+    }
+  }
   if (saved.code !== 0) {
     throw new InputError(`${engine} save ${ref} failed: ${saved.stderr.trim().split('\n').pop() || `exit ${saved.code}`}`);
   }

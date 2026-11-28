@@ -17,9 +17,10 @@
 // Images: an image is *present* when its config blob and every layer blob are
 // in the tar. Candidates come from manifest.json entries and from index.json
 // (nested indexes followed). Descriptors marked
-// `vnd.docker.reference.type: attestation-manifest`, and manifests whose
-// config is not an image config (attestations, other OCI artifacts), are not
-// images. Candidates are identified by config digest, so manifest.json and
+// `vnd.docker.reference.type: attestation-manifest` or `io.containerd.manifest.subject`,
+// manifests with a `subject`, manifests whose layers are none of them a filesystem
+// layer (in-toto statements), and manifests whose config is not an image config
+// (attestations, other OCI artifacts), are not images. Candidates are identified by config digest, so manifest.json and
 // index.json describing the same image count once. 0 present → NO_MANIFEST;
 // more than 1 → MULTI_IMAGE_TAR. Windows images, and present images with
 // foreign/non-distributable layers → UNSUPPORTED_LAYOUT.
@@ -54,6 +55,7 @@ import { readTar } from './tar-reader.js';
 import { createElfProbe } from './elf-probe.js';
 import { summarizeDpkgStatus } from './dpkg-status.js';
 import { parseConfigHistory } from './history-json.js';
+import { metadataEssentials } from './pkgdb/pip.js';
 
 const MODULE = 'image-reader';
 const MiB = 1024 * 1024;
@@ -109,6 +111,8 @@ const CONFIG_TYPES = new Set([
   'application/vnd.docker.container.image.v1+json',
 ]);
 const FOREIGN_LAYER = /foreign|nondistributable/;
+// Filesystem layers: docker (image.rootfs.diff.tar…) and OCI (image.layer.v1.tar…, nondistributable ones too).
+const FS_LAYER = /\.image\.rootfs\.|\.image\.layer\./;
 
 const utf8 = new TextDecoder('utf-8');
 
@@ -457,6 +461,8 @@ async function selectImage(run, outer) {
       visited.add(desc.digest);
       const annotations = { ...inherited, ...(desc.annotations ?? {}) };
       if (desc.annotations?.['vnd.docker.reference.type'] === 'attestation-manifest') continue;
+      // A manifest about another one (containerd records the subject of an attestation or a signature).
+      if (typeof desc.annotations?.['io.containerd.manifest.subject'] === 'string') continue;
       const path = blobPath(desc.digest);
       if (!path || !has(path)) continue;
       if (INDEX_TYPES.has(desc.mediaType)) {
@@ -478,6 +484,9 @@ async function selectImage(run, outer) {
     if (!config || typeof config.digest !== 'string') return;
     if (config.mediaType !== undefined && !CONFIG_TYPES.has(config.mediaType)) return;
     const layers = Array.isArray(manifest.layers) ? manifest.layers : [];
+    // An artifact (an attestation: in-toto statements) refers to its subject or carries no filesystem layer.
+    if (manifest.subject && typeof manifest.subject.digest === 'string') return;
+    if (layers.length > 0 && layers.every((l) => typeof l?.mediaType === 'string' && !FS_LAYER.test(l.mediaType))) return;
     const configPath = blobPath(config.digest);
     if (!has(configPath)) return;
     if (layers.some((l) => FOREIGN_LAYER.test(l?.mediaType ?? ''))) {
@@ -842,7 +851,16 @@ async function readBody(run, entry, fe, fileIndex) {
     fe.elf = elf;
   }
   if (cap) {
-    run.capture(fe, fileIndex, capLen === capSize ? cap : cap.subarray(0, capLen), fe.size > opts.captureFileLimit);
+    let kept = capLen === capSize ? cap : cap.subarray(0, capLen);
+    let cut = fe.size > opts.captureFileLimit;
+    // METADATA: only its Name and Requires-Dist headers are read; the rest (a long
+    // description can run to megabytes) is not kept.
+    if (fe.path.endsWith('.dist-info/METADATA')) {
+      const essentials = metadataEssentials(kept);
+      kept = essentials.bytes;
+      if (essentials.ended) cut = false;
+    }
+    run.capture(fe, fileIndex, kept, cut);
   }
 }
 
@@ -862,12 +880,15 @@ export function matchesCapture(path) {
       return path === 'etc/apk/world';
     case 'history.log':
       return path === 'var/log/apt/history.log';
-    case 'RECORD': {
+    case 'RECORD':
+    case 'METADATA': {
       const segs = path.split('/');
       const n = segs.length;
       return n >= 3 && segs[n - 2].endsWith('.dist-info')
         && (segs[n - 3] === 'site-packages' || segs[n - 3] === 'dist-packages');
     }
+    case 'pyproject.toml':
+      return !path.split('/').slice(0, -1).some((s) => s === 'site-packages' || s === 'dist-packages' || s === 'node_modules');
     case 'package.json': {
       const segs = path.split('/');
       const n = segs.length;

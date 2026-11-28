@@ -7,3 +7,11 @@
 /.gitleaks.toml  export-ignore
 /*.md            export-ignore
 *.tar            binary
+
+# Line endings: everything is LF in the repository and in every checkout,
+# Windows included; the fixtures, corpus and vectors are bytes the tests compare
+# exactly, so git must never convert them.
+*                text=auto eol=lf
+/fixtures/**     -text
+/corpus/**       -text
+/tests/vectors/** -text

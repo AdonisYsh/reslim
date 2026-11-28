@@ -604,7 +604,7 @@ test('cli: a temporary directory that cannot be made is one line and exit 3', as
 test('cli: an exit code of the analysis process counts only once the process has reported it', async (t) => {
   if (!isNode) t.skip('Node only');
   const { writeFile } = await import('node:fs/promises');
-  const { outcome, supervise } = await import('../cli/supervise.mjs');
+  const { UNWRAPPED, outcome, supervise } = await import('../cli/supervise.mjs');
   let said = '';
   const stderr = { write: (s) => { said += s; } };
   assert.equal(outcome({ code: 0, signal: null }, 0, stderr), 0);
@@ -638,7 +638,7 @@ test('cli: an exit code of the analysis process counts only once the process has
       let code;
       process.execPath = standIn;
       try {
-        code = await supervise([image, '--timeout', '30'], { stdout: { write: () => {} }, stderr: { write: (s) => { err += s; } } });
+        code = await supervise([image, '--timeout', '30'], { stdout: { write: () => {} }, stderr: { write: (s) => { err += s; } }, wrapper: UNWRAPPED });
       } finally {
         process.execPath = node;
       }

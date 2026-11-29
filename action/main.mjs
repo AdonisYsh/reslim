@@ -240,7 +240,7 @@ async function main() {
     reportDir = await guardWrite(given || join(process.env.RUNNER_TEMP || process.cwd(), 'reslim'), 'report-dir');
     const allowed = [process.env.GITHUB_WORKSPACE || process.cwd(), process.env.RUNNER_TEMP]
       .filter((dir) => typeof dir === 'string' && dir !== '')
-      .map((dir) => { try { return realpathSync(dir); } catch { return null; } })
+      .map((dir) => { try { return realpathSync.native(dir); } catch { return null; } })
       .filter((dir) => dir !== null);
     if (given && !allowed.some((dir) => within(reportDir, dir))) {
       throw new InputError(`report-dir ${given}: is outside the workspace and the runner's temp directory; refusing to write reports there`);

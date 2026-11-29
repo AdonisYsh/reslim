@@ -747,7 +747,9 @@ test('action: publishes its own run only, fails on a missing baseline, and keeps
     await mkdir(box.path('ws'));
     const dflt = await action({ image });
     assert.equal(dflt.code, 0, dflt.err);
-    assert.equal(dflt.outputs.json, join(box.dir, 'reslim', 'report.json'));
+    // The default is where RUNNER_TEMP really is (macOS: /var is /private/var).
+    const { realpathSync } = await import('node:fs');
+    assert.equal(dflt.outputs.json, join(realpathSync.native(box.dir), 'reslim', 'report.json'));
     assert.equal(existsSync(join(box.dir, 'reslim', 'report.json')), true);
     // A report-dir outside both the workspace and the runner's temp directory is not.
     const wsOnly = { GITHUB_WORKSPACE: box.path('ws') };

@@ -2,6 +2,8 @@
 //
 // Pass 1 (indexImage):
 //   1. Walks the outer tar's headers with range reads; blob bodies are not read.
+//      At most 100,000 members whose names add up to at most 32 Mi characters
+//      (beyond either → IMAGE_TOO_LARGE).
 //   2. Reads the small JSON documents it needs (manifest.json, index.json,
 //      nested indexes, image manifests, the config), each ≤ jsonBlobLimit.
 //   3. Picks the image (MULTI_IMAGE_TAR rules below) and checks the magic of
@@ -32,13 +34,18 @@
 // in the layer tar, whatever its name: whiteout and AUFS rules decide what
 // is visible, never what is counted. Data held by an entry that is not a
 // FileEntry of type 'file' (a marker or dropped entry with a body) is
-// reported in the AUFS_PLINK_IGNORED / WHITEOUT_INVALID warnings' bytes.
-// An opaque marker at the image root keeps path ''.
+// LayerInfo.markerBytes, and reported in the AUFS_PLINK_IGNORED /
+// WHITEOUT_INVALID warnings' bytes: contentBytes = Σ FileEntry.size + markerBytes.
+// A whiteout of no name, `.` or `..` stops the run (WHITEOUT_NAME_INVALID), as
+// it stops containerd's apply; so does an entry size that is negative or not a
+// safe integer (NOT_A_TAR). An opaque marker at the image root keeps path ''.
 //
 // ElfInfo: a probe runs on every regular file whose first bytes are the ELF
-// magic. elfTotalLimit caps the section-table bytes (entries × entry size)
-// kept across all ElfInfo objects; once it is reached, later ELF files are
-// read only as far as their header and get `truncated: true`.
+// magic. elfTotalLimit caps the heap the kept ElfInfo sections take, counted
+// as ELF_SECTION_BYTES per section plus, for each distinct section name (names
+// are shared across files), ELF_NAME_BYTES and its length. Once it is reached,
+// later ELF files are read only as far as their header and get `truncated: true`;
+// the file that crosses it is kept whole, so it can overshoot by one file's tables.
 //
 // Pass 2 (hashEntries) returns HashResult[] in the order of `files`
 // (duplicates dropped). The array carries a non-enumerable `warnings`
@@ -48,14 +55,15 @@
 //   HISTORY_UNRECONCILED, CAPTURE_BUDGET_EXCEEDED, SPARSE_ENTRY, LARGE_IMAGE,
 //   HASH_FAILED, SUBTLE_CRYPTO_UNAVAILABLE, and
 //   AUFS_PLINK_IGNORED    root-level .wh..wh.aufs/.wh..wh.plnk/.wh..wh.orph entries; dropped
-//                         (details.bytes: their data, which still counts toward contentBytes)
+//                         (details.bytes: their data, which still counts toward contentBytes
+//                         and markerBytes)
 //   JSON_BLOB_TOO_LARGE   a manifest/index/config document exceeds jsonBlobLimit; treated as absent
 //   JSON_BLOB_INVALID     a manifest/index/config document is not valid JSON; treated as absent
 //   MANIFEST_ENTRY_INVALID  a manifest.json entry lacks Config or Layers; skipped
 //   HARDLINK_TARGET_MISSING  a hard link names a path not earlier in the same layer
-//   WHITEOUT_INVALID      an entry named exactly `.wh.` (dropped), or a whiteout, opaque or
-//                         root entry that carries file data; details.bytes is that data,
-//                         which counts toward contentBytes but is in no FileEntry
+//   WHITEOUT_INVALID      a whiteout, opaque or root entry that carries file data; details.bytes
+//                         is that data, which counts toward contentBytes and markerBytes but
+//                         is in no FileEntry
 //   ELF_BUDGET_EXCEEDED   elfTotalLimit reached; later ELF files are `truncated`
 // tar-reader warnings from a layer are passed on with details.layer added.
 
@@ -74,6 +82,7 @@ const WARN_EXAMPLES = 20;
 const DROPPED_LIST_MAX = 1000;
 const MAX_DESCRIPTORS = 1000;
 const MAX_OUTER_ENTRIES = 100_000;
+const MAX_OUTER_NAME_BYTES = 32 * MiB;
 const DPKG_SUMMARY_ENTRIES = 500_000;
 
 // Layer decompressors by LayerInfo.compression. gzip is built in (DecompressionStream);
@@ -207,6 +216,7 @@ class Run {
     this.kept = new Map();       // file index → its bytes (see keepFileLimit)
     this.keptBytes = 0;
     this.elfBytes = 0;
+    this.elfNames = new Map();   // section name → the one string every ElfSection with it shares
     this.elfBudgetWarned = false;
     this.largeWarned = false;
     this.bytesDone = 0;
@@ -284,6 +294,7 @@ class Run {
  */
 async function listOuterTar(source) {
   const entries = new Map();
+  let nameBytes = 0;
   if (source.size < 512) {
     throw new EngineError(ErrorCode.NOT_A_TAR, `Not a tar archive: ${source.name} is only ${source.size} bytes.`, { offset: 0 });
   }
@@ -317,6 +328,14 @@ async function listOuterTar(source) {
       throw new EngineError(ErrorCode.IMAGE_TOO_LARGE,
         `${source.name} holds more than ${MAX_OUTER_ENTRIES} archive members; an image archive holds one per blob.`,
         { limit: MAX_OUTER_ENTRIES });
+    }
+    // A PAX or GNU long name can run to 8 MiB, and every member's name is kept.
+    nameBytes += header.name.length + header.linkname.length;
+    if (nameBytes > MAX_OUTER_NAME_BYTES) {
+      throw new EngineError(ErrorCode.IMAGE_TOO_LARGE,
+        `The member names of ${source.name} add up to more than ${MAX_OUTER_NAME_BYTES} characters; `
+        + 'an image archive names its blobs in well under a hundred each.',
+        { limit: MAX_OUTER_NAME_BYTES });
     }
     const name = normalizePath(header.name);
     const kind = header.typeflag === '2' ? 'symlink'
@@ -651,6 +670,7 @@ async function readLayer(run, plan) {
     compression: plan.compression,
     tarBytes: 0,
     contentBytes: 0,
+    markerBytes: 0,
     fileStart: files.length,
     fileEnd: files.length,
     entryCount: 0,
@@ -661,13 +681,11 @@ async function readLayer(run, plan) {
 
   const tar = readTar(layerStream(run, plan));
   const seen = new Set();
-  const plinks = [];
-  const sparse = [];
-  const missingLinks = [];
-  const badWhiteouts = [];
-  const markerData = [];
+  const plinks = noted();
+  const sparse = noted();
+  const missingLinks = noted();
+  const markerData = noted();
   let plinkBytes = 0;
-  let badWhiteoutBytes = 0;
   let markerDataBytes = 0;
   let ordinal = -1;
   try {
@@ -689,6 +707,12 @@ async function readLayer(run, plan) {
       const name = normalizePath(h.name);
       let type = entryType(h.typeflag);
       let path = name;
+      // The tar reader never hands out a negative or unsafe size; checked again here because
+      // one would be subtracted from contentBytes and so from the size gate.
+      if (!Number.isSafeInteger(h.size) || h.size < 0) {
+        throw new EngineError(ErrorCode.NOT_A_TAR,
+          `Invalid size ${h.size} in the tar entry at offset ${entry.offset}.`, { offset: entry.offset });
+      }
       // Counted before any rule below can drop the entry or turn it into a marker,
       // so no name keeps a regular file's bytes out of the size gate.
       const data = type === 'file' ? h.size : 0;
@@ -698,7 +722,7 @@ async function readLayer(run, plan) {
       const base = slash < 0 ? name : name.slice(slash + 1);
       if (name.includes('.wh.')) {
         if (isAufsMeta(name)) {
-          plinks.push(name);
+          note(plinks, name);
           plinkBytes += data;
           continue;
         }
@@ -706,20 +730,23 @@ async function readLayer(run, plan) {
           type = 'opaque';
           path = slash < 0 ? '' : name.slice(0, slash);
         } else if (base.startsWith('.wh.')) {
-          if (base.length === 4) {
-            badWhiteouts.push(name);
-            badWhiteoutBytes += data;
-            continue;
+          if (INVALID_WHITEOUTS.has(base)) {
+            // containerd's validateWhiteout refuses the whole layer: it would remove the
+            // directory itself or its parent. No image built from this archive runs.
+            throw new EngineError(ErrorCode.WHITEOUT_NAME_INVALID,
+              `the tar entry ${JSON.stringify(h.name.slice(0, 200))} at offset ${entry.offset} whites out `
+              + `${base.length === 4 ? 'an empty name' : `"${base.slice(4)}"`}; containerd refuses to apply such a layer.`,
+              { offset: entry.offset, name: h.name.slice(0, 200) });
           }
           type = 'whiteout';
           path = (slash < 0 ? '' : name.slice(0, slash + 1)) + base.slice(4);
         }
       }
       if (data > 0 && type !== 'file') {
-        markerData.push(name);
+        note(markerData, name);
         markerDataBytes += data;
       } else if (data > 0 && path === '') {
-        markerData.push(h.name);
+        note(markerData, h.name);
         markerDataBytes += data;
       }
       if (path === '' && type !== 'opaque') continue;
@@ -740,8 +767,8 @@ async function readLayer(run, plan) {
         hash: null,
         elf: null,
       };
-      if (type === 'hardlink' && !seen.has(fe.linkTarget)) missingLinks.push(path);
-      if (h.typeflag === 'S') sparse.push(path);
+      if (type === 'hardlink' && !seen.has(fe.linkTarget)) note(missingLinks, path);
+      if (h.typeflag === 'S') note(sparse, path);
       if (type !== 'whiteout' && type !== 'opaque') seen.add(path);
 
       if (files.length >= run.opts.maxEntries) {
@@ -769,36 +796,33 @@ async function readLayer(run, plan) {
   info.tarBytes = tar.bytesRead;
   info.fileEnd = files.length;
   // Every entry the tar holds, also those the index leaves out (the root directory, AUFS
-  // metadata, a whiteout with no name): the number `tar -t` lists.
+  // metadata): the number `tar -t` lists.
   info.entryCount = ordinal + 1;
   for (const w of tar.warnings) {
     run.warnings.push({ ...w, details: { ...(w.details ?? {}), layer } });
   }
-  if (plinks.length) {
+  if (plinks.count) {
     run.warn(WarningCode.AUFS_PLINK_IGNORED, plinkBytes > 0 ? 'warn' : 'info',
-      `Layer ${layer}: ${plinks.length} AUFS metadata entries were ignored${heldBytes(plinkBytes)}.`,
-      { layer, count: plinks.length, bytes: plinkBytes, examples: plinks.slice(0, WARN_EXAMPLES) });
+      `Layer ${layer}: ${plinks.count} AUFS metadata entries were ignored${heldBytes(plinkBytes)}.`,
+      { layer, count: plinks.count, bytes: plinkBytes, examples: plinks.examples });
   }
-  if (sparse.length) {
+  if (sparse.count) {
     run.warn(WarningCode.SPARSE_ENTRY, 'info',
-      `Layer ${layer}: ${sparse.length} sparse files are counted at their logical size.`,
-      { layer, count: sparse.length, examples: sparse.slice(0, WARN_EXAMPLES) });
+      `Layer ${layer}: ${sparse.count} sparse files are counted at their logical size.`,
+      { layer, count: sparse.count, examples: sparse.examples });
   }
-  if (missingLinks.length) {
+  if (missingLinks.count) {
     run.warn('HARDLINK_TARGET_MISSING', 'warn',
-      `Layer ${layer}: ${missingLinks.length} hard links name a target that is not earlier in the same layer.`,
-      { layer, count: missingLinks.length, examples: missingLinks.slice(0, WARN_EXAMPLES) });
+      `Layer ${layer}: ${missingLinks.count} hard links name a target that is not earlier in the same layer.`,
+      { layer, count: missingLinks.count, examples: missingLinks.examples });
   }
-  if (badWhiteouts.length) {
-    run.warn('WHITEOUT_INVALID', 'warn',
-      `Layer ${layer}: ${badWhiteouts.length} entries named ".wh." with nothing after it were dropped${heldBytes(badWhiteoutBytes)}.`,
-      { layer, count: badWhiteouts.length, bytes: badWhiteoutBytes, examples: badWhiteouts.slice(0, WARN_EXAMPLES) });
-  }
-  if (markerData.length) {
-    run.warn('WHITEOUT_INVALID', 'warn',
-      `Layer ${layer}: ${markerData.length} whiteout, opaque or root entries carry ${markerDataBytes} bytes of file data; `
+  // Data no FileEntry holds: counted in contentBytes, so visible + waste + marker = content.
+  info.markerBytes = plinkBytes + markerDataBytes;
+  if (markerData.count) {
+    run.warn(WarningCode.WHITEOUT_INVALID, 'warn',
+      `Layer ${layer}: ${markerData.count} whiteout, opaque or root entries carry ${markerDataBytes} bytes of file data; `
       + 'the bytes count toward the layer\'s size but are not a file in the image.',
-      { layer, count: markerData.length, bytes: markerDataBytes, examples: markerData.slice(0, WARN_EXAMPLES) });
+      { layer, count: markerData.count, bytes: markerDataBytes, examples: markerData.examples });
   }
   return info;
 }
@@ -828,6 +852,11 @@ function layerError(err, plan) {
 // package managers' own state, logs. Elsewhere only very small files are kept.
 const REWRITTEN = /^(?:etc|var\/lib|var\/cache\/debconf|var\/log|lib\/apk|usr\/lib\/sysimage|usr\/local\/etc|run)\//;
 const KEEP_ANYWHERE = 16 * 1024;
+// What one kept ElfSection costs on the heap (64-bit V8, measured: about 80 bytes with small
+// numbers, 130 when offset, size and flags need heap numbers), and what a distinct section name
+// costs on top of its characters (string header, array slot, its entry in run.elfNames).
+const ELF_SECTION_BYTES = 128;
+const ELF_NAME_BYTES = 64;
 /** index → Map(file index → bytes) of the bodies pass 1 kept for pass 2. Not part of the index. */
 const KEPT = new WeakMap();
 
@@ -873,7 +902,7 @@ async function readBody(run, entry, fe, fileIndex) {
         if (elfHeaderOnly && !run.elfBudgetWarned) {
           run.elfBudgetWarned = true;
           run.warn('ELF_BUDGET_EXCEEDED', 'warn',
-            `ELF section tables reached the ${opts.elfTotalLimit}-byte limit; later ELF files are marked truncated.`,
+            `The ELF section tables kept reached the ${opts.elfTotalLimit}-byte memory limit; later ELF files are marked truncated.`,
             { limit: opts.elfTotalLimit, file: fileIndex });
         }
         probe = createElfProbe({ elfTableLimit: elfHeaderOnly ? 0 : opts.elfTableLimit });
@@ -897,7 +926,7 @@ async function readBody(run, entry, fe, fileIndex) {
   if (probe) {
     let elf = probe.finish();
     if (elf && elfHeaderOnly) elf = { ...elf, sections: [], namesKnown: false, truncated: true };
-    if (elf) run.elfBytes += elf.sections.length * (elf.class === 64 ? 64 : 40);
+    if (elf) retainElf(run, elf);
     fe.elf = elf;
   }
   if (cap) {
@@ -912,6 +941,26 @@ async function readBody(run, entry, fe, fileIndex) {
     }
     run.capture(fe, fileIndex, kept, cut);
   }
+}
+
+/**
+ * Counts what `elf` keeps on the heap toward elfTotalLimit. Section names are shared across
+ * files (`.text` is one string however many binaries have it), so a name is counted once,
+ * when it is first seen; a repeat is replaced by that first string and costs nothing.
+ */
+function retainElf(run, elf) {
+  let bytes = elf.sections.length * ELF_SECTION_BYTES;
+  for (const s of elf.sections) {
+    if (s.name === null) continue;
+    const known = run.elfNames.get(s.name);
+    if (known === undefined) {
+      run.elfNames.set(s.name, s.name);
+      bytes += ELF_NAME_BYTES + s.name.length;
+    } else {
+      s.name = known;
+    }
+  }
+  run.elfBytes += bytes;
 }
 
 // ---------------------------------------------------------------- capture
@@ -1004,8 +1053,9 @@ function entryType(flag) {
 // Visibility follows containerd's applier (pkg/archive/tar.go, applyNaive and the
 // overlay ConvertWhiteout), which Docker's containerd image store uses: only an
 // entry's base name is tested. `.wh..wh..opq` marks its directory opaque; any other
-// base starting `.wh.` is not written and whites out base.slice(4); a bare `.wh.`
-// fails validateWhiteout (here: dropped with WHITEOUT_INVALID). containerd has no
+// base starting `.wh.` is not written and whites out base.slice(4); `.wh.`, `.wh..` and
+// `.wh...` (no name, `.` or `..`) fail validateWhiteout, which stops the whole apply
+// (here: WHITEOUT_NAME_INVALID). containerd has no
 // AUFS rule: `.wh..wh.plnk/123` or `app/.wh..wh.x/f` is extracted as an ordinary
 // file (its parent is created), so it is a visible FileEntry here too. (Moby's
 // graphdriver UnpackLayer instead skips names starting `.wh..wh.` at the root and
@@ -1014,12 +1064,24 @@ function entryType(flag) {
 // whiteouts of `.wh.aufs`/`.wh.plnk`/`.wh.orph`, names no visible file can have
 // (they are whiteouts themselves), so dropping them gives the same filesystem.
 const AUFS_META = new Set(['.wh..wh.aufs', '.wh..wh.plnk', '.wh..wh.orph']);
+const INVALID_WHITEOUTS = new Set(['.wh.', '.wh..', '.wh...']);
 function isAufsMeta(name) {
   return AUFS_META.has(name);
 }
 
 function heldBytes(n) {
   return n > 0 ? ` (they hold ${n} bytes, counted in the layer's size)` : '';
+}
+
+/** A warning's entries: how many, and the first WARN_EXAMPLES names. Entries the index drops
+ *  (AUFS metadata, root entries) are bound by no entry limit, so the names are not all kept. */
+function noted() {
+  return { count: 0, examples: [] };
+}
+
+function note(acc, name) {
+  acc.count++;
+  if (acc.examples.length < WARN_EXAMPLES) acc.examples.push(name);
 }
 
 /** No leading './' or '/', no trailing '/', no empty or '.' segments. */

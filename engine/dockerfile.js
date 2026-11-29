@@ -68,7 +68,9 @@
 //          MISSING_ARGUMENTS, DIRECTIVE_DUPLICATE, ESCAPE_INVALID,
 //          HEREDOC_UNTERMINATED, HEREDOC_INVALID, JSON_NOT_STRING_ARRAY,
 //          SHELL_NOT_JSON, FROM_INVALID, STAGE_NAME_INVALID,
-//          STAGE_NAME_DUPLICATE, ONBUILD_INVALID
+//          STAGE_NAME_DUPLICATE, ONBUILD_INVALID, EMPTY_COMMAND (an operator with no
+//          command on one side, `a && ; b`: the commands are still split, the
+//          next one following the last operator written)
 
 import { WarningCode } from './errors.js';
 
@@ -445,6 +447,10 @@ class Parser {
       uncertain(result.bail);
       return;
     }
+    if (result.empty) {
+      this.issue('EMPTY_COMMAND', 'error', ins.lineStart,
+        'An operator (&&, ||, ;) has no command on one side; the shell refuses this RUN and the build fails.', ins.raw);
+    }
     ins.commands = result.commands.map((c, index) => ({
       index,
       text: c.text,
@@ -687,7 +693,8 @@ const CASE_START = /^case\s+\S+\s+in(?=[\s;)`]|$)/;
 /**
  * Splits a POSIX shell script into commands.
  * byLine: split on newlines only (heredoc script); otherwise also on && || ;.
- * @returns {{ commands: { text: string, joiner: string|null }[], bail: string|null }}
+ * @returns {{ commands: { text: string, joiner: string|null }[], bail: string|null, empty?: boolean }}
+ *   `empty`: an operator has no command on one side (EMPTY_COMMAND)
  */
 function splitShell(src, byLine) {
   const commands = [];
@@ -697,12 +704,19 @@ function splitShell(src, byLine) {
   let joiner = null;
   let cmdPos = true;
   let afterOp = false;
+  // An operator with no command before it (`; a`, `a && ; b`, `a ; ; b`) or after it (`a &&` at
+  // the end): the shell refuses the script.
+  let empty = false;
 
   const emit = (end, nextJoiner) => {
     const text = (pieces + src.slice(pieceStart, end)).trim();
     if (text !== '') {
       commands.push({ text, joiner });
       joiner = nextJoiner;
+    } else if (nextJoiner === null ? joiner === '&&' || joiner === '||' : nextJoiner !== '\n') {
+      empty = true;
+      // The operator the next command follows is the last one written.
+      if (nextJoiner !== null) joiner = nextJoiner;
     }
     pieces = '';
   };
@@ -883,7 +897,7 @@ function splitShell(src, byLine) {
     return { commands, bail: stack[stack.length - 1] === '[[' ? 'an unterminated [[' : 'an unterminated quote or substitution' };
   }
   emit(src.length, null);
-  return { commands, bail: null };
+  return { commands, bail: null, empty };
 }
 
 /**

@@ -169,6 +169,14 @@ test('report schema: the CLI reports validate against schemas/report.v1.schema.j
     await expectValid(schema, 'wasteful', sample);
     assert.ok(sample.waste.findings.length > 0 && sample.junk.findings.length > 0, 'waste and junk findings are exercised');
     assert.ok(sample.recommendations.some((r) => r.rewrite !== null), 'a rewrite is exercised');
+
+    // The size identity the schema and docs/json.md state, for every report written above.
+    for (const [label, r] of [['wasteful', sample], ['scratch.tar', JSON.parse(scratch.out)], ['no Dockerfile', JSON.parse(bare.out)]]) {
+      assert.equal(r.totals.visibleBytes + r.totals.wasteBytes + r.totals.markerBytes, r.totals.contentBytes, `${label}: visible + waste + marker = content`);
+      assert.equal(r.layers.reduce((s, l) => s + l.markerBytes, 0), r.totals.markerBytes, `${label}: the layers' markerBytes sum to the total`);
+      for (const f of [...r.junk.findings, ...r.waste.findings]) assert.ok(f.files.paths.length <= 20, `${label}: a file list is capped at 20`);
+      for (const f of r.junk.findings) assert.ok(f.leaf === null || f.category === 'recommends-only', `${label}: leaf is null outside recommends-only`);
+    }
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -193,6 +201,9 @@ test('report schema: a missing key, a wrong type, a wrong value fail validation'
   rejects('required top-level key', (r) => { delete r.totals; }, /missing required "totals"/);
   rejects('required nested key', (r) => { delete r.totals.contentBytes; }, /\$\.totals: missing required "contentBytes"/);
   rejects('required key in an array item', (r) => { delete r.layers[0].contentBytes; }, /\$\.layers\[0\]: missing required "contentBytes"/);
+  rejects('markerBytes is required in a layer', (r) => { delete r.layers[0].markerBytes; }, /\$\.layers\[0\]: missing required "markerBytes"/);
+  rejects('markerBytes is required in the totals', (r) => { delete r.totals.markerBytes; }, /\$\.totals: missing required "markerBytes"/);
+  rejects('a capped list over its cap', (r) => { r.largestFiles = Array.from({ length: 16 }, () => ({ path: '/x', bytes: 1, layer: 0 })); }, /\$\.largestFiles: 16 items, over the limit of 15/);
   rejects('required key of the recommendation', (r) => { delete r.recommendations[0].prediction; }, /recommendations\[0\]: missing required "prediction"/);
   rejects('type', (r) => { r.totals.contentBytes = '5'; }, /\$\.totals\.contentBytes: expected integer, got string/);
   rejects('non-integer bytes', (r) => { r.totals.contentBytes = 1.5; }, /expected integer/);

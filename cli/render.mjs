@@ -305,8 +305,9 @@ export function renderText(raw, { color = false, dockerfile = 'Dockerfile', gate
 /**
  * @param {object} raw   the report
  * @param {{ dockerfile?: string, gates?: object[], comparison?: object|null, maxLength?: number }} [view]
- *   `maxLength`: the most characters to return (a pull request comment holds 65,536). The
- *   detail sections are left out, least important first, until the text fits.
+ *   `maxLength`: the most bytes (UTF-8) to return: a step summary holds 1 MiB, and a comment's
+ *   65,536 characters are never more than that many bytes. The detail sections are left out,
+ *   least important first, until the text fits, so the text is never cut inside a character.
  */
 export function renderMarkdown(raw, { dockerfile = 'Dockerfile', gates = [], comparison = null, maxLength = Infinity } = {}) {
   const report = cleanDeep(raw);
@@ -405,7 +406,7 @@ export function renderMarkdown(raw, { dockerfile = 'Dockerfile', gates = [], com
   ];
   for (const variant of variants) {
     const text = variant();
-    if (text.length <= maxLength) return text;
+    if (Buffer.byteLength(text) <= maxLength) return text;
   }
   return `${MARKDOWN_MARKER}\nThe reslim report is too long to show here; see the job summary.\n`;
 }

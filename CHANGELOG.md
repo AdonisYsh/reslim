@@ -21,6 +21,82 @@ covered and may change in any release.
 
 ## [Unreleased]
 
+### Added
+
+- JSON report: `layers[].markerBytes` and `totals.markerBytes`, the bytes
+  carried by entries that are not files (whiteout, opaque and root entries
+  with a body, root-level AUFS metadata; 0 for history-only layers).
+  `visibleBytes + wasteBytes + markerBytes = contentBytes`; the bytes count
+  toward `--max-size` and are not in `totals.base` or `totals.user`. The
+  schema now caps its lists (`maxItems`: 5, 8, 15, 20, 25) as the code does.
+- Error `WHITEOUT_NAME_INVALID` (exit 2): a whiteout whose name targets
+  nothing, `.` or `..`, which containerd refuses to apply. A bare `.wh.` is
+  now an error, not a whiteout of nothing.
+- Dockerfile issue `EMPTY_COMMAND` (error): an operator (`&&`, `||`, `;`) with
+  no command on one side; no fix edits that `RUN`.
+- Warning `BASE_INSPECT_TOO_LARGE`: a base `image inspect` that reached the
+  16 MiB cap was reported as `BASE_PULL_FAILED`.
+- `docs/codes.md`, the list of error and warning codes; README documents every
+  option of `--help` and every rule id, and a test keeps both complete.
+- A test that every `tests/*.test.js` is registered in `tests/all.js`.
+
+### Changed
+
+- `NOT_A_TAR` also covers numeric fields beyond ±2^53, negative or unsafe
+  sparse sizes and map entries, sparse maps and old-GNU extension chains over
+  8 MiB, and PAX global records over 256 records or 8 MiB.
+  `IMAGE_TOO_LARGE` also covers outer-archive member names over 32 Mi
+  characters.
+- `WHITEOUT_INVALID` is now only for whiteout, opaque and root entries that
+  carry data. `TAR_PAX_INVALID` lists the first 20 and then one warning with
+  `details.unlisted`.
+- The ELF budget (64 MiB) estimates the retained heap, not the file sizes;
+  `ELF_BUDGET_EXCEEDED` says "memory limit".
+- An unusable `TMPDIR` ends the run with exit 2 (it was 3).
+- `--timeout`, SIGINT and SIGTERM also cover staging the inputs (a copy
+  across filesystems stops between 4 MiB chunks) and the probes. `main()`
+  exits 143 on SIGTERM.
+- Each run removes the `TMPDIR/reslim-XXXXXX` directories a killed run left
+  (`owner.json` names a dead process, or 24 hours past its deadline); an
+  internal error cleans its own.
+- `copy-chown` is safe only when the chown follows the COPY directly (inert
+  `ENV`, `LABEL`, `ARG`, `EXPOSE`, `STOPSIGNAL`, `HEALTHCHECK`, `CMD`,
+  `ENTRYPOINT`, `SHELL`, `MAINTAINER` and `ONBUILD` may sit between);
+  otherwise it is a review item.
+- `reorder-instructions` places the manifests by their path in the build
+  context and names only manifests the COPY brought in.
+- The fix for `dockerignore-git` removes a version-control directory (`.git`,
+  `.svn`, `.hg`, `.bzr`) only by its exact name: `/bin/evil.git` is no metadata.
+- The job summary is capped by bytes, not characters.
+- A path message no longer repeats its label ("Dockerfile Dockerfile: …").
+- The tar reader's memory is capped (extension records, sparse maps, global
+  PAX records).
+- README: not released yet, so the image and Action instructions apply from
+  the first release; reslim is not on npm. The memory use per entry (150,000
+  entries about 284 MB, 600,000 about 711 MB, 2,000,000 about 1.3 GB) and the
+  5,000,000-entry ceiling are documented, and a `.dockerignore` that is not a
+  regular file stops a `--fix` run with exit 2. `tools/check-types.mjs` is
+  described as the typedef drift check it is.
+- CI runs on Node 22.22.0, 22, 24.13.0, 24 and 25; the release image is built
+  with reproducible layer timestamps (`SOURCE_DATE_EPOCH`, `rewrite-timestamp`).
+
+### Fixed
+
+- A sparse or negative entry size could lower the size a `--max-size` check
+  saw; every layer byte is now counted and such a header is refused.
+- The check that a fix changed nothing it should not have is linear in the
+  size of the file, and no fix is made to a `RUN` of more than 20,000 words.
+- With `--fix` and a `.dockerignore` change, both files are checked before
+  either is written, so a refused Dockerfile no longer leaves `.dockerignore`
+  changed.
+
+### Security
+
+- Report files are written with `O_NOFOLLOW`: a link put at the output path
+  after the check is not followed.
+- The PR-report workflow checks the listing of the artifact's zip before it
+  reads anything from it.
+
 ## [0.1.0] - 2026-11-28
 
 ### Added

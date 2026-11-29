@@ -145,7 +145,7 @@ test('image-reader: whiteouts, opaque markers, AUFS metadata and the root entry'
     .dir('.wh..wh.plnk/')                       // 5 AUFS: dropped
     .file('.wh..wh.plnk/123.456', 'x')          // 6 a file under it: containerd extracts it
     .file('.wh..wh.aufs', '')                   // 7 AUFS: dropped
-    .file('x/.wh.', '')                         // 8 invalid: dropped
+    .file('x/.wh.y', '')                        // 8 a whiteout written as an empty file
     .dir('opt/.wh.gone/')                       // 9 whiteout of a directory, written as a dir entry
     .file('usr/bin/not.wh.file', 'ok')          // 10 ordinary
     .file('./srv//data/./f', 'f'));             // 11 normalized
@@ -157,18 +157,20 @@ test('image-reader: whiteouts, opaque markers, AUFS metadata and the root entry'
     '0:3:opaque:',
     '0:4:whiteout:tmp',
     '0:6:file:.wh..wh.plnk/123.456',
+    '0:8:whiteout:x/y',
     '0:9:whiteout:opt/gone',
     '0:10:file:usr/bin/not.wh.file',
     '0:11:file:srv/data/f',
   ]);
   const wo = index.files[0];
   assert.deepEqual([wo.size, wo.linkTarget, wo.hash, wo.elf], [0, null, null, null]);
-  assert.deepEqual(codes(index), ['AUFS_PLINK_IGNORED', 'WHITEOUT_INVALID']);
+  assert.deepEqual(codes(index), ['AUFS_PLINK_IGNORED']);
   assert.equal(index.warnings[0].details.count, 2);
   assert.equal(index.warnings[0].details.bytes, 0);
   assert.equal(index.warnings[0].severity, 'info');
   assert.equal(index.warnings[0].module, 'image-reader');
   assert.equal(index.layers[0].contentBytes, 1 + 2 + 1);
+  assert.equal(index.layers[0].markerBytes, 0);
 });
 
 // The security probe's two layers: a 5 MiB file under `visible-dir` and the same file under
@@ -210,6 +212,7 @@ test('image-reader: AUFS root metadata follows containerd; its data is counted',
     '0:6:whiteout:sub/.wh.aufs',
   ]);
   assert.equal(index.layers[0].contentBytes, 3 + 7 + 2);
+  assert.equal(index.layers[0].markerBytes, 3 + 2);
   assert.deepEqual(codes(index), ['AUFS_PLINK_IGNORED', 'WHITEOUT_INVALID']);
   const [aufs, marker] = index.warnings;
   assert.deepEqual([aufs.severity, aufs.details.count, aufs.details.bytes, aufs.details.examples],
@@ -217,22 +220,61 @@ test('image-reader: AUFS root metadata follows containerd; its data is counted',
   assert.deepEqual([marker.details.count, marker.details.bytes, marker.details.examples], [1, 2, ['sub/.wh..wh.aufs']]);
 });
 
-test('image-reader: data in a bare .wh., a whiteout, an opaque marker or the root entry is counted', async () => {
+test('image-reader: data in a whiteout, an opaque marker or the root entry is counted as markerBytes', async () => {
   const layer = tar((t) => t
-    .file('x/.wh.', 'aaaa')                     // 0 bare: dropped, 4 bytes
-    .file('etc/.wh.hosts', 'bbbbb')             // 1 whiteout with 5 bytes
-    .file('var/.wh..wh..opq', 'cccccc')         // 2 opaque with 6 bytes
-    .file('.', 'ddddddd')                       // 3 a regular file at the root: dropped, 7 bytes
-    .file('ok', 'e'), 'ustar');                 // 4 ordinary
+    .file('etc/.wh.hosts', 'bbbbb')             // 0 whiteout with 5 bytes
+    .file('var/.wh..wh..opq', 'cccccc')         // 1 opaque with 6 bytes
+    .file('.', 'ddddddd')                       // 2 a regular file at the root: dropped, 7 bytes
+    .file('ok', 'e'), 'ustar');                 // 3 ordinary
   const index = await indexImage(bytesToSource((await buildImage({ layers: [layer] })).tar), {});
-  assert.deepEqual(listing(index), ['0:1:whiteout:etc/hosts', '0:2:opaque:var', '0:4:file:ok']);
-  assert.equal(index.layers[0].contentBytes, 4 + 5 + 6 + 7 + 1);
+  assert.deepEqual(listing(index), ['0:0:whiteout:etc/hosts', '0:1:opaque:var', '0:3:file:ok']);
+  assert.equal(index.layers[0].contentBytes, 5 + 6 + 7 + 1);
+  assert.equal(index.layers[0].markerBytes, 5 + 6 + 7);
   assert.deepEqual(index.files.map((f) => f.size), [0, 0, 1]);
-  assert.deepEqual(codes(index), ['WHITEOUT_INVALID', 'WHITEOUT_INVALID']);
-  const [bare, marker] = index.warnings;
-  assert.deepEqual([bare.details.count, bare.details.bytes, bare.details.examples], [1, 4, ['x/.wh.']]);
+  assert.deepEqual(codes(index), ['WHITEOUT_INVALID']);
+  const [marker] = index.warnings;
   assert.deepEqual([marker.severity, marker.details.count, marker.details.bytes, marker.details.examples],
     ['warn', 3, 18, ['etc/.wh.hosts', 'var/.wh..wh..opq', '.']]);
+});
+
+test('image-reader: a whiteout of no name, "." or ".." stops the run, as it stops containerd', async () => {
+  for (const name of ['.wh.', 'x/.wh.', 'x/y/.wh..', '.wh..', 'x/.wh...', '.wh...']) {
+    for (const body of ['', 'data']) {
+      const layer = tar((t) => t.file('ok', 'e').file(name, body).file('after', 'f'), 'ustar');
+      const built = await buildImage({ layers: [layer] });
+      const err = await indexImage(bytesToSource(built.tar), {}).then(() => null, (e) => e);
+      assert.equal(err?.name, 'EngineError', name);
+      assert.equal(err.code, 'WHITEOUT_NAME_INVALID', name);
+      assert.equal(err.details.layer, 0);
+      assert.equal(err.details.name, name);
+      assert.equal(err.details.offset, 512 * 2);
+    }
+  }
+  // Names that only look alike are ordinary whiteouts.
+  const layer = tar((t) => t.whiteout('x/....').whiteout('x/.a').whiteout('x/..b'), 'ustar');
+  const index = await indexImage(bytesToSource((await buildImage({ layers: [layer] })).tar), {});
+  assert.deepEqual(listing(index), ['0:0:whiteout:x/....', '0:1:whiteout:x/.a', '0:2:whiteout:x/..b']);
+});
+
+test('image-reader: visible + waste + markerBytes = content, in each layer and in the totals', async () => {
+  const layers = [
+    tar((t) => t
+      .file('.wh..wh.aufs', 'abc')              // AUFS metadata with 3 bytes
+      .file('app/a', 'a'.repeat(100))
+      .file('app/b', 'b'.repeat(200))
+      .file('app/.wh.ghost', 'gg')              // a whiteout carrying 2 bytes
+      .file('.', 'rrrr'), 'ustar'),             // the root entry carrying 4 bytes
+    tar((t) => t
+      .file('app/.wh.a', '')                    // hides app/a: 100 bytes of waste
+      .file('var/.wh..wh..opq', 'oooooo')       // an opaque marker carrying 6 bytes
+      .file('app/c', 'c'.repeat(50)), 'ustar'),
+  ];
+  const built = await buildImage({ layers });
+  const { report } = buildReport(await analyze({ source: bytesToSource(built.tar) }), { now: new Date(0) });
+  const t = report.totals;
+  assert.deepEqual(report.layers.map((l) => [l.contentBytes, l.markerBytes, l.wastedHere]), [[309, 9, 100], [56, 6, 0]]);
+  assert.deepEqual([t.contentBytes, t.visibleBytes, t.wasteBytes, t.markerBytes], [365, 250, 100, 15]);
+  assert.equal(t.visibleBytes + t.wasteBytes + t.markerBytes, t.contentBytes);
 });
 
 test('image-reader: entry fields, link targets, sparse files and missing hard link targets', async () => {
@@ -742,3 +784,22 @@ test('image-reader: a layer\'s entryCount is every tar entry, the root directory
   const { report } = buildReport(await analyze({ source: bytesToSource(built.tar) }), { now: new Date(0) });
   assert.deepEqual(report.layers.map((l) => l.entryCount), [7, 1]);
 });
+
+test('image-reader: a warning about dropped entries counts them all and names only the first 20', async () => {
+  const t = new TarBuilder({ format: 'ustar' });
+  for (let i = 0; i < 50; i++) t.file('.wh..wh.aufs', '').file('.', 'r');
+  const index = await indexImage(bytesToSource((await buildImage({ layers: [t.bytes()] })).tar), {});
+  const [aufs, marker] = index.warnings;
+  assert.deepEqual([aufs.code, aufs.details.count, aufs.details.examples.length], ['AUFS_PLINK_IGNORED', 50, 20]);
+  assert.deepEqual([marker.code, marker.details.count, marker.details.bytes, marker.details.examples.length], ['WHITEOUT_INVALID', 50, 50, 20]);
+  assert.equal(index.layers[0].markerBytes, 50);
+});
+
+test('image-reader: the outer tar\'s member names are bounded in total', async () => {
+  // Five members named by 7 MiB PAX paths: 35 Mi characters, over the 32 Mi bound.
+  const outer = new TarBuilder({ format: 'pax' });
+  for (let i = 0; i < 5; i++) outer.entry({ name: `m${i}`, data: '', pax: { path: `${i}`.padEnd(7 * MiB, 'n') } });
+  const err = await indexImage(bytesToSource(outer.bytes()), {}).then(() => null, (e) => e);
+  assert.equal(err?.code, 'IMAGE_TOO_LARGE');
+  assert.match(err.message, /member names/);
+}, { timeoutMs: 60_000 });

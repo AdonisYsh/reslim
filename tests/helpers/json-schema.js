@@ -4,13 +4,13 @@
 //   validate(schema, value, root = schema) → string[]   one message per violation, [] when valid
 //
 // Keywords: type (a name or a list; 'integer'), enum, const, minimum, required, properties,
-// additionalProperties (a schema; `true` accepts), items, oneOf, $ref to '#/$defs/…' or '#/…'.
+// additionalProperties (a schema; `true` accepts), items, maxItems, oneOf, $ref to '#/$defs/…' or '#/…'.
 // Annotations (title, description, deprecated, $schema, $id, $defs) are ignored. A schema
 // that uses any other validating keyword throws, so the schema cannot outgrow this file silently.
 
 const ANNOTATIONS = new Set(['$schema', '$id', 'title', 'description', 'deprecated', '$defs', 'default', 'examples']);
 const KEYWORDS = new Set([...ANNOTATIONS, 'type', 'enum', 'const', 'minimum', 'required', 'properties',
-  'additionalProperties', 'items', 'oneOf', '$ref']);
+  'additionalProperties', 'items', 'maxItems', 'oneOf', '$ref']);
 
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 
@@ -76,6 +76,7 @@ function check(root, schema, value, at, errors) {
       else if (schema.additionalProperties !== undefined) check(root, schema.additionalProperties, v, `${at}.${key}`, errors);
     }
   }
+  if (Array.isArray(value) && schema.maxItems !== undefined && value.length > schema.maxItems) errors.push(`${at}: ${value.length} items, over the limit of ${schema.maxItems}`);
   if (Array.isArray(value) && schema.items !== undefined) {
     value.forEach((v, i) => check(root, schema.items, v, `${at}[${i}]`, errors));
   }

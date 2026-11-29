@@ -80,7 +80,12 @@ it copies, so a copy made that way could carry one in. The copies hold no link,
 and the random name stops the path from being guessed.
 
 Operational consequence: an input on a different filesystem from `TMPDIR` is
-copied, not linked, so it takes its size again in disk space.
+copied, not linked, so it takes its size again in disk space. The copy stops
+between 4 MiB chunks when `--timeout`, SIGINT or SIGTERM arrives. A run killed
+outright (SIGKILL) leaves its directory; each later run removes the
+`TMPDIR/reslim-XXXXXX` directories of the same user whose `owner.json` names a
+process of this host that has ended, or whose time limit ended more than 24
+hours ago, and nothing else.
 
 The analysis asks the supervisor for the two things it cannot do itself: run
 the container engine on an image reference (checked against the reference
@@ -98,9 +103,18 @@ that is a valid image reference is never read as a file: a file named
 
 **Archives.** An archive whose `manifest.json` and `index.json` describe the
 same image with different layers is refused, as is one whose layer count does
-not match its config. File names are capped at 4096 characters and in total.
-A gzip'd archive may unpack to 1 GiB plus 100 times its size. The run ends
-after `--timeout` seconds (default 900) whatever the input does.
+not match its config. File names are capped at 4096 characters and in total,
+and the member names of the outer archive at 32 Mi characters. A tar header
+with a number beyond 2^53, a negative or unsafe size, an inconsistent sparse
+map, a sparse map or old-GNU extension chain over 8 MiB, or PAX global records
+over 256 or 8 MiB is refused (`NOT_A_TAR`): a size that was taken as negative
+could lower the size a `--max-size` check sees. A whiteout that names nothing,
+`.` or `..` is refused (`WHITEOUT_NAME_INVALID`), as containerd refuses it.
+Bytes carried by whiteout, opaque, root and AUFS entries count toward the size
+gate. A gzip'd archive may unpack to 1 GiB plus 100 times its size. The run
+ends after `--timeout` seconds (default 900) whatever the input does; the limit
+holds from the start, while inputs are staged and the system probed too.
+Report files are written without following a link at the final path (`O_NOFOLLOW`; Windows has none and checks the path just before).
 
 **Output.** Every string from the image or the Dockerfile is escaped before it
 reaches a terminal, a log, Markdown, SARIF or JSON: control characters,

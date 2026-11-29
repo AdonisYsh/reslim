@@ -27,7 +27,11 @@
 // any PAX/GNU extension blocks, so its stored data starts at offset + 512.
 //
 // Errors:
-//   NOT_A_TAR      a header block fails its checksum or is malformed;
+//   NOT_A_TAR      a header block fails its checksum or is malformed (a numeric
+//                  field beyond 2^53, a negative size, a sparse map or logical size
+//                  that is negative, unsafe or inconsistent), or too large to hold:
+//                  an extension record, an old GNU sparse extension chain or a PAX 1.0
+//                  sparse map over 8 MiB, PAX global records over 256 or 8 MiB;
 //                  details.offset (0 → the stream is not a tar at all)
 //   TRUNCATED_TAR  the stream ends inside a header, an extension record or an
 //                  entry's data; details.offset = where it ended,
@@ -37,7 +41,8 @@
 // Warning codes (module 'tar-reader'):
 //   TAR_TRAILING_DATA  non-zero bytes follow the end-of-archive marker
 //   TAR_NO_END_MARKER  the stream ended without two zero blocks
-//   TAR_PAX_INVALID    a malformed PAX record; the rest of that PAX header is ignored
+//   TAR_PAX_INVALID    a malformed PAX record; the rest of that PAX header is ignored.
+//                      The first 20 are listed; one more then gives details.unlisted
 
 import { EngineError, ErrorCode, makeWarning } from './errors.js';
 import { decodeName } from './name-decode.js';
@@ -45,7 +50,10 @@ import { decodeName } from './name-decode.js';
 const MODULE = 'tar-reader';
 const BLOCK = 512;
 const CHUNK_MAX = 1 << 20;          // largest body chunk handed out
-const EXT_BODY_MAX = 8 << 20;       // largest PAX / GNU long-name record accepted
+const EXT_BODY_MAX = 8 << 20;       // largest PAX / GNU long-name record accepted; also the bound
+                                    // of a sparse map and of the PAX global records together
+const GLOBAL_PAX_MAX = 256;         // PAX global records in force at once
+const PAX_WARN_MAX = 20;            // TAR_PAX_INVALID warnings listed; the rest are counted in one
 const EMPTY = new Uint8Array(0);
 const HEADER_ONLY = new Set(['1', '2', '3', '4', '5', '6']);
 const PASS_THROUGH = new Set(['0', '1', '2', '3', '4', '5', '6', '7']);
@@ -146,6 +154,7 @@ class ByteSource {
 
 async function* iterate(src, warnings) {
   const globalPax = new Map();
+  let globalBytes = 0;
   let completed = false;
   try {
     let ext = newExt();
@@ -173,7 +182,15 @@ async function* iterate(src, warnings) {
           ext.pax = parsePax(body, headerOffset, warnings);
         } else if (flag === 'g') {
           for (const [k, v] of parsePax(body, headerOffset, warnings)) {
+            globalBytes -= globalPax.has(k) ? k.length + globalPax.get(k).length : 0;
             if (v === '') globalPax.delete(k); else globalPax.set(k, v);
+            globalBytes += v === '' ? 0 : k.length + v.length;
+          }
+          // Every later entry copies the global records: their number and size are bounded.
+          if (globalPax.size > GLOBAL_PAX_MAX || globalBytes > EXT_BODY_MAX) {
+            throw new EngineError(ErrorCode.NOT_A_TAR,
+              `The PAX global headers up to offset ${headerOffset} hold more than ${GLOBAL_PAX_MAX} records or ${EXT_BODY_MAX} bytes.`,
+              { offset: headerOffset });
           }
           continue;
         } else if (flag === 'L') {
@@ -202,6 +219,7 @@ async function* iterate(src, warnings) {
     }
     completed = true;
   } finally {
+    listUnlistedPax(warnings);
     if (!completed) await src.cancel();
   }
 }
@@ -435,20 +453,30 @@ async function readOldGnuSparse(src, block, headerOffset) {
       if (b[at] === 0) break;
       const off = parseNumeric(b, at, 12);
       const len = parseNumeric(b, at + 12, 12);
-      if (!Number.isFinite(off) || !Number.isFinite(len)) throw badSparse(headerOffset);
+      if (!Number.isSafeInteger(off) || !Number.isSafeInteger(len) || off < 0 || len < 0) throw badSparse(headerOffset);
       map.push([off, len]);
     }
   };
   addEntries(block, 386, 4);
   let extended = block[482] !== 0;
+  let extBytes = 0;
   while (extended) {
+    // Each block adds 21 map entries to the heap: the chain gets the same bound as any
+    // other extension record, so its memory never grows with the stream.
+    extBytes += BLOCK;
+    if (extBytes > EXT_BODY_MAX) {
+      throw new EngineError(ErrorCode.NOT_A_TAR,
+        `The sparse header of the tar entry at offset ${headerOffset} runs past ${EXT_BODY_MAX} bytes of extension blocks.`,
+        { offset: headerOffset });
+    }
     const ext = await src.readExact(BLOCK);
     if (ext.length < BLOCK) throw truncated(src, headerOffset, 'the stream ends inside a sparse header');
     addEntries(ext, 0, 21);
     extended = ext[504] !== 0;
   }
+  // A negative logical size would be subtracted from every byte count downstream.
   const realSize = parseNumeric(block, 483, 12);
-  if (!Number.isFinite(realSize)) throw badSparse(headerOffset);
+  if (!Number.isSafeInteger(realSize) || realSize < 0) throw badSparse(headerOffset);
   return { realSize, map };
 }
 
@@ -462,12 +490,18 @@ async function readSparse10Map(src, headerOffset) {
     const b = await src.readExact(BLOCK);
     if (b.length < BLOCK) throw truncated(src, headerOffset, 'the stream ends inside a sparse map');
     consumed += BLOCK;
+    // The map is held in memory: it gets the bound of any other extension record.
+    if (consumed > EXT_BODY_MAX) throw sparseMapTooLarge(headerOffset);
     for (let i = 0; i < BLOCK && numbers.length < needed; i++) {
       if (b[i] === 0x0a) {
         const n = Number(line);
         if (line === '' || !Number.isSafeInteger(n) || n < 0) throw badSparse(headerOffset);
         numbers.push(n);
-        if (numbers.length === 1) needed = 1 + 2 * n;
+        if (numbers.length === 1) {
+          // 2 × n more lines of at least two bytes each ("0\n") must fit within the bound.
+          if (4 * n > EXT_BODY_MAX) throw sparseMapTooLarge(headerOffset);
+          needed = 1 + 2 * n;
+        }
         line = '';
       } else {
         line += String.fromCharCode(b[i]);
@@ -476,6 +510,11 @@ async function readSparse10Map(src, headerOffset) {
     }
   }
   return { map: pairs(numbers.slice(1), headerOffset), bytes: consumed };
+}
+
+function sparseMapTooLarge(offset) {
+  return new EngineError(ErrorCode.NOT_A_TAR,
+    `The sparse map of the tar entry at offset ${offset} is larger than ${EXT_BODY_MAX} bytes.`, { offset });
 }
 
 function pairs(flat, headerOffset) {
@@ -541,18 +580,26 @@ function parseHeaderBlock(b, offset) {
   return { name, typeflag, size, mode, uid, gid, mtime, linkname: decodeField(b, 157, 100) };
 }
 
-/** Octal (NUL/space terminated) or GNU base-256. NaN when malformed. */
+/** Octal (NUL/space terminated) or GNU base-256. NaN when malformed or not a safe integer. */
 function parseNumeric(b, off, len) {
   const first = b[off];
   if (first & 0x80) {
+    // A base-256 field holds up to 95 bits; past 2^53 the sum is no longer exact,
+    // so such a value is malformed rather than rounded.
     if (first === 0xff) {
       // Negative: two's complement over the remaining bytes.
       let inv = 0;
-      for (let i = 1; i < len; i++) inv = inv * 256 + (255 - b[off + i]);
+      for (let i = 1; i < len; i++) {
+        inv = inv * 256 + (255 - b[off + i]);
+        if (inv >= Number.MAX_SAFE_INTEGER) return NaN;
+      }
       return -(inv + 1);
     }
     let v = first & 0x7f;
-    for (let i = 1; i < len; i++) v = v * 256 + b[off + i];
+    for (let i = 1; i < len; i++) {
+      v = v * 256 + b[off + i];
+      if (v > Number.MAX_SAFE_INTEGER) return NaN;
+    }
     return v;
   }
   let i = off;
@@ -607,7 +654,7 @@ function parsePax(bytes, offset, warnings) {
     while (sp < bytes.length && sp - pos < 20 && bytes[sp] >= 0x30 && bytes[sp] <= 0x39) sp++;
     const len = sp > pos && bytes[sp] === 0x20 ? Number(latin1.decode(bytes.subarray(pos, sp))) : NaN;
     if (!(len > sp - pos + 1) || pos + len > bytes.length || bytes[pos + len - 1] !== 0x0a) {
-      warnings.push(makeWarning(MODULE, 'TAR_PAX_INVALID', 'warn',
+      paxInvalid(warnings, makeWarning(MODULE, 'TAR_PAX_INVALID', 'warn',
         `Malformed PAX record in the header at offset ${offset}; the rest of that header was ignored.`,
         { offset }));
       break;
@@ -615,7 +662,7 @@ function parsePax(bytes, offset, warnings) {
     const rec = bytes.subarray(sp + 1, pos + len - 1);
     const eq = rec.indexOf(0x3d);
     if (eq <= 0) {
-      warnings.push(makeWarning(MODULE, 'TAR_PAX_INVALID', 'warn',
+      paxInvalid(warnings, makeWarning(MODULE, 'TAR_PAX_INVALID', 'warn',
         `PAX record without a key in the header at offset ${offset}; the rest of that header was ignored.`,
         { offset }));
       break;
@@ -639,8 +686,26 @@ function paxInt(value, fallback, key, offset, warnings) {
 }
 
 function paxWarn(warnings, offset, key) {
-  warnings.push(makeWarning(MODULE, 'TAR_PAX_INVALID', 'warn',
+  paxInvalid(warnings, makeWarning(MODULE, 'TAR_PAX_INVALID', 'warn',
     `Ignored the invalid PAX ${key} value in the header at offset ${offset}.`, { offset, key }));
+}
+
+/** warnings → TAR_PAX_INVALID warnings not listed. One per header could otherwise grow with the stream. */
+const paxUnlisted = new WeakMap();
+
+function paxInvalid(warnings, w) {
+  let listed = 0;
+  for (const x of warnings) if (x.code === 'TAR_PAX_INVALID') listed++;
+  if (listed < PAX_WARN_MAX) warnings.push(w);
+  else paxUnlisted.set(warnings, (paxUnlisted.get(warnings) ?? 0) + 1);
+}
+
+function listUnlistedPax(warnings) {
+  const n = paxUnlisted.get(warnings) ?? 0;
+  if (n === 0) return;
+  paxUnlisted.delete(warnings);
+  warnings.push(makeWarning(MODULE, 'TAR_PAX_INVALID', 'warn',
+    `${n} more invalid PAX records were ignored and are not listed.`, { unlisted: n }));
 }
 
 // ----------------------------------------------------------------- helpers

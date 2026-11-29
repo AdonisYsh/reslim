@@ -32,7 +32,7 @@ const NEVER = pathMatcher(['usr/lib/locale/**', 'usr/share/zoneinfo/**', 'usr/sh
 const PATH_ROWS = {
   'apt-lists': pathMatcher(['var/lib/apt/lists/**']),
   'apt-cache': pathMatcher(['var/cache/apt/**']),
-  'apk-cache': pathMatcher(['var/cache/apk/**', 'etc/apk/cache/**']),
+  'apk-cache': pathMatcher(['var/cache/apk/**']),
   'rpm-cache': pathMatcher(['var/cache/dnf/**', 'var/cache/yum/**', 'var/cache/libdnf5/**', 'var/cache/zypp/**', 'var/cache/PackageKit/**']),
   'pip-cache': pathMatcher(['**/.cache/pip/**', '**/.cache/uv/**', '**/.cache/pypoetry/**', '**/.cache/pipx/**', 'tmp/pip-*/**']),
   'npm-cache': pathMatcher(['**/.npm/**', '**/.cache/yarn/**', '**/.yarn/cache/**', '**/.pnpm-store/**',

@@ -112,6 +112,113 @@ test('hardening: a sparse file claiming a petabyte is counted but never read', a
   assert.ok(ms < 10000, `took ${ms} ms`);
 });
 
+/** GNU base-256 of a signed integer into `len` bytes of `b`: two's complement, high bit set. */
+function putSigned256(b, off, len, value) {
+  let v = BigInt(value) < 0n ? (1n << BigInt(8 * len)) + BigInt(value) : BigInt(value);
+  for (let i = len - 1; i >= 0; i--) {
+    b[off + i] = Number(v & 0xffn);
+    v >>= 8n;
+  }
+  b[off] |= 0x80;
+}
+
+test('cli: a negative sparse size cannot cancel a file out of --max-size, and a whiteout of nothing is exit 2', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { mkdtemp, rm, writeFile } = await import('node:fs/promises');
+  const { spawnSync } = await import('node:child_process');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const bin = fileURLToPath(new URL('../bin/reslim.mjs', import.meta.url));
+  const big = new Uint8Array(2_000_000).map((_, i) => (i * 2654435761) >>> 24);
+  // An old GNU sparse header with no data and a logical size of -2,000,000 (base-256).
+  const cancel = headerBlock({ name: 'x/cancel', typeflag: 'S', size: 0, magic: 'gnu',
+    mutate: (b) => putSigned256(b, 483, 12, -2_000_000) });
+  const images = {
+    honest: new TarBuilder({ format: 'ustar' }).file('data/big.bin', big).bytes(),
+    forged: new TarBuilder({ format: 'ustar' }).file('data/big.bin', big).raw(cancel).bytes(),
+    'bare-whiteout': new TarBuilder({ format: 'ustar' }).file('data/big.bin', big).file('data/.wh.', '').bytes(),
+    'dot-whiteout': new TarBuilder({ format: 'ustar' }).file('data/.wh..', '').bytes(),
+  };
+  const dir = await mkdtemp(join(tmpdir(), 'reslim-gate-'));
+  try {
+    const run = async (name) => {
+      const path = join(dir, `${name}.tar`);
+      await writeFile(path, (await buildImage({ layers: [images[name]] })).tar);
+      return spawnSync(process.execPath, [bin, path, '--format', 'json', '--max-size', '1MB', '--no-hash'],
+        { encoding: 'utf8', timeout: 60_000, env: { PATH: process.env.PATH ?? '' } });
+    };
+    const honest = await run('honest');
+    assert.equal(honest.status, 1, honest.stderr);
+    assert.equal(JSON.parse(honest.stdout).totals.contentBytes, 2_000_000);
+    const forged = await run('forged');
+    assert.equal(forged.status, 2, forged.stdout + forged.stderr);
+    assert.match(forged.stderr, /NOT_A_TAR: .*sparse/);
+    for (const name of ['bare-whiteout', 'dot-whiteout']) {
+      const r = await run(name);
+      assert.equal(r.status, 2, r.stdout + r.stderr);
+      assert.match(r.stderr, /WHITEOUT_NAME_INVALID: .*containerd refuses/);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}, { timeoutMs: 120_000 });
+
+/**
+ * An ELF64 file whose section table is 1 MiB (16,384 entries), each section named by a
+ * 256-character window of a 64 KiB string table with no NUL: names distinct within the file
+ * and, through `seed`, from every other file's.
+ */
+function wideElf(seed, count = 16384) {
+  const strOff = 64;
+  const strLen = 64 * 1024;
+  const shoff = strOff + strLen;
+  const b = new Uint8Array(shoff + count * 64);
+  const v = new DataView(b.buffer);
+  b.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1], 0);
+  v.setUint16(16, 2, true);
+  v.setUint16(18, 62, true);
+  v.setUint32(20, 1, true);
+  v.setBigUint64(40, BigInt(shoff), true);
+  v.setUint16(52, 64, true);
+  v.setUint16(58, 64, true);
+  v.setUint16(60, count, true);
+  v.setUint16(62, 1, true);
+  let x = (seed + 1) * 0x9e3779b9 | 0;                // xorshift32: printable bytes, no NUL, no period
+  for (let i = 0; i < strLen; i++) {
+    x ^= x << 13;
+    x ^= x >>> 17;
+    x ^= x << 5;
+    b[strOff + i] = 0x21 + ((x >>> 0) % 90);
+  }
+  const sh = (i) => shoff + i * 64;
+  v.setUint32(sh(1) + 4, 3, true);
+  v.setBigUint64(sh(1) + 24, BigInt(strOff), true);
+  v.setBigUint64(sh(1) + 32, BigInt(strLen), true);
+  for (let i = 2; i < count; i++) {
+    v.setUint32(sh(i), (i * 3) % (strLen - 300), true);
+    v.setUint32(sh(i) + 4, 1, true);
+  }
+  return b;
+}
+
+test('hardening: the ELF budget counts the heap its sections and names take, not only their table bytes', async () => {
+  const files = 12;
+  const tb = new TarBuilder();
+  for (let i = 0; i < files; i++) tb.file(`usr/lib/wide${i}.so`, wideElf(i), { mode: 0o755 });
+  const built = await buildImage({ layers: [tb.bytes()] });
+  const index = await indexImage(bytesToSource(built.tar), {});
+  const elfs = index.files.filter((f) => f.elf).map((f) => f.elf);
+  assert.equal(elfs.length, files);
+  const kept = elfs.filter((e) => !e.truncated);
+  // Each file keeps 16,384 sections and as many distinct 256-character names: about 7 MiB of
+  // heap, so the 64 MiB budget holds 10 of them (the table bytes alone, 1 MiB each, held all 12).
+  assert.ok(kept.length >= 8 && kept.length <= 10, `${kept.length} files kept`);
+  assert.ok(kept.every((e) => e.namesKnown && e.sections.length === 16384));
+  assert.deepEqual(elfs.slice(kept.length).map((e) => [e.truncated, e.sections.length]), Array(files - kept.length).fill([true, 0]));
+  assert.ok(index.warnings.some((w) => w.code === 'ELF_BUDGET_EXCEEDED'));
+}, { timeoutMs: 120_000 });
+
 test('hardening: entry, layer and dpkg-summary limits', async () => {
   const many = new TarBuilder();
   for (let i = 0; i < 20; i++) many.file(`f${i}`, 'x');

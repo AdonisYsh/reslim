@@ -9,7 +9,7 @@ You need Node 22.22, 24.13, 25.3 or newer.
 ```sh
 node tests/node.js                  # unit tests: no install, no network, no Docker
 node tests/node.js --filter tar     # only tests whose name contains "tar"
-node tools/check-types.mjs          # type check
+node tools/check-types.mjs          # JSDoc typedefs in engine/types.js against the keys the engine writes (drift check)
 node tools/corpus.mjs               # 101 real images: needs Docker and the network, slow
 ```
 
@@ -32,9 +32,15 @@ under "Supply chain".
 
 - Keep a pull request to one change, with a test that fails without it.
 - Add a line under `## [Unreleased]` in [CHANGELOG.md](CHANGELOG.md).
-- Make sure the tests and the type check pass.
+- Make sure the tests and the typedef drift check (`tools/check-types.mjs`) pass.
 
 ## Security issues
 
 Do not open a public issue for a vulnerability. Report it through GitHub's
 private reporting, as described in [SECURITY.md](SECURITY.md).
+
+## Distribution
+
+reslim is distributed as the GitHub Action and the container image
+(`ghcr.io/adonisysh/reslim`, from the first release). It is not published on
+npm: `package.json` is `"private": true` and stays so.

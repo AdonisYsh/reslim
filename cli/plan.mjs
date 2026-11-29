@@ -30,10 +30,13 @@
 // `grants` gives the analysis that directory's paths only.
 
 import { constants, lstatSync, readdirSync, realpathSync } from 'node:fs';
-import { access, copyFile, link, lstat, mkdir, readdir, readFile, realpath, stat } from 'node:fs/promises';
+import { access, copyFile, link, lstat, mkdir, open, readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, join, parse, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { InputError, isImageReference } from './acquire.mjs';
+
+/** `what path` for a message, and `what` alone when the path given is that very word ("Dockerfile Dockerfile" reads wrongly). */
+const named = (what, path) => (path === what ? what : `${what} ${path}`);
 
 const inside = (path, dir) => path === dir || path.startsWith(dir.endsWith(sep) ? dir : dir + sep);
 
@@ -57,10 +60,10 @@ export async function guardPath(path, what, cwd = process.cwd()) {
     try {
       resolved = await realpath(next);
     } catch (e) {
-      if (e.code !== 'ENOENT' && e.code !== 'ENOTDIR') throw new InputError(`${what} ${path}: ${e.message}`);
+      if (e.code !== 'ENOENT' && e.code !== 'ENOTDIR') throw new InputError(`${named(what, path)}: ${e.message}`);
       // Not there yet (an output file). A link that points at nothing would be created through.
       if (await lstat(next).then((s) => s.isSymbolicLink(), () => false)) {
-        throw new InputError(`${what} ${path}: a symbolic link that leads nowhere`);
+        throw new InputError(`${named(what, path)}: a symbolic link that leads nowhere`);
       }
       real = join(next, ...parts.slice(i + 1));
       break;
@@ -70,7 +73,7 @@ export async function guardPath(path, what, cwd = process.cwd()) {
     else if (entered) break;
   }
   if (entered && !inside(real, workspace)) {
-    throw new InputError(`${what} ${path}: a symbolic link leads out of the working directory; refusing to follow it`);
+    throw new InputError(`${named(what, path)}: a symbolic link leads out of the working directory; refusing to follow it`);
   }
   return real;
 }
@@ -80,7 +83,7 @@ const isFile = (path) => stat(path).then((s) => s.isFile(), () => false);
 /** The real location of a file to be written: `guardPath`, and never inside a `.git` directory. */
 export async function guardWrite(path, what, cwd = process.cwd()) {
   const real = await guardPath(path, what, cwd);
-  if (real.split(sep).includes('.git')) throw new InputError(`${what} ${path}: inside a .git directory; refusing to write there`);
+  if (real.split(sep).includes('.git')) throw new InputError(`${named(what, path)}: inside a .git directory; refusing to write there`);
   return real;
 }
 
@@ -88,16 +91,16 @@ export async function guardWrite(path, what, cwd = process.cwd()) {
 async function checkWritable(abs, given, what) {
   const dir = dirname(abs);
   const dirInfo = await stat(dir).catch((e) => {
-    if (e.code === 'ENOENT') throw new InputError(`${what} ${given}: the directory ${dir} does not exist`);
-    if (e.code === 'ENOTDIR') throw new InputError(`${what} ${given}: ${dir} is not a directory`);
-    throw new InputError(`${what} ${given}: ${e.message}`);
+    if (e.code === 'ENOENT') throw new InputError(`${named(what, given)}: the directory ${dir} does not exist`);
+    if (e.code === 'ENOTDIR') throw new InputError(`${named(what, given)}: ${dir} is not a directory`);
+    throw new InputError(`${named(what, given)}: ${e.message}`);
   });
-  if (!dirInfo.isDirectory()) throw new InputError(`${what} ${given}: ${dir} is not a directory`);
+  if (!dirInfo.isDirectory()) throw new InputError(`${named(what, given)}: ${dir} is not a directory`);
   await access(dir, constants.W_OK).catch(() => {
-    throw new InputError(`${what} ${given}: the directory ${dir} is not writable`);
+    throw new InputError(`${named(what, given)}: the directory ${dir} is not writable`);
   });
   const target = await stat(abs).catch(() => null);
-  if (target !== null && target.isDirectory()) throw new InputError(`${what} ${given}: is a directory`);
+  if (target !== null && target.isDirectory()) throw new InputError(`${named(what, given)}: is a directory`);
 }
 
 // Written as a path: starts at /, ./, ../, ~ or a drive, or ends like the file it is.
@@ -114,8 +117,8 @@ async function namesFile(value, what, suffix, cwd) {
   if (PATH_SYNTAX.test(value) || suffix.test(value)) {
     if (!there) {
       const dir = await stat(resolve(cwd, value)).then((s) => s.isDirectory(), () => false);
-      if (dir) throw new InputError(`${what} ${value}: is a directory, not ${what === 'image' ? 'a `docker save` archive' : 'a file'}`);
-      throw new InputError(`${what} ${value}: no such file`);
+      if (dir) throw new InputError(`${named(what, value)}: is a directory, not ${what === 'image' ? 'a `docker save` archive' : 'a file'}`);
+      throw new InputError(`${named(what, value)}: no such file`);
     }
     return true;
   }
@@ -130,7 +133,7 @@ async function namesFile(value, what, suffix, cwd) {
 /** A file this tool adds lines to: where it really is, and never a link to some other file. */
 async function ownFile(path, what, cwd) {
   if (await lstat(path).then((s) => s.isSymbolicLink(), () => false)) {
-    throw new InputError(`${what} ${path}: a symbolic link; refusing to write through it`);
+    throw new InputError(`${named(what, path)}: a symbolic link; refusing to write through it`);
   }
   return guardWrite(path, what, cwd);
 }
@@ -206,14 +209,20 @@ export class SandboxError extends Error {}
 
 const kindOf = (info) => (info.isSymbolicLink() ? 'a symbolic link' : 'neither a file nor a directory');
 
-/** Copies `from` to `to`, directories and plain files only; a link or anything else in this tool's own files stops the run. */
-async function copyTree(from, to) {
+/**
+ * Copies `from` to `to`, directories and plain files only; a link or anything else in this tool's own files stops the run.
+ * @param {string} from
+ * @param {string} to
+ * @param {AbortSignal} [signal]
+ */
+async function copyTree(from, to, signal) {
+  signal?.throwIfAborted();
   const info = await lstat(from).catch((e) => {
     throw new SandboxError(`reslim's own files are incomplete: ${from} (${e.code ?? e.message}). Reinstall reslim.`);
   });
   if (info.isDirectory()) {
     await mkdir(to);
-    for (const name of await readdir(from)) await copyTree(join(from, name), join(to, name));
+    for (const name of await readdir(from)) await copyTree(join(from, name), join(to, name), signal);
   } else if (info.isFile()) {
     await copyFile(from, to);
   } else {
@@ -222,35 +231,94 @@ async function copyTree(from, to) {
   }
 }
 
-/** Puts the input file `from` at `to`: the same file when the system allows a hard link there, a copy otherwise. Nothing is put for a file that is not there. */
-async function stageInput(from, to, what, shown) {
+/** How much of an input is copied between two looks at the signal that stops the run. */
+const CHUNK = 4 * 2 ** 20;
+// Opened without following a link, and without waiting on a FIFO put in its place.
+const NO_FOLLOW = (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+
+/**
+ * Copies the input `from` (as `info` found it) to `to`: the same blocks shared at once where the filesystem can (a reflink),
+ * else CHUNK at a time, stopping between two once `signal` aborts (an input on another filesystem than TMPDIR can be
+ * gigabytes). False when `from` is no longer the file `info` describes.
+ * @param {string} from
+ * @param {string} to
+ * @param {import('node:fs').Stats} info
+ * @param {AbortSignal} [signal]
+ */
+async function copyInput(from, to, info, signal) {
+  signal?.throwIfAborted();
+  try {
+    await copyFile(from, to, constants.COPYFILE_FICLONE_FORCE);
+    return true;
+  } catch {
+    // Not a filesystem that shares blocks, or another one: copied.
+  }
+  const source = await open(from, constants.O_RDONLY | NO_FOLLOW);
+  try {
+    const opened = await source.stat();
+    if (!opened.isFile() || opened.dev !== info.dev || opened.ino !== info.ino) return false;
+    const target = await open(to, 'w');
+    try {
+      const buffer = Buffer.allocUnsafe(CHUNK);
+      for (let at = 0; ;) {
+        signal?.throwIfAborted();
+        const { bytesRead } = await source.read(buffer, 0, CHUNK, at);
+        if (bytesRead === 0) break;
+        for (let written = 0; written < bytesRead;) {
+          written += (await target.write(buffer, written, bytesRead - written, at + written)).bytesWritten;
+        }
+        at += bytesRead;
+      }
+    } finally {
+      await target.close();
+    }
+  } finally {
+    await source.close();
+  }
+  return true;
+}
+
+/**
+ * Puts the input file `from` at `to`: the same file when the system allows a hard link there, a copy otherwise (`signal`
+ * stops the copy). Nothing is put for a file that is not there.
+ * @param {string} from
+ * @param {string} to
+ * @param {string} what
+ * @param {string} shown
+ * @param {AbortSignal} [signal]
+ */
+async function stageInput(from, to, what, shown, signal) {
+  signal?.throwIfAborted();
   let info;
   try {
     info = await lstat(from);
   } catch (e) {
     // Not there: the analysis reports it as missing, under the name it was given.
     if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return;
-    throw new InputError(`${what} ${shown}: ${e.message}`);
+    throw new InputError(`${named(what, shown)}: ${e.message}`);
   }
   // `from` is where guardPath found the file to really be; a link here was put there since.
-  if (!info.isFile()) throw new InputError(`${what} ${shown}: not a regular file`);
+  if (!info.isFile()) throw new InputError(`${named(what, shown)}: not a regular file`);
   try {
     await access(from, constants.R_OK);
   } catch (e) {
-    throw new InputError(`${what} ${shown}: ${e.message}`);
+    throw new InputError(`${named(what, shown)}: ${e.message}`);
   }
   try {
     await link(from, to);
   } catch {
+    let copied;
     try {
-      await copyFile(from, to, constants.COPYFILE_FICLONE);
+      copied = await copyInput(from, to, info, signal);
     } catch (e) {
-      throw new SandboxError(`${what} ${shown}: cannot be copied into ${dirname(to)} (${e.code ?? e.message}); `
+      if (signal?.aborted) throw e;
+      throw new SandboxError(`${named(what, shown)}: cannot be copied into ${dirname(to)} (${e.code ?? e.message}); `
         + 'set TMPDIR to a directory with room for it, on the same filesystem if it is large');
     }
+    if (!copied) throw new InputError(`${named(what, shown)}: changed while it was being read`);
   }
   const staged = await lstat(to);
-  if (!staged.isFile() || staged.size !== info.size) throw new InputError(`${what} ${shown}: changed while it was being read`);
+  if (!staged.isFile() || staged.size !== info.size) throw new InputError(`${named(what, shown)}: changed while it was being read`);
 }
 
 /**
@@ -260,18 +328,19 @@ async function stageInput(from, to, what, shown) {
  * where it is; the supervisor keeps the original plan, the one with the paths it writes.
  * @param {Awaited<ReturnType<typeof makePlan>>} plan
  * @param {string} dir   new and empty, spelled as it really is, under a name that cannot be guessed; holds plan.workdir
- * @param {{ root?: string }} [from]   the installation to copy the code from (TOOL_ROOT)
+ * @param {{ root?: string, signal?: AbortSignal }} [from]   the installation to copy the code from (TOOL_ROOT); `signal`
+ *   stops the copying (stage rejects with its reason then)
  */
-export async function stage(plan, dir, { root = TOOL_ROOT } = {}) {
+export async function stage(plan, dir, { root = TOOL_ROOT, signal } = {}) {
   const tool = join(dir, 'tool');
   const inputs = join(dir, 'in');
   await mkdir(tool);
-  for (const part of TOOL_PARTS) await copyTree(join(root, part), join(tool, part));
+  for (const part of TOOL_PARTS) await copyTree(join(root, part), join(tool, part), signal);
   await mkdir(inputs);
   // `what` and `shown` as the analysis names each file when it reads it.
   const put = async (path, name, what, shown) => {
     if (path === null) return null;
-    await stageInput(path, join(inputs, name), what, shown);
+    await stageInput(path, join(inputs, name), what, shown, signal);
     return join(inputs, name);
   };
   const o = plan.options;

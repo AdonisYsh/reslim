@@ -16,9 +16,13 @@
 // Dockerfile as the supervisor reads it itself (`fixRefusal`), a .dockerignore
 // only with the patterns a fix adds at its end (`ignoreRefusal`), and each
 // output at most once a run. A refused write is an Error, not an InputError:
-// the run ends with exit code 3.
+// the run ends with exit code 3. The fix and the .dockerignore can each be checked
+// once without being written (`check`), so that neither is written unless both
+// pass. Every output path is written as the plan resolved it, never through a
+// symbolic link put there since.
 
-import { appendFile, writeFile } from 'node:fs/promises';
+import { constants as fsConstants } from 'node:fs';
+import { lstat, open } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parseDockerfile } from '../engine/dockerfile.js';
 import { pathMatcher } from '../engine/path-glob.js';
@@ -31,6 +35,7 @@ import { InputError, findEngine, inspectBase, isImageReference, readTextFile, sa
  * @property {() => Promise<string>} saveImage             saves the plan's image; the path of the archive
  * @property {(ref: string, platform?: string|null) => Promise<{ inspect: string|null, historyCount: number|null, warning?: string, pullWarning?: 'refused'|'failed' }|null>} inspectBase
  * @property {(kind: 'json'|'sarif'|'markdown'|'fix'|'dockerignore', text: string) => Promise<void>} write
+ * @property {(kind: 'fix'|'dockerignore', text: string) => Promise<void>} check   the checks of `write`, without writing
  */
 
 const KINDS = ['json', 'sarif', 'markdown', 'fix', 'dockerignore'];
@@ -55,6 +60,7 @@ export function localHost(plan) {
   // cli/main.mjs writes each output once: a second request of a kind is refused, whatever came of
   // the first, and the job summary never grows past SUMMARY_LIMIT in one run.
   const asked = new Set();
+  const checked = new Set();
   let summaryBytes = 0;
   const host = {
     async engine() {
@@ -82,11 +88,25 @@ export function localHost(plan) {
       const found = await inspectBase(await host.engine(), ref, { pull: Boolean(o['pull-base']), platform, explicit });
       return found === null || found.inspect === null ? found : { ...found, inspect: baseInspectFields(found.inspect) };
     },
+    // The checks a write of the fix or .dockerignore makes, without the write: cli/main.mjs asks
+    // for both before it writes either, so a refused Dockerfile never leaves .dockerignore changed.
+    async check(kind, text) {
+      if (typeof text !== 'string') throw new TypeError('text expected');
+      if (kind !== 'fix' && kind !== 'dockerignore') throw new Error('refused to check: only the fix and .dockerignore are checked');
+      if (checked.has(kind)) throw new Error(`refused to check the ${kind} output a second time`);
+      checked.add(kind);
+      await vetEdit(kind, text);
+    },
     async write(kind, text) {
       if (typeof text !== 'string') throw new TypeError('text expected');
       if (typeof kind !== 'string' || !KINDS.includes(kind)) throw new Error('refused to write: not an output kind');
       if (asked.has(kind)) throw new Error(`refused to write the ${kind} output a second time`);
       asked.add(kind);
+      if (kind === 'fix' || kind === 'dockerignore') {
+        // The plan resolved the path to where the file really is: a link there now is never followed.
+        await writeFileAtomic(await notLink(await vetEdit(kind, text)), text, { follow: false });
+        return;
+      }
       const append = kind === 'markdown' && plan.outputs.markdownAppend;
       const limit = append ? SUMMARY_LIMIT : WRITE_LIMITS[kind];
       const bytes = Buffer.byteLength(text);
@@ -99,30 +119,69 @@ export function localHost(plan) {
         }
         summaryBytes += bytes;
       }
-      if (kind === 'dockerignore') {
-        if (plan.outputs.fix === null || plan.dockerignore === null) throw new InputError('this run does not write .dockerignore');
-        const current = await readTextFile(plan.dockerignore, '.dockerignore', SOURCE_LIMIT).catch((e) => {
-          if (/no such file$/.test(e.message)) return '';
-          throw e;
-        });
-        const why = ignoreRefusal(current, text);
-        if (why !== null) throw new Error(`refused to write ${plan.dockerignore}: ${why}`);
-        await writeFileAtomic(plan.dockerignore, text);
-        return;
-      }
-      const path = KINDS.includes(kind) ? plan.outputs[kind] : null;
+      const path = plan.outputs[kind];
       if (!path) throw new InputError(`this run has no ${kind} output`);
-      if (kind === 'fix') {
-        if (!plan.dockerfile) throw new InputError('this run has no Dockerfile to fix');
-        const original = await readTextFile(plan.dockerfile.path, 'Dockerfile', SOURCE_LIMIT);
-        const why = fixRefusal(asRead(original), asRead(text));
-        if (why !== null) throw new Error(`refused to write the fixed Dockerfile: it is not a change reslim's fixes make (${why})`);
-        await writeFileAtomic(path, text);
-      } else if (append) await appendFile(path, text);
-      else await writeFile(path, text);
+      await writeOwn(path, text, append);
     },
   };
+  /**
+   * Refuses `text` as the fix or .dockerignore unless it passes the checks of `fixRefusal` or
+   * `ignoreRefusal` against the file as it is now.
+   * @returns {Promise<string>} the path to write it to
+   */
+  const vetEdit = async (kind, text) => {
+    const bytes = Buffer.byteLength(text);
+    if (bytes > WRITE_LIMITS[kind]) throw new Error(`refused to write the ${kind} output: ${bytes} bytes, over the limit of ${WRITE_LIMITS[kind]}`);
+    if (kind === 'dockerignore') {
+      if (plan.outputs.fix === null || plan.dockerignore === null) throw new InputError('this run does not write .dockerignore');
+      const current = await readTextFile(plan.dockerignore, '.dockerignore', SOURCE_LIMIT).catch((e) => {
+        if (/no such file$/.test(e.message)) return '';
+        throw e;
+      });
+      const why = ignoreRefusal(current, text);
+      if (why !== null) throw new Error(`refused to write ${plan.dockerignore}: ${why}`);
+      return plan.dockerignore;
+    }
+    if (!plan.outputs.fix) throw new InputError('this run has no fix output');
+    if (!plan.dockerfile) throw new InputError('this run has no Dockerfile to fix');
+    const original = await readTextFile(plan.dockerfile.path, 'Dockerfile', SOURCE_LIMIT);
+    const why = fixRefusal(asRead(original), asRead(text));
+    if (why !== null) throw new Error(`refused to write the fixed Dockerfile: it is not a change reslim's fixes make (${why})`);
+    return plan.outputs.fix;
+  };
   return host;
+}
+
+// O_NOFOLLOW is not there on Windows: there the lstat of `notLink` is the only check.
+const NOFOLLOW = fsConstants.O_NOFOLLOW ?? 0;
+
+/**
+ * The plan's output path, which the plan resolved to where the file really is, so a symbolic link
+ * there now was put there since (by the build, or anything else that writes in the working
+ * directory meanwhile). Writing through it could write anywhere: refused.
+ */
+async function notLink(path) {
+  if (await lstat(path).then((s) => s.isSymbolicLink(), () => false)) {
+    throw new Error(`refused to write ${path}: it has become a symbolic link since the run started`);
+  }
+  return path;
+}
+
+/** Writes (or adds to) a report file, never through a symbolic link put at its path since the plan was made. */
+async function writeOwn(path, text, append) {
+  await notLink(path);
+  let fh;
+  try {
+    fh = await open(path, fsConstants.O_WRONLY | fsConstants.O_CREAT | (append ? fsConstants.O_APPEND : fsConstants.O_TRUNC) | NOFOLLOW, 0o666);
+  } catch (e) {
+    if (e?.code === 'ELOOP') throw new Error(`refused to write ${path}: it has become a symbolic link since the run started`);
+    throw e;
+  }
+  try {
+    await fh.writeFile(text);
+  } finally {
+    await fh.close();
+  }
 }
 
 const baseKey = (ref, platform) => JSON.stringify([ref, platform]);
@@ -192,32 +251,57 @@ const OPS = {
   inspectBase: ([ref, platform]) => (typeof ref === 'string' && ref.length <= 512 && (platform == null || (typeof platform === 'string' && platform.length <= 64))
     ? [ref, platform ?? null] : null),
   write: ([kind, text]) => (typeof kind === 'string' && KINDS.includes(kind) && typeof text === 'string' ? [kind, text] : null),
+  check: ([kind, text]) => ((kind === 'fix' || kind === 'dockerignore') && typeof text === 'string' ? [kind, text] : null),
 };
 
 // The flags the engine's `sub` edits insert right after an install or build command
 // (engine/rules.js: PIP_INSTALL, APT_INSTALL, GO_BUILD, DEV_SUBS, PY_INSTALLERS), as
-// [the command they follow, the flag]. A new one there must be added here as well.
-const INSERTED_FLAGS = [
+// [the command they follow, the flag, a word of the command that may come after the flag].
+// A new one there must be added here as well.
+const INSERTED = [
   [String.raw`(?:pip[\d.]*|python[\d.]*[ \t]+-m[ \t]+pip)[ \t]+install`, '--no-cache-dir'],
   [String.raw`(?:apt-get|apt|aptitude)(?:[ \t]+-[^\s\\]+)*[ \t]+install`, '--no-install-recommends'],
   [String.raw`go[ \t]+build`, '-ldflags="-s -w"'],
   [String.raw`npm[ \t]+(?:ci|install|i)`, '--omit=dev'],
-  [String.raw`yarn(?:[ \t]+install)?`, '--production'],
+  // `yarn` and `yarn install` both take the flag: `yarn --production install` is `yarn install` once it is dropped.
+  ['yarn', '--production', 'install'],
   [String.raw`pnpm[ \t]+(?:install|i)`, '--prod'],
   [String.raw`uv[ \t]+sync`, '--no-dev'],
   [String.raw`poetry[ \t]+install`, '--without dev'],
   [String.raw`pdm[ \t]+install`, '--prod'],
-].map(([command, flag]) => new RegExp(String.raw`((?:^|[\s;&|(])${command})[ \t]+${flag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=[ \t\\]|$)`, 'g'));
+].map(([command, flag, tail]) => {
+  const flags = String.raw`(?:[ \t]+${flag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=[ \t\\]|$))`;
+  return {
+    flag,
+    strip: tail === undefined
+      ? [new RegExp(String.raw`((?:^|[\s;&|(])${command})${flags}+`, 'g'), '$1']
+      : [new RegExp(String.raw`((?:^|[\s;&|(])${command})${flags}*(?:([ \t]+${tail})${flags}*)?`, 'g'), '$1$2'],
+    // Every occurrence of the command, with the run of its flags that follows it (none or more).
+    each: new RegExp(String.raw`(?:^|[\s;&|(])${command}${flags}*${tail === undefined ? '' : String.raw`(?:[ \t]+${tail}${flags}*)?`}`, 'g'),
+  };
+});
+const INSERTED_FLAGS = INSERTED.map((x) => x.strip);
 
-/** A command as it reads without the flags a fix may have added to it. */
-const withoutInserted = (text) => {
-  let t = text;
-  for (let before = null; t !== before;) {
-    before = t;
-    t = INSERTED_FLAGS.reduce((u, re) => u.replace(re, '$1'), t);
-  }
-  return t;
-};
+/**
+ * A command as it reads without the flags a fix may have added to it: each command's run of its
+ * inserted flags goes in one pass, in one replace per command. Dropping a flag never makes
+ * another command out of the words around it, so nothing is left for a second pass (a pass to a
+ * fixpoint, one flag at a time, was quadratic in the number of flags).
+ */
+const withoutInserted = (text) => INSERTED_FLAGS.reduce((t, [re, keep]) => t.replace(re, keep), text);
+
+/**
+ * True when `next`, a command that reads as `prev` without its inserted flags, carries at least
+ * the inserted flags `prev` has, at each occurrence of each command: the fixes only add these
+ * flags, so `pip install --no-cache-dir` that turns into `pip install` is no fix. Linear: one
+ * scan per command, and each flag run is counted once.
+ */
+const keepsInserted = (next, prev) => INSERTED.every(({ each, flag }) => {
+  const count = (text) => Array.from(text.matchAll(each), (m) => m[0].split(flag).length - 1);
+  const had = count(prev);
+  const has = count(next);
+  return has.length === had.length && had.every((c, t) => has[t] >= c);
+});
 
 // The commands a fix may add at the end of a RUN, each only with the operands its rule writes
 // (engine/rules.js): `apt-get clean`; `rm -rf` of a cache, an emptied package or doc directory or
@@ -229,7 +313,10 @@ const withoutInserted = (text) => {
 const PATHS = String.raw`((?:[ \t]+(?:[\w@%+=:,./*-]|'[^']*'|\\')+)+)`;
 const CLEANUPS = [
   [String.raw`apt-get[ \t]+clean()`, () => true],
-  [String.raw`rm[ \t]+-rf${PATHS}`, (text) => literalPaths(text)?.every(removableDir) ?? false],
+  [String.raw`rm[ \t]+-rf${PATHS}`, (text) => {
+    const ps = literalPaths(text);
+    return ps !== null && ps.every(removableDir) && docOperands(ps);
+  }],
   [String.raw`rm[ \t]+-f${PATHS}`, (text, o) => literalPaths(text)?.every((p) => !p.star && isArchive(p.path) && unpacked(o).has(p.path)) ?? false],
   [String.raw`strip${PATHS}`, (text) => literalPaths(text)?.every(strippable) ?? false],
   [String.raw`find${PATHS}[ \t]+-name[ \t]+__pycache__[ \t]+-type[ \t]+d[ \t]+-prune[ \t]+-exec[ \t]+rm[ \t]+-rf[ \t]+\{\}[ \t]+\+`,
@@ -267,8 +354,8 @@ export const TMP_CACHES = Object.freeze({
 const tmpCacheRemoved = pathMatcher(Object.values(TMP_CACHES).flat());
 const tmpCacheMounted = pathMatcher([...TMP_CACHES['npm-cache'], ...TMP_CACHES['build-cache']]);
 
-// Version-control metadata (engine/rules.js dockerignoreGit): removed after a clone as the first
-// directory of a path whose name ends in one of these, kept out of the context as `**/<name>`.
+// Version-control metadata (engine/rules.js dockerignoreGit): removed after a clone as a directory
+// of exactly one of these names (`/bin/evil.git` is no metadata), kept out of the context as `**/<name>`.
 export const VCS_DIRS = Object.freeze(['.git', '.svn', '.hg', '.bzr']);
 /** The lines a fix adds to .dockerignore, and nothing else. */
 export const IGNORE_LINES = Object.freeze(VCS_DIRS.map((k) => `**/${k}`));
@@ -302,15 +389,35 @@ const atMarker = (names) => {
 
 /**
  * One `rm -rf` operand a rule writes: a glob of CLEANUP_GLOB_DIRS, a path below a DOC_ROOTS
- * directory (what one RUN added there), a cache, version-control metadata, or a package manager's log.
+ * directory (what one RUN added there), a cache, version-control metadata (a directory named
+ * exactly one of VCS_DIRS), or a package manager's log. Nothing junk.js never takes for junk.
  */
 function removableDir(p) {
-  if (p.star) return CLEANUP_GLOB_DIRS.includes(p.names.slice(0, -1).join('/'));
-  if (neverJunkUnder(p.names)) return false;
+  const dir = p.star ? p.names.slice(0, -1) : p.names;
+  if (neverJunkUnder(dir)) return false;
+  if (p.star) return CLEANUP_GLOB_DIRS.includes(dir.join('/'));
   const path = p.names.join('/');
-  if (DOC_ROOTS.some((r) => path.startsWith(`${r}/`))) return true;
-  const last = p.names[p.names.length - 1];
-  return atMarker(p.names) || tmpCacheRemoved(path) || VCS_DIRS.some((k) => last.endsWith(k)) || isPackageLog(p.names);
+  if (docRootOf(p) !== undefined) return true;
+  return atMarker(p.names) || tmpCacheRemoved(path) || VCS_DIRS.includes(p.names[p.names.length - 1]) || isPackageLog(p.names);
+}
+
+/** The DOC_ROOTS entry the operand `p` takes out (`/<root>/*`) or takes from (a path below it), or undefined. */
+const docRootOf = (p) => (p.star ? DOC_ROOTS.find((r) => p.names.slice(0, -1).join('/') === r)
+  : DOC_ROOTS.find((r) => p.names.join('/').startsWith(`${r}/`)));
+
+/**
+ * The operands of one `rm -rf` below the documentation directories, as removeDocs (engine/rules.js
+ * docRemoval) writes them: at most DOC_OPERANDS of them, none twice and none inside another
+ * (a `/<root>/*` takes everything below the root).
+ */
+function docOperands(ps) {
+  const docs = ps.filter((p) => docRootOf(p) !== undefined).map((p) => (p.star ? p.names.slice(0, -1) : p.names).join('/'));
+  const all = new Set(docs);
+  if (docs.length > DOC_OPERANDS || all.size !== docs.length) return false;
+  return docs.every((d) => {
+    for (let at = d.indexOf('/'); at >= 0; at = d.indexOf('/', at + 1)) if (all.has(d.slice(0, at))) return false;
+    return true;
+  });
 }
 
 /** One `strip` operand: a file, so no glob, no system directory, nothing junk.js never looks at. */
@@ -342,11 +449,13 @@ function aptInstalled(o) {
 export const DOC_ROOTS = Object.freeze(['usr/local/share/locale', 'usr/local/share/doc', 'usr/local/share/info', 'usr/local/share/man',
   'usr/share/doc-base', 'usr/share/gtk-doc', 'usr/share/lintian', 'usr/share/locale', 'usr/share/help', 'usr/share/info',
   'usr/share/i18n', 'usr/share/doc', 'usr/share/man', 'usr/local/man']);
+/** The most operands below DOC_ROOTS one removeDocs `rm -rf` has (engine/rules.js DOC_OPERANDS). */
+export const DOC_OPERANDS = 50;
 // The directories whose content a cleanup removes with a glob, `rm -rf <dir>/*` (engine/rules.js:
 // cleanApt, cleanApk, cleanRpm with the rpm-cache paths of engine/junk.js, and DOC_ROOTS for
 // removeDocs). Any other unquoted `*` is refused. A new one there must be added here as well.
 export const CLEANUP_GLOB_DIRS = Object.freeze([
-  'var/lib/apt/lists', 'etc/apk/cache', 'var/cache/apk',
+  'var/lib/apt/lists', 'var/cache/apk',
   'var/cache/dnf', 'var/cache/yum', 'var/cache/libdnf5', 'var/cache/zypp', 'var/cache/PackageKit',
   ...DOC_ROOTS,
 ]);
@@ -413,6 +522,11 @@ const editableRun = (ins) => ins.keyword === 'RUN' && ins.form === 'shell' && Ar
 const otherFlags = (ins) => JSON.stringify(Object.entries(ins.flags ?? {}).filter(([k]) => k !== 'mount').sort(([a], [b]) => (a < b ? -1 : 1)));
 const mounts = (ins) => (typeof ins.flags?.mount === 'string' ? ins.flags.mount.split('\n') : []);
 const words = (text) => text.split(/[ \t]+/).filter((w) => w !== '');
+// The most words a RUN a fix changes may have. The longest RUNs of real Dockerfiles (a package
+// list of hundreds of names, a build with every option spelt out) have a few thousand; one past
+// this many is no RUN a person wrote, and matching its commands against the Dockerfile's (runOf,
+// for each way the RUNs it joins can line up) is work the supervisor does outside --timeout.
+const RUN_WORDS_MAX = 20_000;
 const PRINTABLE = /^[\t\x20-\x7e]*$/;
 
 /**
@@ -470,6 +584,8 @@ export function fixRefusal(original, next) {
       return `line ${l} holds a character that is not printable ASCII`;
     }
     if (nOutside[l - 1] !== null && !loose.has(line)) return `line ${l} is not from the Dockerfile`;
+    // A comment line inside an instruction (a RUN's continuation, a heredoc): builders drop or run it, and no rule writes one.
+    if (/^[ \t]*#/.test(line) && !known.has(line)) return `line ${l}: a comment line that is not from the Dockerfile`;
   }
 
   // Owners and modes the Dockerfile's own chown/chmod commands name: the only values a new COPY flag may take.
@@ -482,6 +598,9 @@ export function fixRefusal(original, next) {
     }
   }
 
+  // The RUNs the shell refuses (`a && ; b`): what such a RUN does is no command's to say, so a fix leaves it as it is.
+  const emptyAt = new Set(nm.issues.filter((x) => x.code === 'EMPTY_COMMAND').map((x) => x.line));
+
   let j = 0;
   let i = 0;
   while (i < N.length) {
@@ -492,6 +611,10 @@ export function fixRefusal(original, next) {
       i++;
       j++;
       continue;
+    }
+    if (n.keyword === 'RUN') {
+      if (emptyAt.has(n.lineStart)) return `line ${n.lineStart}: the RUN has an empty command, which the shell refuses`;
+      if ((n.args.match(/\S+/g) ?? []).length > RUN_WORDS_MAX) return `line ${n.lineStart}: the RUN has more than ${RUN_WORDS_MAX} words`;
     }
     if (flagged(o, n, owners)) {
       i++;
@@ -534,17 +657,16 @@ function flagged(o, n, owners) {
 function runOf(O, j, n) {
   if (!editableRun(n) || !editableRun(O[j])) return null;
   const nc = n.commands;
-  const seen = new Map();
-  const member = (k, p) => {
-    const key = `${k}/${p}`;
-    if (seen.has(key)) return seen.get(key);
-    seen.set(key, null);
+  // The commands of `n` from `p` on, where the commands of O[k] start, in the order to try them:
+  // each place `n` may go on with O[k + 1] (after O[k]'s commands as they were or with inserted
+  // flags, or its reduced chown, then each cleanup added after it), `nc.length` once `n` ends.
+  function* nextAt(k, p) {
     const o = O[k];
-    if (!o || !editableRun(o) || o.stage !== O[j].stage || p >= nc.length) return null;
-    if (nc[p].joiner !== (k === j ? null : '&&')) return null;
     const starts = [];
     if (o.commands.every((c, t) => nc[p + t] !== undefined && (t === 0 || nc[p + t].joiner === c.joiner)
-      && withoutInserted(nc[p + t].text) === withoutInserted(c.text))) starts.push(p + o.commands.length);
+      && withoutInserted(nc[p + t].text) === withoutInserted(c.text) && keepsInserted(nc[p + t].text, c.text))) {
+      starts.push(p + o.commands.length);
+    }
     // A recursive chown/chmod reduced to `chown <owner> <targets>` (copy-chown).
     if (o.commands.length === 1 && (o.commands[0].program === 'chown' || o.commands[0].program === 'chmod')) {
       const kept = words(o.commands[0].text).filter((w) => !CHOWN_OPTION.test(w));
@@ -552,22 +674,51 @@ function runOf(O, j, n) {
     }
     for (let q of starts) {
       for (;;) {
-        if (q === nc.length) {
-          seen.set(key, k + 1);
-          return k + 1;
-        }
-        const more = member(k + 1, q);
-        if (more !== null) {
-          seen.set(key, more);
-          return more;
-        }
-        if (nc[q].joiner !== '&&' || !isCleanup(nc[q].text, o)) break;
+        yield q;
+        if (q === nc.length || nc[q].joiner !== '&&' || !isCleanup(nc[q].text, o)) break;
         q++;
       }
     }
-    return null;
+  }
+  // A depth-first search for the first way the RUNs O[j..] line up with `n`, on a stack of its
+  // own: one frame per RUN joined, so thousands of RUNs joined into one are no stack overflow.
+  // `seen` holds, per RUN k starting at command p, the end found (or null: no way).
+  const seen = new Map();
+  const stack = [];
+  let result;
+  const enter = (k, p) => {
+    const key = `${k}/${p}`;
+    if (seen.has(key)) {
+      result = seen.get(key);
+      return;
+    }
+    seen.set(key, null);
+    const o = O[k];
+    if (!o || !editableRun(o) || o.stage !== O[j].stage || p >= nc.length || nc[p].joiner !== (k === j ? null : '&&')) {
+      result = null;
+      return;
+    }
+    stack.push({ key, k, next: nextAt(k, p) });
+    result = undefined;
   };
-  const end = member(j, 0);
+  const finish = (end) => {
+    seen.set(stack.pop().key, end);
+    result = end;
+  };
+  enter(j, 0);
+  while (stack.length > 0) {
+    const f = stack[stack.length - 1];
+    // The way through the RUN after this one was found: it is this one's too.
+    if (result !== undefined && result !== null) {
+      finish(result);
+      continue;
+    }
+    const q = f.next.next();
+    if (q.done) finish(null);
+    else if (q.value === nc.length) finish(f.k + 1);
+    else enter(f.k + 1, q.value);
+  }
+  const end = result ?? null;
   if (end === null) return null;
   const members = O.slice(j, end);
   if (members.length === 1 ? otherFlags(n) !== otherFlags(members[0])
@@ -673,5 +824,5 @@ export function remoteHost() {
       }
     });
   });
-  return { engine: ask('engine'), saveImage: ask('saveImage'), inspectBase: ask('inspectBase'), write: ask('write') };
+  return { engine: ask('engine'), saveImage: ask('saveImage'), inspectBase: ask('inspectBase'), write: ask('write'), check: ask('check') };
 }

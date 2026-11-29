@@ -514,7 +514,7 @@ function cleanApk(env) {
   const out = [];
   for (const [layer, ins] of runTargets(env)) {
     const found = env.junkIn(layer, ['apk-cache']);
-    const dirs = [...new Set(found.flatMap((j) => env.paths(j)).map((p) => (p.startsWith('etc/apk/cache/') ? '/etc/apk/cache' : '/var/cache/apk')))].sort();
+    const dirs = ['/var/cache/apk']; // engine/junk.js: apk-cache is var/cache/apk only (etc/** is never junk)
     const index = sum(found.map((j) => j.bytes)) > 0;
     const readers = !index ? [] : indexReaders(env, ins, (other) => {
       for (const an of env.commands(other)) {
@@ -749,6 +749,9 @@ function soleChown(env, ins) {
 }
 
 const CHOWN_ONLY = new Set(['chown', 'chmod', 'chgrp', 'mkdir', 'cd', 'true']);
+// Instructions that run nothing and write no file at their own step (ONBUILD only records a
+// trigger for a later build). WORKDIR is not one: it creates its directory, which a chown -R may re-own.
+const INERT = new Set(['ENV', 'LABEL', 'ARG', 'EXPOSE', 'STOPSIGNAL', 'HEALTHCHECK', 'CMD', 'ENTRYPOINT', 'SHELL', 'MAINTAINER', 'ONBUILD']);
 const ACCOUNT_FILES = new Set(['etc/passwd', 'etc/group']);
 
 /**
@@ -795,6 +798,19 @@ function copyChown(env) {
     const stored = [...new Set(findings.map((w) => w.storedInstruction))].sort((a, b) => a - b).map((i) => env.model.instructions[i]);
     const chown = soleChown(env, H);
     const hLayer = env.layerOf.get(H.index);
+    // The flag moves the owner (mode) change back to the COPY: every step between the COPY and
+    // the chown would then see the final owner instead of the COPY's, and a step that reads it
+    // (git's safe.directory check, a permission test, a listing written to a file) behaves
+    // differently. The same build only when nothing but the re-owned COPYs, and instructions that
+    // run nothing and write no file, sits in between. (An ENV or ARG there cannot change what the
+    // flag says: soleChown takes only an owner and paths with no variable in them.)
+    const storedAt = new Set(stored.map((s) => s.index));
+    const inLineage = env.pos.has(H.index) && stored.every((s) => env.pos.has(s.index));
+    const between = inLineage
+      ? env.lineage.slice(Math.min(...stored.map((s) => env.pos.get(s.index))) + 1, env.pos.get(H.index))
+        .filter((i) => !storedAt.has(i.index) && !INERT.has(i.keyword))
+      : null;
+    const adjacent = between !== null && between.length === 0;
     let ops = null;
     let why = 'the later RUN does more than one recursive chown';
     const flag = chown && chown.program !== 'chgrp' ? chown.program : null; // the COPY flag that replaces it
@@ -858,7 +874,12 @@ function copyChown(env) {
       else if (result === null) why = `the files do not all end up with one ${flag === 'chown' ? 'owner' : 'mode'}`;
       else if (flag === 'chmod' && result !== String(parseInt(chown.owner, 8))) why = 'the modes in the layer are not the mode the command names';
       else if (missed !== null) why = `the COPY also writes /${missed}, which the recursive ${flag} does not change, and COPY --${flag} would`;
-      else {
+      else if (!adjacent) {
+        why = between === null
+          ? `the COPY and the ${flag} on line ${H.lineStart} are not consecutive steps of the final stage`
+          : `${lines(between[0])}${between.length > 1 ? ` and ${between.length - 1} more step${between.length > 2 ? 's' : ''}` : ''} `
+            + `between the COPY and the ${flag} on line ${H.lineStart} would see the files with another ${flag === 'chmod' ? 'mode' : 'owner'}`;
+      } else {
         ops = [
           ...stored.map((s) => ({ op: 'flag', ins: s.index, value: `${flag}=${chown.owner}` })),
           { op: 'body', ins: H.index, text: `${flag} ${chown.owner} ${chown.targets.join(' ')}` },
@@ -877,7 +898,10 @@ function copyChown(env) {
       predict: exact,
       cache: 'none',
       cacheReason: null,
-      breakage: null,
+      breakage: adjacent ? null
+        : `Steps between the COPY and line ${H.lineStart} would see the copied files with the final ${flag === 'chmod' ? 'mode' : 'owner'} instead of the COPY's: `
+          + 'one that reads it (git refusing a repository it calls of dubious ownership, a permission check, a listing kept in the image) '
+          + `behaves differently or fails. Use COPY --${flag ?? 'chown'} only once each of those steps works with the final ${flag === 'chmod' ? 'mode' : 'owner'}.`,
       evidence: [
         `The ${flag ?? 'chown'} on line ${H.lineStart} stores a second copy of ${fmt(sum(findings.map((w) => w.bytes)))} that `
           + `${stored.map((s) => `line ${s.lineStart}`).join(', ')} already stored: changing a file's ${flag === 'chmod' ? 'mode' : 'owner'} rewrites the whole file into the new layer.`,
@@ -919,6 +943,9 @@ function chownBeforeRun(env) {
 
 // ---------------------------------------------------------------- tier 2
 
+// The version-control directories, by exact name (cli/host.mjs VCS_DIRS is the same list).
+const VCS_DIRS = ['.git', '.svn', '.hg', '.bzr'];
+
 function dockerignoreGit(env) {
   const byOrigin = new Map();
   for (const j of env.junk) {
@@ -949,12 +976,15 @@ function dockerignoreGit(env) {
   }
   return [...byOrigin.values()].map(({ origin, findings }) => {
     const paths = findings.flatMap((j) => env.paths(j));
-    const kinds = ['.git', '.svn', '.hg', '.bzr'].filter((k) => paths.some((p) => `/${p}/`.includes(`/${k}/`)));
+    const kinds = VCS_DIRS.filter((k) => paths.some((p) => `/${p}/`.includes(`/${k}/`)));
     let ops;
     if (origin.keyword === 'RUN') {
+      // The outermost directory named exactly .git/.svn/.hg/.bzr (cli/host.mjs VCS_DIRS):
+      // `srv/repo.git/.git/HEAD` is in /srv/repo.git/.git, and /srv/repo.git itself is no metadata.
       const dirs = [...new Set(paths.map((p) => {
-        const m = /^(.*?\/?\.(?:git|svn|hg|bzr))(?:\/|$)/.exec(p);
-        return m ? `/${m[1]}` : null;
+        const names = p.split('/');
+        const at = names.findIndex((n) => VCS_DIRS.includes(n));
+        return at === -1 ? null : `/${names.slice(0, at + 1).join('/')}`;
       }).filter((d) => d !== null))];
       ops = dirs.length > 0 && dirs.length <= 5 ? [{ op: 'append', ins: origin.index, command: `rm -rf ${dirs.map(quote).join(' ')}` }] : null;
     } else ops = [{ op: 'dockerignore', lines: kinds.map((k) => `**/${k}`) }];
@@ -1761,6 +1791,61 @@ function baseSwapDistroless(env) {
   }];
 }
 
+// The directory the shell or Docker reaches from `base` by `path`, as an absolute path with no
+// trailing slash ('/' for the root); null when `path` is not a plain word, or is relative to an
+// unknown `base`.
+function joinDir(base, path) {
+  if (typeof path !== 'string' || !/^[\w@%+=:,./-]+$/.test(path)) return null;
+  if (!path.startsWith('/') && base === null) return null;
+  const parts = path.startsWith('/') ? [] : base.split('/').filter(Boolean);
+  for (const p of path.split('/')) {
+    if (p === '' || p === '.') continue;
+    if (p === '..') parts.pop();
+    else parts.push(p);
+  }
+  return `/${parts.join('/')}`;
+}
+
+/** The working directory at `ins`, from the WORKDIRs before it in the lineage; null when the base image's decides it. */
+function workdirAt(env, ins) {
+  let dir = null;
+  for (const other of env.lineage.slice(0, env.pos.get(ins.index))) {
+    if (other.keyword === 'WORKDIR') dir = joinDir(dir, other.args.trim());
+  }
+  return dir;
+}
+
+// Options with which an install reads its manifests from another directory than the shell's.
+const MANIFEST_DIR_OPTS = new Set(['--prefix', '--cwd', '--dir', '--directory', '--working-dir', '--project', '--gemfile',
+  '--manifest-path', '-modfile', '--modfile', '-C', '-P', '-d']);
+
+/**
+ * The directory the install `an` (in segment `at` of RUN `Y`) reads its manifests in: `start`,
+ * then each `cd` of the RUN before it. Null when that is not certain: a cd whose failure may be
+ * ignored (`||`), one inside a pipeline, one to a variable, to $HOME or to `-`, any other command
+ * that can move the shell (pushd, popd, source, eval), a RUN this file did not split, or an
+ * option or variable of the install that names another directory or file.
+ */
+function installDir(env, Y, at, an, start) {
+  if (an.args.some((w) => MANIFEST_DIR_OPTS.has(w.text.split('=')[0]))) return null;
+  if (an.assignments.some((w) => /^(?:PIPENV_PIPFILE|BUNDLE_GEMFILE|npm_config_prefix|NPM_CONFIG_PREFIX|COMPOSER|GOFLAGS)=/.test(w.text))) return null;
+  const segs = env.segments(Y);
+  let dir = start;
+  for (let s = 0; s < at; s++) {
+    const moves = segs[s].pipeline.filter((p) => ['cd', 'pushd', 'popd', 'source', '.', 'eval', 'exec'].includes(p.programName));
+    if (moves.length === 0) continue;
+    if (!Array.isArray(Y.commands) || segs[s].pipeline.length > 1 || moves[0].programName !== 'cd') return null;
+    if (Y.commands[s]?.joiner === '||' || Y.commands[s + 1]?.joiner === '||') return null;
+    const words = moves[0].args.map((w) => w.text);
+    while (words.length > 1 && ['-P', '-L', '-e'].includes(words[0])) words.shift();
+    if (words[0] === '--') words.shift();
+    if (words.length !== 1 || words[0].startsWith('-')) return null;
+    dir = joinDir(dir, words[0]);
+    if (dir === null) return null;
+  }
+  return dir;
+}
+
 function reorderInstructions(env) {
   const out = [];
   if (!env.finalStage) return out;
@@ -1781,25 +1866,48 @@ function reorderInstructions(env) {
         if (Y.keyword === 'COPY' || Y.keyword === 'ADD') break;
         if (Y.keyword !== 'RUN') continue;
         let manifest = null;
-        for (const an of env.commands(Y)) {
-          if (an.programName === null) continue;
-          const args = an.args.map((w) => w.text);
-          const ic = installCommand(an);
-          const sub = args.find((a) => !a.startsWith('-'));
-          manifest = MANIFESTS.find((m) => m.test(an.programName, sub, ic, args.filter((a) => !a.startsWith('-')))) ?? null;
-          if (manifest === null && pipArgs(an) !== null && ic !== null) {
-            const req = ic.parsed.opts.filter((o) => (o.name === 'r' || o.name === 'requirement') && o.value).map((o) => o.value);
-            if (req.length > 0 && req.every((r) => /^[\w./-]+$/.test(r) && !r.startsWith('/'))) manifest = { files: req, all: true };
+        let installer = null;
+        let at = -1;
+        const segs = env.segments(Y);
+        for (let s = 0; s < segs.length && manifest === null; s++) {
+          for (const an of segs[s].pipeline) {
+            if (an.programName === null) continue;
+            const args = an.args.map((w) => w.text);
+            const ic = installCommand(an);
+            const sub = args.find((a) => !a.startsWith('-'));
+            manifest = MANIFESTS.find((m) => m.test(an.programName, sub, ic, args.filter((a) => !a.startsWith('-')))) ?? null;
+            if (manifest === null && pipArgs(an) !== null && ic !== null) {
+              const req = ic.parsed.opts.filter((o) => (o.name === 'r' || o.name === 'requirement') && o.value).map((o) => o.value);
+              if (req.length > 0 && req.every((r) => /^[\w./-]+$/.test(r) && !r.startsWith('/'))) manifest = { files: req, all: true };
+            }
+            if (manifest !== null) {
+              installer = an;
+              at = s;
+              break;
+            }
           }
-          if (manifest !== null) break;
         }
         if (manifest === null) continue;
+        // Where the install reads each manifest, as an image path, and so where in the build
+        // context it is: the COPY puts the context root at its destination (resolved against the
+        // WORKDIR), and the install reads its manifests in the RUN's directory (the WORKDIR, then
+        // each `cd` before it).
+        const sources = words.slice(0, -1);
+        const dest = words[words.length - 1];
+        const workdir = workdirAt(env, X);
+        const destDir = joinDir(workdir, dest);
+        const runDir = installDir(env, Y, at, installer, workdir);
+        const wanted = manifest.files.map((f) => {
+          const path = runDir === null ? null : joinDir(runDir, f);
+          const prefix = destDir === '/' ? '/' : `${destDir}/`;
+          return { at: path, ctx: path !== null && destDir !== null && path.startsWith(prefix) ? path.slice(prefix.length) : null };
+        });
         // Only manifests the COPY really brought in are named.
         const layer = env.layerOf.get(X.index);
         const L = layer === undefined ? null : env.index.layers[layer];
         const present = new Set();
-        if (L) for (let i = L.fileStart; i < L.fileEnd; i++) present.add(env.index.files[i].path.split('/').pop());
-        const files = manifest.files.filter((f) => present.has(f.split('/').pop()));
+        if (L) for (let i = L.fileStart; i < L.fileEnd; i++) if (env.index.files[i].type === 'file') present.add(env.index.files[i].path);
+        const found = wanted.filter((m) => m.ctx !== null && present.has(m.at.slice(1)));
         let ops = null;
         let why = null;
         // The full COPY moves below everything up to the install: an instruction in between that
@@ -1807,13 +1915,30 @@ function reorderInstructions(env) {
         // land in another directory or under another name.
         const other = stage.slice(x + 1, y).find((ins) => ins.keyword !== 'RUN');
         if (other) why = `a ${other.keyword} instruction sits between them (${lines(other)}): the moved COPY would come after it`;
-        else if (files.length > 0 && files.includes(manifest.files[0]) && (!manifest.all || files.length === manifest.files.length)) {
-          const dest = words[words.length - 1];
+        else if (!sources.every((s) => s === '.' || s === './')) {
+          why = `line ${X.lineStart} copies ${sources.join(' ')}, not only the context root: where each manifest is in the build context is not known`;
+        } else if (X.flags?.parents !== undefined) why = `line ${X.lineStart} uses --parents, which places a copied file by its own path`;
+        else if (destDir === null || runDir === null) {
+          why = `the directory ${destDir === null ? `line ${X.lineStart} copies into` : `the install on ${lines(Y)} runs in`} is not known `
+            + '(a relative path from a WORKDIR the base image sets, a variable, or a cd this file does not follow)';
+        } else if (wanted[0].ctx === null) why = `the install reads ${wanted[0].at}, which is not under the COPY's destination ${destDir}`;
+        else if (found.length > 0 && found[0] === wanted[0] && (!manifest.all || found.length === wanted.length)) {
           const flags = Object.entries(X.flags ?? {}).map(([k, v]) => (v === true ? `--${k}` : `--${k}=${v}`));
           const text = env.model.text.split('\n');
           const between = text.slice(X.lineEnd, Y.lineEnd);
-          const first = [X.keyword, ...flags, ...files, dest.endsWith('/') ? dest : `${dest}/`].join(' ');
-          ops = [{ op: 'lines', lineStart: X.lineStart, lineEnd: Y.lineEnd, text: [first, ...between, X.raw].join('\n') }];
+          const base = dest.endsWith('/') ? dest : `${dest}/`;
+          // One COPY per directory of the context: each manifest lands where the full COPY puts it.
+          const byDir = new Map();
+          for (const m of found) {
+            const dir = m.ctx.includes('/') ? m.ctx.slice(0, m.ctx.lastIndexOf('/')) : '';
+            if (!byDir.has(dir)) byDir.set(dir, []);
+            byDir.get(dir).push(m.ctx);
+          }
+          const copies = [...byDir].map(([dir, fs]) => [X.keyword, ...flags, ...fs.map(quote), dir === '' ? base : `${base}${quote(dir)}/`].join(' '));
+          ops = [{ op: 'lines', lineStart: X.lineStart, lineEnd: Y.lineEnd, text: [...copies, ...between, X.raw].join('\n') }];
+        } else {
+          const missing = wanted.filter((m) => !found.includes(m)).map((m) => (m.ctx ?? m.at));
+          why = `line ${X.lineStart} brought in no ${manifest.all ? missing.join(', ') : missing[0]} from the build context, where the install on ${lines(Y)} reads it`;
         }
         out.push({
           rule: 'reorder-instructions',

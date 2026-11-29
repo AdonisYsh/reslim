@@ -584,7 +584,7 @@ test('cli: a closed stderr changes nothing about the exit code either', async (t
   }
 }, { timeoutMs: 60_000 });
 
-test('cli: a temporary directory that cannot be made is one line and exit 3', async (t) => {
+test('cli: a temporary directory that cannot be made is one line and exit 2 (TMPDIR is the environment\'s to fix)', async (t) => {
   if (!isNode) t.skip('Node only');
   const { writeFile } = await import('node:fs/promises');
   const box = await sandbox();
@@ -593,7 +593,7 @@ test('cli: a temporary directory that cannot be made is one line and exit 3', as
     await writeFile(image, (await wastefulImage()).tar);
     const missing = box.path('no-such-dir');
     const r = await spawnNode('bin/reslim.mjs', [image], { env: { TMPDIR: missing, TEMP: missing, TMP: missing } });
-    assert.equal(r.code, 3, r.err);
+    assert.equal(r.code, 2, r.err);
     assert.match(r.err, /cannot create a temporary directory in .*no-such-dir.*set TMPDIR to a writable directory/);
     assert.ok(!/^\s+at /m.test(r.err), `no stack trace: ${r.err}`);
   } finally {

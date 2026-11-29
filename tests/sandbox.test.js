@@ -93,7 +93,7 @@ test('cli: a Dockerfile, an output or a .dockerignore that is a link out of the 
 
     const read = await run(['image.tar', '--format', 'json']);
     assert.equal(read.code, 2, read.err);
-    assert.match(read.err, /Dockerfile Dockerfile: a symbolic link leads out of the working directory/);
+    assert.match(read.err, /reslim: Dockerfile: a symbolic link leads out of the working directory/);
     assert.ok(!(read.out + read.err).includes('canary-secret-value'));
 
     await writeFile(box.path('ws', 'ok.Dockerfile'), 'FROM scratch\nCOPY a.txt /app/\n');

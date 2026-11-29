@@ -87,12 +87,13 @@
             "properties": { "count": { "$ref": "#/$defs/bytes" }, "bytes": { "$ref": "#/$defs/bytes" } }
           }
         },
-        "largest": { "type": "array", "description": "The 25 largest packages, largest first.", "items": { "$ref": "#/$defs/package" } }
+        "largest": { "type": "array", "maxItems": 25, "description": "The 25 largest packages, largest first.", "items": { "$ref": "#/$defs/package" } }
       }
     },
     "attribution": { "type": "array", "description": "Per layer, which package or path rule owns its bytes. One entry per layer, in layer order.", "items": { "$ref": "#/$defs/lineAttribution" } },
     "largestFiles": {
       "type": "array",
+      "maxItems": 15,
       "description": "Visible files of 1 MB and more, largest first, at most 15.",
       "items": {
         "type": "object",
@@ -178,7 +179,7 @@
       "type": "object",
       "required": ["contentBytes", "tarBytes", "layerCount", "fileCount"],
       "properties": {
-        "contentBytes": { "$ref": "#/$defs/bytes", "description": "Sum of the regular files' sizes over the layers, uncompressed." },
+        "contentBytes": { "$ref": "#/$defs/bytes", "description": "Sum of the layers' contentBytes (file sizes plus markerBytes), uncompressed." },
         "tarBytes": { "$ref": "#/$defs/bytes", "description": "Sum of the layers' uncompressed tar sizes." },
         "layerCount": { "$ref": "#/$defs/bytes" },
         "fileCount": { "$ref": "#/$defs/bytes", "description": "Tar entries (files, directories, links, whiteouts)." }
@@ -187,16 +188,17 @@
     "totals": {
       "type": "object",
       "description": "Sizes of the whole image. contentBytes, tarBytes, layerCount and fileCount cover all layers.",
-      "required": ["contentBytes", "tarBytes", "layerCount", "fileCount", "compressedBytes", "compressedEstimateBytes", "visibleBytes", "wasteBytes", "boundaryKnown", "base", "user"],
+      "required": ["contentBytes", "tarBytes", "layerCount", "fileCount", "compressedBytes", "compressedEstimateBytes", "visibleBytes", "wasteBytes", "markerBytes", "boundaryKnown", "base", "user"],
       "properties": {
-        "contentBytes": { "$ref": "#/$defs/bytes", "description": "What the layers hold, uncompressed. The number --max-size and --max-growth use." },
+        "contentBytes": { "$ref": "#/$defs/bytes", "description": "What the layers hold, uncompressed: the regular files' sizes plus markerBytes. The number --max-size and --max-growth use. visibleBytes + wasteBytes + markerBytes = contentBytes." },
         "tarBytes": { "$ref": "#/$defs/bytes" },
         "layerCount": { "$ref": "#/$defs/bytes" },
         "fileCount": { "$ref": "#/$defs/bytes" },
         "compressedBytes": { "$ref": "#/$defs/nullableBytes", "description": "Sum of the stored layer blobs when the archive stores them compressed (what a registry transfers); null otherwise." },
         "compressedEstimateBytes": { "$ref": "#/$defs/nullableBytes", "description": "The layers gzipped here, set only when --max-compressed-size runs on an archive of uncompressed layers; null otherwise." },
-        "visibleBytes": { "$ref": "#/$defs/bytes", "description": "What the final filesystem shows (contentBytes minus the hidden files)." },
+        "visibleBytes": { "$ref": "#/$defs/bytes", "description": "What the final filesystem shows." },
         "wasteBytes": { "$ref": "#/$defs/bytes", "description": "Bytes shipped but hidden by a later layer." },
+        "markerBytes": { "$ref": "#/$defs/bytes", "description": "Bytes carried by entries that are not files: whiteout, opaque and root entries that have a body, and root-level AUFS metadata. 0 when the sizes come from docker history. Counted in contentBytes and in --max-size; not part of base or user." },
         "boundaryKnown": { "type": "boolean", "description": "Whether the base-image layers could be told from the user's layers." },
         "base": { "oneOf": [{ "$ref": "#/$defs/sizeBucket" }, { "type": "null" }], "description": "The base image's layers; null when the boundary is unknown." },
         "user": { "oneOf": [{ "$ref": "#/$defs/sizeBucket" }, { "type": "null" }], "description": "The layers the Dockerfile added; null when the boundary is unknown." }
@@ -217,15 +219,16 @@
     },
     "layer": {
       "type": "object",
-      "required": ["layer", "isBase", "contentBytes", "tarBytes", "compressedBytes", "sizePrecision", "wastedHere", "entryCount", "createdBy", "instruction", "line", "lineEnd", "keyword", "alignConfidence", "topDirs"],
+      "required": ["layer", "isBase", "contentBytes", "tarBytes", "compressedBytes", "sizePrecision", "wastedHere", "markerBytes", "entryCount", "createdBy", "instruction", "line", "lineEnd", "keyword", "alignConfidence", "topDirs"],
       "properties": {
         "layer": { "$ref": "#/$defs/bytes", "description": "Layer index, 0 is the bottom." },
         "isBase": { "type": ["boolean", "null"], "description": "Null when the boundary is unknown." },
-        "contentBytes": { "$ref": "#/$defs/bytes" },
+        "contentBytes": { "$ref": "#/$defs/bytes", "description": "The regular files' sizes plus markerBytes." },
         "tarBytes": { "$ref": "#/$defs/bytes" },
         "compressedBytes": { "$ref": "#/$defs/nullableBytes", "description": "The stored blob size; null unless totals.compressedBytes is set." },
         "sizePrecision": { "enum": ["exact", "approximate"], "description": "'approximate' for sizes from docker history rather than from the layer tar." },
         "wastedHere": { "$ref": "#/$defs/bytes", "description": "Bytes stored in this layer and hidden by a later one." },
+        "markerBytes": { "$ref": "#/$defs/bytes", "description": "Bytes this layer carries in entries that are not files (whiteout, opaque and root entries with a body, root-level AUFS metadata); 0 when the sizes come from docker history. Part of contentBytes." },
         "entryCount": { "$ref": "#/$defs/bytes", "description": "Every entry in the layer's tar, as tar -t lists them (the root directory and hard links included); 0 when sizes come from docker history." },
         "createdBy": { "$ref": "#/$defs/nullableString", "description": "The history command with build-argument values and credential-looking values replaced by '***'." },
         "instruction": { "$ref": "#/$defs/nullableIndex", "description": "Index of the Dockerfile instruction that made the layer." },
@@ -233,7 +236,7 @@
         "lineEnd": { "$ref": "#/$defs/nullableLine" },
         "keyword": { "$ref": "#/$defs/nullableString", "description": "The instruction keyword (RUN, COPY, ...)." },
         "alignConfidence": { "enum": ["normalized", "positional", "base", "none", null], "description": "How the layer was matched to its instruction." },
-        "topDirs": { "type": "array", "description": "Largest directories of the layer, at most 5, at most 3 segments deep.", "items": { "$ref": "#/$defs/pathBytes" } }
+        "topDirs": { "type": "array", "maxItems": 5, "description": "Largest directories of the layer, at most 5, at most 3 segments deep.", "items": { "$ref": "#/$defs/pathBytes" } }
       }
     },
     "pathBytes": {
@@ -247,7 +250,7 @@
       "required": ["count", "paths"],
       "properties": {
         "count": { "$ref": "#/$defs/bytes", "description": "How many files the finding covers." },
-        "paths": { "type": "array", "items": { "type": "string" }, "description": "The first 20, absolute." }
+        "paths": { "type": "array", "maxItems": 20, "items": { "type": "string" }, "description": "The first 20, absolute." }
       }
     },
     "wasteFinding": {
@@ -285,7 +288,7 @@
         "instruction": { "$ref": "#/$defs/nullableIndex", "description": "Instruction of the layer that holds most of the bytes." },
         "line": { "$ref": "#/$defs/nullableLine" },
         "packageId": { "$ref": "#/$defs/nullableString", "description": "Set when the whole finding is one package." },
-        "leaf": { "type": ["boolean", "null"], "description": "Only for 'recommends-only': whether nothing else depends on the package." },
+        "leaf": { "type": ["boolean", "null"], "description": "Always present. For 'recommends-only': whether nothing else depends on the package; null for every other category." },
         "files": { "$ref": "#/$defs/fileList" }
       }
     },
@@ -325,6 +328,7 @@
         "ownerCount": { "$ref": "#/$defs/bytes", "description": "All owners found; owners lists the largest." },
         "owners": {
           "type": "array",
+          "maxItems": 8,
           "description": "The largest owners, at most 8.",
           "items": {
             "type": "object",
@@ -340,7 +344,7 @@
             }
           }
         },
-        "unattributedTop": { "type": "array", "description": "Largest unattributed directories, at most 5.", "items": { "$ref": "#/$defs/pathBytes" } }
+        "unattributedTop": { "type": "array", "maxItems": 5, "description": "Largest unattributed directories, at most 5.", "items": { "$ref": "#/$defs/pathBytes" } }
       }
     },
     "prediction": {

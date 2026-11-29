@@ -1,0 +1,13 @@
+{
+  "summary": "chown -R after COPY duplicates the data, but a step in between reads the owner the COPY gave: COPY --chown would change what it sees, so the advice is a review item with no rewrite",
+  "any": [
+    "copy-chown"
+  ],
+  "absent": [
+    "chown-before-run",
+    "base-swap-slim",
+    "multi-stage-split"
+  ],
+  "minSavingsBytes": 4000000,
+  "maxSavingsBytes": 0
+}

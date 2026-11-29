@@ -9,10 +9,12 @@
 //
 // Sizes. `contentBytes` is the sum of the regular files' sizes over all layers
 // (what the layers hold uncompressed); `visibleBytes` what the final filesystem
-// shows; their difference is `wasteBytes`, bytes shipped but hidden by a later
-// layer. `compressedBytes` is the sum of the stored layer blobs when every
-// non-empty layer in the archive is compressed (what a registry transfers),
-// else null. All predictions are uncompressed bytes.
+// shows; `wasteBytes`, bytes shipped but hidden by a later layer; `markerBytes`,
+// data carried by whiteout, opaque, root and AUFS entries, which no file holds.
+// visibleBytes + wasteBytes + markerBytes = contentBytes, and markerBytes stays in
+// contentBytes (and so in the size gate). `compressedBytes` is the sum of the
+// stored layer blobs when every non-empty layer in the archive is compressed
+// (what a registry transfers), else null. All predictions are uncompressed bytes.
 //
 // Secrets. A history entry records the values of the build arguments in scope
 // (`RUN |1 TOKEN=… /bin/sh -c …`) and the expanded values of ENV, ARG and
@@ -260,6 +262,7 @@ export function buildReport(result, options = {}) {
       compressedBytes: compressedKnown ? l.blobLength : null,
       sizePrecision: l.sizePrecision,
       wastedHere: wastedHere.get(l.index) ?? 0,
+      markerBytes: l.markerBytes ?? 0,
       entryCount: l.entryCount ?? l.fileEnd - l.fileStart,
       createdBy: h === null ? null : redactCreatedBy(h.createdBy),
       instruction: ins === null ? null : ins.index,
@@ -280,6 +283,7 @@ export function buildReport(result, options = {}) {
     compressedEstimateBytes: null,
     visibleBytes: fs.visibleBytes,
     wasteBytes,
+    markerBytes: sum(index.layers.map((l) => l.markerBytes ?? 0)),
     boundaryKnown: k !== null,
     base: k === null ? null : bucket(index, index.layers.slice(0, k)),
     user: k === null ? null : bucket(index, index.layers.slice(k)),

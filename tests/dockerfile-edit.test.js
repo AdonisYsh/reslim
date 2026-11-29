@@ -43,6 +43,22 @@ test('dockerfile-edit: RUNs that cannot be edited mechanically are refused', () 
   }
 });
 
+test('dockerfile-edit: a RUN with an empty command (EMPTY_COMMAND) is never edited, the other RUNs still are', () => {
+  for (const text of ['FROM a\nRUN apt-get update && ; apt-get install -y curl\nRUN echo ok\n', 'FROM a\nRUN echo hi &&\nRUN echo ok\n',
+    'FROM a\nRUN ; echo hi\nRUN echo ok\n', 'FROM a\nRUN echo a ; ; echo b\nRUN echo ok\n']) {
+    const m = D(text);
+    assert.ok(m.issues.some((x) => x.code === 'EMPTY_COMMAND' && x.line === 2), text);
+    const [broken, fine] = m.instructions.filter((i) => i.keyword === 'RUN');
+    assert.equal(editableRun(m, broken), false, text);
+    assert.equal(editableRun(m, fine), true, text);
+    for (const ops of [[{ op: 'append', ins: broken.index, command: 'true' }], [{ op: 'mount', ins: broken.index, value: 'type=cache,target=/root/.npm' }],
+      [{ op: 'sub', ins: broken.index, pattern: /echo/g, with: 'echo' }], [{ op: 'merge', from: broken.index, to: fine.index }]]) {
+      assert.match(rewriteOf(m, ops).error ?? '', /cannot be edited mechanically/, `${text} ${ops[0].op}`);
+    }
+    assert.equal(rewriteOf(m, [{ op: 'append', ins: fine.index, command: 'true' }]).rewrites[0].replacement, 'RUN echo ok \\\n && true', text);
+  }
+});
+
 test('dockerfile-edit: sub must change something and may be checked against the re-parsed RUN', () => {
   const m = D('FROM python\nRUN pip install -r requirements.txt\n');
   const sub = { op: 'sub', ins: 1, pattern: /(pip install)/g, with: '$1 --no-cache-dir' };

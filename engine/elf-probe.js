@@ -214,8 +214,19 @@ export function createElfProbe(limits) {
       }
     }
     info.namesKnown = strings !== null;
+    // Sections that point at the same string share one decoded name, so a table of many
+    // entries naming one long string holds that string once.
+    const decoded = new Map();
+    const nameAt = (at) => {
+      let name = decoded.get(at);
+      if (name === undefined) {
+        name = cString(strings, at);
+        decoded.set(at, name);
+      }
+      return name;
+    };
     info.sections = raw.map((s) => ({
-      name: strings ? cString(strings, s.name) : null,
+      name: strings ? nameAt(s.name) : null,
       type: s.type,
       flags: s.flags,
       offset: s.offset,

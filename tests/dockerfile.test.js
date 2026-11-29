@@ -1,7 +1,7 @@
 // dockerfile: Dockerfile text → DockerfileModel.
 
 import { test, assert } from './runner.js';
-import { readText } from './env.js';
+import { isNode, readText } from './env.js';
 import { parseDockerfile } from '../engine/dockerfile.js';
 
 const issueCodes = (model) => model.issues.map((i) => `${i.line}:${i.code}`);
@@ -717,7 +717,7 @@ test('dockerfile split: operators, quotes, substitutions and pipelines', () => {
     ['[[ -f a && -f b ]] && echo both', [[null, null, '[[ -f a && -f b ]]'], ['&&', 'echo', 'echo both']]],
     ['! grep -q x f || echo missing', [[null, null, '! grep -q x f'], ['||', 'echo', 'echo missing']]],
     ['"/opt/my app/bin/run" --x ; \'/bin/true\'', [[null, '/opt/my app/bin/run', '"/opt/my app/bin/run" --x'], [';', '/bin/true', "'/bin/true'"]]],
-    ['set -ex; ; echo a;', [[null, 'set', 'set -ex'], [';', 'echo', 'echo a']]],
+    ['set -ex; echo a;', [[null, 'set', 'set -ex'], [';', 'echo', 'echo a']]],
     ['echo ok # trailing && comment', [[null, 'echo', 'echo ok']]],
     ['echo a#b && echo c', [[null, 'echo', 'echo a#b'], ['&&', 'echo', 'echo c']]],
     ['echo {a,b} && echo x{', [[null, 'echo', 'echo {a,b}'], ['&&', 'echo', 'echo x{']]],
@@ -730,6 +730,34 @@ test('dockerfile split: operators, quotes, substitutions and pipelines', () => {
     assert.deepEqual(issues, [], args);
     run.commands.forEach((c, i) => assert.equal(c.index, i));
   }
+});
+
+test('dockerfile split: an operator with no command on one side is an EMPTY_COMMAND error, and the next command follows the last operator', async () => {
+  const cases = [
+    ['apt-get update && ; apt-get install -y curl', [[null, 'apt-get', 'apt-get update'], [';', 'apt-get', 'apt-get install -y curl']]],
+    ['set -ex; ; echo a;', [[null, 'set', 'set -ex'], [';', 'echo', 'echo a']]],
+    ['; echo a', [[null, 'echo', 'echo a']]],
+    ['echo a || && echo b', [[null, 'echo', 'echo a'], ['&&', 'echo', 'echo b']]],
+    ['echo a &&', [[null, 'echo', 'echo a']]],
+    ['echo a || # nothing after it', [[null, 'echo', 'echo a']]],
+  ];
+  for (const [args, want] of cases) {
+    const { run, issues } = splitOf(args);
+    assert.deepEqual(cmds(run), want, args);
+    assert.deepEqual(issues, ['2:EMPTY_COMMAND'], args);
+  }
+  const model = parseDockerfile('FROM a\nRUN echo a && \\\n ; echo b\n');
+  assert.deepEqual(model.issues.map((i) => [i.code, i.severity, i.line, i.raw]), [['EMPTY_COMMAND', 'error', 2, 'RUN echo a && \\\n ; echo b']]);
+  // Valid shell is not: a ; at the end, a comment, blank lines of a heredoc script.
+  for (const args of ['echo a;', 'echo a; # done', 'echo a && echo b ;', '# only a comment']) assert.deepEqual(splitOf(args).issues, [], args);
+  assert.deepEqual(issueCodes(parseDockerfile('FROM a\nRUN <<EOF\necho a\n\n\necho b\nEOF\n')), []);
+  // Where a POSIX shell is at hand, it agrees on each.
+  if (!isNode || process.platform === 'win32') return;
+  const { spawnSync } = await import('node:child_process');
+  const sh = (script) => spawnSync('/bin/sh', ['-n', '-c', script], { stdio: 'ignore' }).status;
+  if (sh('true') !== 0) return;
+  for (const [args] of cases) assert.notEqual(sh(args), 0, `sh -n refuses ${args}`);
+  for (const args of ['echo a;', 'echo a; # done', 'echo a && echo b ;']) assert.equal(sh(args), 0, `sh -n takes ${args}`);
 });
 
 test('dockerfile split: continuation lines join before splitting', () => {

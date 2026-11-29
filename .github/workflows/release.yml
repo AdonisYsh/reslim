@@ -62,10 +62,16 @@ jobs:
             echo "Not tagging latest: $highest is the highest release, not $GITHUB_REF_NAME"
           fi
           printf '%s' "$GITHUB_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          # Reproducible: every file time in the image's layers is clamped to the time of the tagged commit
+          # (rewrite-timestamp), so the same commit builds the same layers whenever it is built. --tag names
+          # the image output, which replaces --push.
+          source_date_epoch="$(git log -1 --format=%ct "$GITHUB_SHA")"
+          [[ "$source_date_epoch" =~ ^[0-9]+$ ]] || { echo "::error::no commit time for $GITHUB_SHA"; exit 1; }
           docker buildx create --use
           docker buildx build --platform linux/amd64,linux/arm64 --provenance mode=max --sbom true \
+            --build-arg "SOURCE_DATE_EPOCH=$source_date_epoch" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" --label "org.opencontainers.image.version=${GITHUB_REF_NAME#v}" \
-            "${tags[@]}" --metadata-file metadata.json --push .
+            "${tags[@]}" --output type=image,push=true,rewrite-timestamp=true --metadata-file metadata.json .
           echo "image=$image" >> "$GITHUB_OUTPUT"
           echo "digest=$(node -p 'require("./metadata.json")["containerimage.digest"]')" >> "$GITHUB_OUTPUT"
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2

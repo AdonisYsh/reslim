@@ -30,9 +30,9 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest]
-        # 22.22.0 is the oldest Node reslim runs on (bin/reslim.mjs); 22 and 24
-        # resolve to the newest release of each line.
-        node: ['22.22.0', 22, 24]
+        # One leg per range of "engines" in package.json (^22.22 || ^24.13 || >=25.3): the floor of
+        # each (22.22.0, 24.13.0) and the newest release of each line (22, 24, 25).
+        node: ['22.22.0', 22, '24.13.0', 24, 25]
         include:
           - os: macos-latest
             node: 24
@@ -71,7 +71,9 @@ jobs:
     # The action on the tool's own image, as a user would run it. The image must
     # pass the tool's own strictest check: no safe saving left unused.
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # The action's own timeout is 900 s (action.yml); the job has to outlast it, and the image
+    # build before it, so that reslim reports instead of the job being killed first.
+    timeout-minutes: 30
     # This job runs the pull request's own code, so its token only reads. The report comment is
     # posted by pr-report.yml, which never runs that code and treats what is uploaded here as data.
     permissions:

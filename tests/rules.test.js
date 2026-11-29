@@ -447,6 +447,31 @@ const useradd = (b) => b.dir('etc/').file('etc/passwd', PASSWD).file('etc/group'
 const copied = (b) => b.dir('app/').file('app/big.bin', BIG);
 const chowned = (uid, gid) => (b) => b.dir('app/', { uid, gid }).file('app/big.bin', BIG, { uid, gid });
 
+test('rules: after a clone only a directory named exactly .git (.svn, .hg, .bzr) is removed', async () => {
+  const OBJECT = 'G'.repeat(200_000);
+  const clone = async (run, files) => {
+    const built = await imaged(`FROM debian:12\nRUN ${run}\n`, [[`RUN /bin/sh -c ${run}`, (b) => {
+      for (const [path, text] of files) b.file(path, text);
+    }]]);
+    return { built, recs: built.of('dockerignore-git') };
+  };
+  // A repository cloned into a directory whose own name ends in .git: that directory is the project.
+  const named = await clone('git clone https://example.com/r.git /srv/repo.git', [
+    ['srv/repo.git/.git/HEAD', 'ref: refs/heads/main\n'], ['srv/repo.git/.git/objects/pack/p.pack', OBJECT], ['srv/repo.git/main.go', 'package main\n'],
+    ['opt/x.git/file', OBJECT]]);
+  assert.equal(named.recs.length, 1);
+  assert.deepEqual(named.built.ops.get(named.recs[0].id), [{ op: 'append', ins: 1, command: 'rm -rf /srv/repo.git/.git' }]);
+  assert.equal(named.recs[0].rewrites[0].replacement, 'RUN git clone https://example.com/r.git /srv/repo.git \\\n && rm -rf /srv/repo.git/.git');
+  // A directory only named like one (x.git, .gitx) holds no metadata: nothing to report, nothing removed.
+  const none = await clone('git clone https://example.com/r.git /opt/x.git', [['opt/x.git/file', OBJECT], ['opt/x.git/.gitx/y', OBJECT]]);
+  assert.deepEqual(none.recs, []);
+  // A RUN the shell refuses (an empty command) is reported, with no edit: --fix would be refused.
+  const broken = await clone('git clone https://example.com/r.git /srv/app && ; true', [['srv/app/.git/objects/pack/p.pack', OBJECT]]);
+  assert.equal(broken.recs.length, 1);
+  assert.equal(broken.recs[0].rewrite, null);
+  assert.ok(!broken.built.ops.has(broken.recs[0].id));
+});
+
 test('rules: COPY --chown keeps a name only where the COPY can look it up as the chown did', async () => {
   // The user is created after the COPY: at the COPY the name is not in /etc/passwd yet.
   const late = await imaged('FROM debian:12\nCOPY big.bin /app/big.bin\nRUN useradd -m app\nRUN chown -R app:app /app\n', [
@@ -465,10 +490,12 @@ test('rules: COPY --chown keeps a name only where the COPY can look it up as the
   assert.equal(s.level, 'safe');
   assert.equal(s.rewrites[0].replacement, 'COPY --chown=app:app big.bin /app/big.bin\nRUN chown app:app /app');
 
-  // A numeric owner is not looked up.
+  // A numeric owner is not looked up: what withholds the rewrite is only the step between.
   const numeric = await imaged('FROM debian:12\nCOPY big.bin /app/big.bin\nRUN useradd -m app\nRUN chown -R 1000:1000 /app\n', [
     ['COPY big.bin /app/big.bin', copied], ['RUN /bin/sh -c useradd -m app', useradd], ['RUN /bin/sh -c chown -R 1000:1000 /app', chowned(1000, 1000)]]);
-  assert.equal(numeric.of('copy-chown')[0].level, 'safe');
+  const [n] = numeric.of('copy-chown');
+  assert.equal(n.level, 'review');
+  assert.ok(n.evidence.some((e) => /No automatic rewrite: line 3 between the COPY and the chown on line 4 would see the files with another owner/.test(e)), n.evidence.join(' / '));
 
   // `chown app` leaves the group; `COPY --chown=app` would set it too.
   const bare = await imaged('FROM debian:12\nRUN useradd -m app\nCOPY big.bin /app/big.bin\nRUN chown -R app /app\n', [
@@ -476,6 +503,96 @@ test('rules: COPY --chown keeps a name only where the COPY can look it up as the
   const [g] = bare.of('copy-chown');
   assert.equal(g.rewrite, null);
   assert.ok(g.evidence.some((e) => /the chown names no group/.test(e)), g.evidence.join(' / '));
+});
+
+test('rules: COPY --chown is a rewrite only when the chown directly follows the COPY', async () => {
+  // A step between reads the owner the COPY gave: git refuses a repository owned by another
+  // user ("dubious ownership"); with COPY --chown it would see app instead of root.
+  const git = await imaged('FROM debian:12\nRUN useradd -m app\nCOPY big.bin /app/big.bin\nRUN git -C /app rev-parse HEAD > /etc/rev\nRUN chown -R app:app /app\n', [
+    ['RUN /bin/sh -c useradd -m app', useradd], ['COPY big.bin /app/big.bin', copied],
+    ['RUN /bin/sh -c git -C /app rev-parse HEAD > /etc/rev', (b) => b.file('etc/rev', 'abc\n')],
+    ['RUN /bin/sh -c chown -R app:app /app', chowned(1000, 1000)]]);
+  const [r] = git.of('copy-chown');
+  assert.ok(r, 'the double copy is still reported');
+  assert.equal(r.level, 'review');
+  assert.equal(r.autoFix, false);
+  assert.equal(r.rewrite, null);
+  assert.ok(!git.ops.has(r.id), 'no edit --fix could apply');
+  assert.match(r.breakage, /dubious ownership/);
+  assert.ok(r.evidence.some((e) => /No automatic rewrite: line 4 between the COPY and the chown on line 5 would see the files with another owner/.test(e)), r.evidence.join(' / '));
+  assert.equal(git.report.headline.safeBytes, 0);
+
+  // Instructions that run nothing and write nothing (ENV, LABEL, …) do not separate them.
+  const env = await imaged('FROM debian:12\nRUN useradd -m app\nCOPY big.bin /app/big.bin\nENV GIT_DIR=/app/.git\nLABEL a=b\nRUN chown -R app:app /app\n', [
+    ['RUN /bin/sh -c useradd -m app', useradd], ['COPY big.bin /app/big.bin', copied], ['ENV GIT_DIR=/app/.git', null], ['LABEL a=b', null],
+    ['RUN /bin/sh -c chown -R app:app /app', chowned(1000, 1000)]]);
+  const [e] = env.of('copy-chown');
+  assert.equal(e.level, 'safe');
+  assert.equal(e.breakage, null);
+  assert.equal(e.rewrites[0].replacement, 'COPY --chown=app:app big.bin /app/big.bin\nENV GIT_DIR=/app/.git\nLABEL a=b\nRUN chown app:app /app');
+
+  // An owner the chown takes from an ENV between is not moved to the COPY.
+  const named = await imaged('FROM debian:12\nRUN useradd -m app\nCOPY big.bin /app/big.bin\nENV OWNER=app:app\nRUN chown -R $OWNER /app\n', [
+    ['RUN /bin/sh -c useradd -m app', useradd], ['COPY big.bin /app/big.bin', copied], ['ENV OWNER=app:app', null],
+    ['RUN /bin/sh -c chown -R $OWNER /app', chowned(1000, 1000)]]);
+  assert.equal(named.of('copy-chown')[0].rewrite, null);
+
+  // A WORKDIR is a step: it creates its directory (here one that exists, so no layer) before the chown.
+  const wd = await imaged('FROM debian:12\nRUN useradd -m app\nCOPY big.bin /app/big.bin\nWORKDIR /app\nRUN chown -R app:app /app\n', [
+    ['RUN /bin/sh -c useradd -m app', useradd], ['COPY big.bin /app/big.bin', copied], ['WORKDIR /app', null],
+    ['RUN /bin/sh -c chown -R app:app /app', chowned(1000, 1000)]]);
+  const [w] = wd.of('copy-chown');
+  assert.equal(w.level, 'review');
+  assert.equal(w.rewrite, null);
+  assert.ok(w.evidence.some((x) => /No automatic rewrite: line 4 between the COPY and the chown on line 5/.test(x)), w.evidence.join(' / '));
+
+  // Two COPYs the chown re-owns, then the chown: both get the flag.
+  const both = await imaged('FROM debian:12\nRUN useradd -m app\nCOPY big.bin /app/big.bin\nCOPY more.bin /app/more.bin\nRUN chown -R app:app /app\n', [
+    ['RUN /bin/sh -c useradd -m app', useradd], ['COPY big.bin /app/big.bin', copied],
+    ['COPY more.bin /app/more.bin', (b) => b.file('app/more.bin', BIG)],
+    ['RUN /bin/sh -c chown -R app:app /app', (b) => chowned(1000, 1000)(b).file('app/more.bin', BIG, { uid: 1000, gid: 1000 })]]);
+  const [t] = both.of('copy-chown');
+  assert.equal(t.level, 'safe');
+  assert.equal(t.rewrites[0].replacement, 'COPY --chown=app:app big.bin /app/big.bin\nCOPY --chown=app:app more.bin /app/more.bin\nRUN chown app:app /app');
+
+  // COPY --from directly before the chown stays a rewrite.
+  const from = await imaged('FROM debian:12\nRUN useradd -m app\nCOPY --from=builder:1 /out/big.bin /app/big.bin\nRUN chown -R app:app /app\n', [
+    ['RUN /bin/sh -c useradd -m app', useradd], ['COPY /out/big.bin /app/big.bin', copied], ['RUN /bin/sh -c chown -R app:app /app', chowned(1000, 1000)]]);
+  const [f] = from.of('copy-chown');
+  assert.equal(f.level, 'safe');
+  assert.equal(f.breakage, null);
+  assert.equal(f.rewrites[0].replacement, 'COPY --chown=app:app --from=builder:1 /out/big.bin /app/big.bin\nRUN chown app:app /app');
+});
+
+test('rules: reorder-instructions names each manifest by its path in the build context', async () => {
+  const svc = (b) => b.dir('app/').dir('app/svc/').file('app/svc/requirements.txt', 'flask\n').file('app/svc/app.py', 'print(1)\n');
+  const install = (b) => b.file('usr/local/lib/python3.12/site-packages/flask/__init__.py', 'f');
+  const reorder = async (dockerfile, run, copy = svc) => {
+    const lines = dockerfile.split('\n');
+    const steps = [['WORKDIR /app', (b) => b.dir('app/')], [lines[2], copy], [`RUN /bin/sh -c ${run}`, install]];
+    return (await imaged(`${dockerfile}\n`, steps)).of('reorder-instructions')[0];
+  };
+  // The install runs in /app/svc: the manifest is svc/requirements.txt, and it goes to /app/svc/.
+  const cd = await reorder('FROM python:3.12\nWORKDIR /app\nCOPY . /app/\nRUN cd /app/svc && pip install -r requirements.txt',
+    'cd /app/svc && pip install -r requirements.txt');
+  assert.equal(cd.rewrite.replacement, 'COPY svc/requirements.txt /app/svc/\nRUN cd /app/svc && pip install -r requirements.txt\nCOPY . /app/');
+  // A relative cd from the WORKDIR, and a relative destination.
+  const rel = await reorder('FROM python:3.12\nWORKDIR /app\nCOPY . .\nRUN cd svc && pip install -r requirements.txt', 'cd svc && pip install -r requirements.txt');
+  assert.equal(rel.rewrite.replacement, 'COPY svc/requirements.txt ./svc/\nRUN cd svc && pip install -r requirements.txt\nCOPY . .');
+  // The install reads /app/requirements.txt, which the context does not have (only svc/requirements.txt): no rewrite.
+  const root = await reorder('FROM python:3.12\nWORKDIR /app\nCOPY . /app/\nRUN pip install -r requirements.txt', 'pip install -r requirements.txt');
+  assert.ok(root, 'still reported');
+  assert.equal(root.rewrite, null);
+  assert.ok(root.evidence.some((e) => /No automatic rewrite: line 3 brought in no requirements\.txt from the build context/.test(e)), root.evidence.join(' / '));
+  // A cd whose failure is ignored leaves the directory unknown.
+  const maybe = await reorder('FROM python:3.12\nWORKDIR /app\nCOPY . /app/\nRUN cd /app/svc || true; pip install -r requirements.txt',
+    'cd /app/svc || true; pip install -r requirements.txt');
+  assert.equal(maybe.rewrite, null);
+  assert.ok(maybe.evidence.some((e) => /the directory the install on line 4 runs in is not known/.test(e)), maybe.evidence.join(' / '));
+  // Outside the COPY's destination.
+  const out = await reorder('FROM python:3.12\nWORKDIR /app\nCOPY . /app/\nRUN cd /srv && pip install -r requirements.txt', 'cd /srv && pip install -r requirements.txt');
+  assert.equal(out.rewrite, null);
+  assert.ok(out.evidence.some((e) => /reads \/srv\/requirements\.txt, which is not under the COPY's destination \/app/.test(e)), out.evidence.join(' / '));
 });
 
 test('rules: --no-cache-dir is the pip fix only when every pip of the RUN is an install it reaches', async () => {

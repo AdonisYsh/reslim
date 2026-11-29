@@ -4,9 +4,13 @@ Measures a container image layer by layer, says which bytes do not need to be
 there, and writes the Dockerfile change that removes them. Built for CI:
 offline, no dependencies, one command or one GitHub Action step.
 
-**Status:** no release has been published yet. Until the first release (this
-note will then go), pin a commit of the default branch, and build the container
-image yourself with `docker build .`: it is not on ghcr.io yet.
+**Status:** no release has been published yet. Everything below about the
+container image `ghcr.io/adonisysh/reslim` and about
+`uses: AdonisYsh/reslim@<commit SHA of a release>` applies from the first
+release (this note will then go). Until then, pin a commit of the default branch
+and build the container image yourself with `docker build .`.
+reslim is distributed as the GitHub Action and the container image; it is not
+published on npm (`package.json` is `"private": true`).
 
 ```
 $ reslim fixtures/real/run.tar -f fixtures/real/run.Dockerfile
@@ -55,7 +59,7 @@ Every recommendation has one of three levels:
 - **structural**: a redesign to test yourself (a build stage, a slim or JRE
   base, distroless), with the measured size of what it would leave out.
 
-What it looks for (`reslim --list-rules`): files created in one layer and
+What it looks for (the rules, listed below; `reslim --list-rules`): files created in one layer and
 deleted or rewritten in a later one; apt, apk, dnf/yum/zypper indexes and
 caches; pip, uv, poetry, npm, yarn, pnpm, Go, Cargo, Maven, Gradle, Composer
 and ccache caches; a recursive `chown`/`chmod` that stores files twice; `.git`
@@ -63,6 +67,37 @@ in the image; archives left beside what was unpacked from them; recommended
 packages nothing asked for; documentation; unstripped binaries; development
 dependencies (npm, yarn, pnpm, and the dev group of uv, Poetry and PDM);
 Python bytecode; compilers and a JDK in a run-time image.
+
+## Rules
+
+`reslim --list-rules` prints these ids, in the order the rules run; `--ignore`
+takes them. The level is the most a rule's recommendation reaches: a safe one
+falls back to review when the exact rewrite cannot be verified, with the reason
+in its evidence.
+
+| Rule | Level | What it reports |
+| --- | --- | --- |
+| `merge-create-delete` | safe | Files a step creates and a later step deletes or rewrites: merge the steps into one `RUN`. |
+| `clean-apt-same-run` | safe, else review | apt lists and caches (and apt's own logs) left by a `RUN`: clean them in the same `RUN`. |
+| `clean-apk-cache` | safe, else review | The apk index and cache left by a `RUN`. |
+| `clean-rpm-cache` | safe, else review | dnf, yum and zypper metadata and caches left by a `RUN`. |
+| `pip-no-cache-dir` | safe | pip's download cache kept in the layer: add `--no-cache-dir`. |
+| `cache-mount` | safe, else review | Build caches of uv, poetry, npm, yarn, pnpm, Go, Cargo, Maven, Gradle, Composer and ccache stored in a layer: a cache mount, or removal in the same `RUN`. Review when the image's own CMD or ENTRYPOINT runs the tool that owns the cache. |
+| `copy-chown` | safe, else review | A recursive `chown` or `chmod` that stores a copied tree twice: use `COPY --chown` or `--chmod`. Safe only when the `chown` follows the `COPY` directly (inert `ENV`, `LABEL`, `ARG`, `EXPOSE`, `STOPSIGNAL`, `HEALTHCHECK`, `CMD`, `ENTRYPOINT`, `SHELL`, `MAINTAINER` and `ONBUILD` may sit between); otherwise review. |
+| `chown-before-run` | safe | A recursive `chown` right after the step that created the files: merge it into that `RUN`. |
+| `dockerignore-git` | review | Repository metadata (`.git`) in the image: delete it after a clone in the same `RUN`, or keep it out of the build context with `.dockerignore`. |
+| `no-install-recommends` | review | Packages apt installed only as recommendations: add `--no-install-recommends`. |
+| `remove-docs` | review | Documentation, man pages and translations a `RUN` installs. |
+| `remove-archive` | review | Archives left beside what was unpacked from them: delete the archive in the same `RUN`. |
+| `strip-binaries` | review | Unstripped binaries a step builds or installs. |
+| `remove-dev-deps` | review | Development dependencies: npm, yarn and pnpm, and the dev group of uv, Poetry and PDM. |
+| `remove-pycache` | review | Compiled Python bytecode a `RUN` writes. |
+| `multi-stage-split` | structural | Build tools and the build in the final stage: build in one stage and copy only the result into a clean final stage. |
+| `remove-compilers` | structural | A compiler toolchain left in the image once the build is done. |
+| `base-swap-slim` | structural | Consider the slim variant of the base image. |
+| `base-swap-jre` | structural | The image ships a JDK: run on a JRE, or a jlink runtime, in the final stage. |
+| `base-swap-distroless` | structural | The image runs one compiled or static binary: consider a distroless final stage (not offered for interpreters such as node, python or java). |
+| `reorder-instructions` | structural | Copy the dependency manifest before the source so the install stays cached. Saves build time, not image bytes. |
 
 ## Use
 
@@ -77,18 +112,50 @@ reslim ./myapp.tar -f Dockerfile                  # a `docker save` archive
 The image is an image reference (saved through docker or podman), the path of
 a `docker save` archive, or `-` for stdin. A name that could be either is an
 image reference; write a file as a path (`./name`, `dir/image.tar`).
-`reslim --help` lists every option: output formats (text, Markdown, JSON,
-SARIF, GitHub annotations), checks (`--max-size`, `--max-compressed-size`,
-`--max-savings`, `--baseline` with `--max-growth`) and `--ignore`.
+### Options
 
-Exit codes: 0 all checks passed, 1 a check failed, 2 usage or input error, 3
-the analysis itself failed (an internal error, the `--timeout` of 900 seconds,
-out of memory), 130 or 143 when interrupted (SIGINT, SIGTERM). Only 1 means
-the image is over a limit.
+Every option of `reslim --help`:
+
+| Option | Meaning |
+| --- | --- |
+| `-f`, `--dockerfile <file>` | The Dockerfile that built the image (default: `./Dockerfile` when present). Needed for line-level findings and fixes; without it findings are listed per layer. |
+| `--context <dir>` | The build context, where `.dockerignore` fixes go (default: the Dockerfile's directory). |
+| `--base <ref\|file>` | The base image: a reference, or a file holding its `docker image inspect` output (default: the Dockerfile's `FROM`, when that image is present locally). |
+| `--pull-base` | Pull the base image if it is not present locally (public registries only; see below). |
+| `--engine <name>` | `docker`, `podman` or `nerdctl` (default: whichever is installed). |
+| `--format <fmt>` | What goes to stdout: `text` (default), `markdown`, `json`, `sarif` or `github` (workflow annotations). |
+| `--json <file>` | Also write the JSON report ([docs/json.md](docs/json.md)). |
+| `--markdown <file>` | Also write the Markdown report; appended to when the file is `$GITHUB_STEP_SUMMARY`. |
+| `--sarif <file>` | Also write SARIF 2.1.0 for code scanning. |
+| `-v`, `--verbose` | Include empty layers, every line's contents and the largest files. |
+| `--no-color` | Plain text. |
+| `--max-size <size>` | Exit 1 when the image's uncompressed size exceeds this (`500MB`). |
+| `--max-compressed-size <size>` | The same for the compressed layers (gzip'd here when the archive stores them uncompressed). |
+| `--max-savings <size>` | Exit 1 when safe savings left unused exceed this (`0`: none allowed). |
+| `--baseline <report.json>` | An earlier JSON report to compare the size against. |
+| `--max-growth <size\|N%>` | Exit 1 when the image grew more than this against the baseline (needs `--baseline`). |
+| `--fix` | Write the safe rewrites into the Dockerfile (and `.dockerignore` lines where a rewrite needs them). |
+| `--fix-level <level>` | `safe` (default) or `review`: also apply the rewrites that carry a trade-off. |
+| `--fix-output <file>` | Write the fixed Dockerfile there instead of in place (a copy of the Dockerfile when nothing applies). |
+| `--ignore <rules>` | Comma-separated rule ids to leave out, as `--list-rules` prints them. Given once. |
+| `--timeout <seconds>` | Give up after this long (default 900; 0 means no limit). |
+| `--no-hash` | Skip the content-hash pass: copies made by chown or chmod stay unproven. |
+| `--list-rules` | Print the rule ids `--ignore` takes. |
+| `--version`, `-h`, `--help` | Version; usage. |
+
+Sizes are decimal (`MB` is 1,000,000 bytes), as `docker images` prints them;
+`KiB`, `MiB` and `GiB` are accepted.
+
+Exit codes: 0 all checks passed, 1 a check failed, 2 usage or input error
+(including a `TMPDIR` that cannot be used), 3 the analysis itself failed (an
+internal error, the `--timeout` of 900 seconds, out of memory), 130 or 143 when
+interrupted (SIGINT, SIGTERM). Only 1 means the image is over a limit. A run
+that stops with an error names its code on stderr (`reslim: NOT_A_TAR: …`);
+[docs/codes.md](docs/codes.md) lists the error and warning codes.
 
 Needs Node 22.22, 24.13, 25.3 or newer. Nothing to install: clone the repository and run
 `bin/reslim.mjs`, or use the container image `ghcr.io/adonisysh/reslim`, tagged
-`X.Y.Z` and `latest`. It is published from a `vX.Y.Z` git tag by
+`X.Y.Z` and `latest` (from the first release). It is published from a `vX.Y.Z` git tag by
 `.github/workflows/release.yml`, after CI passes on that commit, with a
 provenance attestation and an SBOM. Pin the action to the commit SHA of a
 release (see the repository's Releases).
@@ -240,7 +307,8 @@ action input).
   are also passed to the analysis process, which sees nothing else).
   Temporary files go where Node puts them (`TMPDIR` on Linux and macOS). An
   input on another filesystem than `TMPDIR` is copied there, so `TMPDIR` needs
-  room for a copy of the image. The action reads its `INPUT_*` values and `GITHUB_OUTPUT`, `GITHUB_STEP_SUMMARY`,
+  room for a copy of the image. A `TMPDIR` that cannot be used (missing, not
+  writable) ends the run with exit 2, not 3. The action reads its `INPUT_*` values and `GITHUB_OUTPUT`, `GITHUB_STEP_SUMMARY`,
   `GITHUB_REPOSITORY`, `GITHUB_EVENT_NAME`, `GITHUB_EVENT_PATH`,
   `GITHUB_API_URL` and `RUNNER_TEMP`, which the runner sets.
 - **Container engine**: only needed when the image is a reference, not an
@@ -268,10 +336,27 @@ action input).
   output of `docker image inspect` up to 16 MiB, a baseline report up to
   256 MiB. File names in an archive are capped at 4096 characters. A gzip'd
   archive may unpack to 1 GiB plus 100 times its size
-  ([SECURITY.md](SECURITY.md)). A `.dockerignore` that is a directory or
-  another non-regular file stops the run with exit 2.
+  ([SECURITY.md](SECURITY.md)). With `--fix` or `--fix-output`, a
+  `.dockerignore` that is a symbolic link, a directory or another non-regular
+  file stops the run with exit 2, whether or not a fix would touch it; without
+  them `.dockerignore` is not read.
+- **Memory**: the analysis keeps one record per tar entry, so memory grows with
+  the number of files in the image, not with its size. Measured peak resident
+  memory: about 284 MB for 150,000 entries, 711 MB for 600,000 and 1.3 GB for
+  2,000,000. An image of more than 5,000,000 entries is refused
+  (`IMAGE_TOO_LARGE`): give the job enough memory before then, or the run ends
+  as an out-of-memory failure (exit 3).
 - **Time**: the run ends after `--timeout` seconds, 900 by default (0 means
-  no limit).
+  no limit). The limit, SIGINT and SIGTERM hold from the start of the run, not
+  only during the analysis: they also stop the staging of the inputs (a copy
+  from another filesystem is cut between 4 MiB chunks) and the probes that
+  check what the system allows.
+- **Leftover temporary directories**: each run works in a new
+  `TMPDIR/reslim-XXXXXX` and removes it at the end, also after an internal
+  error. A run killed outright (SIGKILL) cannot; the next run removes what it
+  left: a `reslim-XXXXXX` directory of the same user whose `owner.json` (process
+  id, host, PID namespace) names a process that no longer exists, or whose time
+  limit ended more than 24 hours ago. Anything else in `TMPDIR` is left alone.
 - **Platforms**: tested on Linux and macOS; Windows is experimental: it runs in CI but is not supported.
 
 ## Security
@@ -299,6 +384,7 @@ JSON report shows what applied. See [SECURITY.md](SECURITY.md).
 
 ```sh
 node tests/node.js                  # unit tests: no install step, no network, no docker
+node tools/check-types.mjs          # the JSDoc typedefs still name the keys the code writes
 node tests/node.js --filter tar     # tests whose name contains "tar"
 node tools/corpus.mjs               # 101 real images (needs docker and the network)
 ```

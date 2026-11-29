@@ -38,7 +38,9 @@
  * @property {number} elfTableLimit       default 1 MiB    per ELF file: the most section-table bytes captured,
  *                                                         the size of the pre-table `.shstrtab` buffer, and the
  *                                                         most `.shstrtab` bytes captured after the table
- * @property {number} elfTotalLimit       default 64 MiB
+ * @property {number} elfTotalLimit       default 64 MiB   heap kept by ElfInfo sections across all files: 128 bytes
+ *                                                         per section, plus 64 bytes and its length per distinct
+ *                                                         section name; beyond → later ELF files `truncated`
  * @property {number} jsonBlobLimit       default 4 MiB    manifest/config/index JSON blobs
  * @property {number} maxEntries          default 5,000,000  file entries across all layers; beyond → IMAGE_TOO_LARGE
  * @property {number} maxLayers           default 1000     layers; beyond → IMAGE_TOO_LARGE
@@ -163,7 +165,11 @@
  * @property {'none'|'gzip'|'zstd'} compression   'zstd' only where a decompressor is registered
  * @property {number} tarBytes            uncompressed tar stream length. NOT equal to `docker history` SIZE, which
  *                                        is disk usage in 4 KiB blocks. history-json stores that SIZE here.
- * @property {number} contentBytes        Σ FileEntry.size for type 'file' in this layer
+ * @property {number} contentBytes        Σ h.size over the layer tar's regular-file entries: Σ FileEntry.size for
+ *                                        type 'file' in this layer, plus markerBytes
+ * @property {number} [markerBytes]       file data carried by entries that are no 'file' FileEntry (a whiteout,
+ *                                        opaque or root entry with a body, AUFS metadata); absent for
+ *                                        history-json layers
  * @property {number} [entryCount]        every entry of the layer tar, also those the index leaves out (the root
  *                                        directory, AUFS metadata); absent for history-json layers
  * @property {number} fileStart           files[fileStart, fileEnd) belong to this layer
@@ -671,6 +677,9 @@
  *                                                runs on an archive of uncompressed layers; else null
  * @property {number} visibleBytes
  * @property {number} wasteBytes                  all exact waste kinds
+ * @property {number} markerBytes                 Σ LayerInfo.markerBytes: data of whiteout, opaque, root and AUFS
+ *                                                entries, in contentBytes but in no file;
+ *                                                visibleBytes + wasteBytes + markerBytes = contentBytes
  * @property {boolean} boundaryKnown
  * @property {SizeBucket|null} base               null when the boundary is unknown
  * @property {SizeBucket|null} user
@@ -694,6 +703,7 @@
  * @property {number|null} compressedBytes
  * @property {'exact'|'approximate'} sizePrecision
  * @property {number} wastedHere                  bytes stored here that are hidden later
+ * @property {number} markerBytes                 LayerInfo.markerBytes (0 for history-json layers)
  * @property {number} entryCount
  * @property {string|null} createdBy              the history command, build-argument and credential values replaced by `***`
  * @property {number|null} instruction

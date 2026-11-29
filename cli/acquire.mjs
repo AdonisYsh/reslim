@@ -12,8 +12,8 @@
 
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { createReadStream, createWriteStream } from 'node:fs';
-import { mkdtemp, open, readFile, realpath, rename, rm, stat, statfs } from 'node:fs/promises';
+import { constants as fsConstants, createReadStream, createWriteStream } from 'node:fs';
+import { lstat, mkdtemp, open, readFile, realpath, rename, rm, stat, statfs } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { Transform } from 'node:stream';
@@ -562,6 +562,10 @@ export async function inspectBase(engine, ref, { pull = false, platform = null, 
       }
     }
   }
+  if (r.code === 0 && r.stdout.length >= ENGINE_OUTPUT_LIMIT) {
+    // The output was cut at the cap, so it is not JSON any more: say so, instead of letting the image look missing.
+    warning = `${engine} image inspect ${ref}: the output reached the limit of ${ENGINE_OUTPUT_LIMIT / MiB} MiB and was not used`;
+  }
   if (r.code !== 0 || r.stdout.length >= ENGINE_OUTPUT_LIMIT) {
     return warning === undefined ? null : { inspect: null, historyCount: null, warning, pullWarning };
   }
@@ -590,44 +594,75 @@ export async function gzipSize(path, start, length) {
  * the path as the user gave it, for the messages.
  */
 export async function readTextFile(path, what, limit, shown = path) {
+  // "Dockerfile" given for the Dockerfile reads "Dockerfile: …", not "Dockerfile Dockerfile: …".
+  const label = shown === what ? what : `${what} ${shown}`;
   let info;
   try {
     info = await stat(path);
   } catch (e) {
-    throw new InputError(`${what} ${shown}: ${e.code === 'ENOENT' ? 'no such file' : e.message}`);
+    throw new InputError(`${label}: ${e.code === 'ENOENT' ? 'no such file' : e.message}`);
   }
-  if (!info.isFile()) throw new InputError(`${what} ${shown}: not a regular file`);
-  if (info.size > limit) throw new InputError(`${what} ${shown}: ${info.size} bytes, over the limit of ${limit}`);
+  if (!info.isFile()) throw new InputError(`${label}: not a regular file`);
+  if (info.size > limit) throw new InputError(`${label}: ${info.size} bytes, over the limit of ${limit}`);
   try {
     return await readFile(path, 'utf8');
   } catch (e) {
-    throw new InputError(`${what} ${shown}: ${e.message}`);
+    throw new InputError(`${label}: ${e.message}`);
   }
 }
 
 /**
  * Replaces a file's content in one step: the text goes to a new file beside
  * the target, is flushed, and is renamed over it, so a crash leaves either the
- * old file or the new one. A symbolic link is followed and stays a link; the
- * file's mode is kept. Where the directory does not allow a new file (a
- * single bind-mounted file), the target is written in place.
+ * old file or the new one. The file's mode is kept. Where the directory does
+ * not allow a new file (a single bind-mounted file), the target is written in
+ * place.
+ *
+ * `follow` (the default): a symbolic link at `target` is followed and stays a
+ * link. `follow: false` is for a path already resolved to where the file really
+ * is (cli/plan.mjs guardWrite, which also checked it is in the working
+ * directory): a symbolic link there now was put there since, and is refused.
+ *
+ * Either way the file written is the resolved path, and right before the
+ * rename its directory must still resolve to itself (no directory on the way
+ * became a link since) and the file must not be a link. `rename` never follows
+ * a link at its destination: one planted after that check is replaced, not
+ * written through. What stays open is a directory on the way swapped for a
+ * link between that check and the rename: Node has no rename relative to an
+ * open directory (renameat), and it takes a concurrent writer inside the
+ * working directory, timed to a few system calls, which could as well rewrite
+ * the file itself. Accepted for that reason.
  */
-export async function writeFileAtomic(target, text) {
-  let real = target;
-  let mode = 0o644;
-  try {
-    real = await realpath(target);
-    mode = (await stat(real)).mode & 0o7777;
-  } catch (e) {
+export async function writeFileAtomic(target, text, { follow = true } = {}) {
+  const real = !follow ? target : await realpath(target).catch(async (e) => {
     if (e.code !== 'ENOENT') throw e;
-  }
-  const tmp = join(dirname(real), `.${basename(real)}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`);
+    // Not there yet (or a link that leads nowhere, refused below): the name in its real directory.
+    return join(await realpath(dirname(target)), basename(target));
+  });
+  const dir = dirname(real);
+  const refuse = (why) => new Error(`refused to write ${real}: ${why}`);
+  const info = await lstat(real).catch((e) => {
+    if (e.code === 'ENOENT') return null;
+    throw e;
+  });
+  if (info?.isSymbolicLink()) throw refuse('it is a symbolic link');
+  const mode = info === null ? 0o644 : info.mode & 0o7777;
+  const unchanged = async () => {
+    if (await realpath(dir) !== dir) throw refuse('a directory on the way to it has become a symbolic link');
+    if (await lstat(real).then((x) => x.isSymbolicLink(), () => false)) throw refuse('it has become a symbolic link');
+  };
+  const tmp = join(dir, `.${basename(real)}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`);
   let fh;
   try {
     fh = await open(tmp, 'wx', mode);
   } catch (e) {
     if (!['EACCES', 'EPERM', 'EROFS'].includes(e.code)) throw e;
-    const direct = await open(real, 'w', mode);
+    await unchanged();
+    // O_NOFOLLOW is not there on Windows: there the check just made is the only one.
+    const direct = await open(real, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | (fsConstants.O_NOFOLLOW ?? 0), mode)
+      .catch((err) => {
+        throw err?.code === 'ELOOP' ? refuse('it has become a symbolic link') : err;
+      });
     try {
       await direct.writeFile(text);
       await direct.sync();
@@ -641,6 +676,7 @@ export async function writeFileAtomic(target, text) {
     await fh.sync();
     await fh.close();
     fh = null;
+    await unchanged();
     await rename(tmp, real);
   } catch (e) {
     if (fh) await fh.close().catch(() => {});

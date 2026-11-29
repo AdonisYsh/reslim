@@ -1,0 +1,407 @@
+// The supervisor's own time and space: a signal or --timeout ends a run while
+// its inputs are copied and the system probed as well as during the analysis,
+// and what a run puts in TMPDIR goes, even when the run is killed outright
+// (the next one sweeps it) or ends on an internal error.
+
+import { test, assert } from './runner.js';
+import { isNode } from './env.js';
+
+async function tempDir(parent) {
+  const { mkdtemp, realpath, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = await realpath(await mkdtemp(join(parent ?? tmpdir(), 'reslim-test-')));
+  return { dir, path: (...names) => join(dir, ...names), remove: () => rm(dir, { recursive: true, force: true }) };
+}
+
+/** What a sink of this process's stdout or stderr was given. */
+const sink = () => {
+  const s = { text: '', write: (text) => { s.text += text; } };
+  return s;
+};
+
+/** A run's own directories in `parent` (as makeSandbox names them). */
+async function sandboxesIn(parent) {
+  const { readdir } = await import('node:fs/promises');
+  return (await readdir(parent)).filter((n) => /^reslim-[A-Za-z0-9]{6}$/.test(n));
+}
+
+/**
+ * Two new directories on different filesystems, `from` (where a sparse input costs nothing: tmpfs first) and `to`; null
+ * when this system has no second filesystem to write to.
+ */
+async function twoFilesystems() {
+  const { stat } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const made = [];
+  for (const parent of [...new Set(['/dev/shm', '/var/tmp', tmpdir()])]) {
+    try {
+      const dir = await tempDir(parent);
+      made.push({ ...dir, dev: (await stat(dir.dir)).dev });
+    } catch {
+      // Not there, or not writable.
+    }
+  }
+  const to = made.find((d) => d.dev !== made[0]?.dev);
+  for (const d of made) if (d !== made[0] && d !== to) await d.remove();
+  if (to === undefined) {
+    await made[0]?.remove();
+    return null;
+  }
+  return { from: made[0], to };
+}
+
+/** A sparse file of `bytes` at `path`: read back, it is zeros, as many as that, and it takes no room where it is. */
+async function sparse(path, bytes) {
+  const { open } = await import('node:fs/promises');
+  const fh = await open(path, 'w');
+  await fh.truncate(bytes);
+  await fh.close();
+}
+
+/** Resolves once a run in `parent` has copied part of its image (its in/image has bytes); `ms` at most. */
+async function copying(parent, ms = 20_000) {
+  const { readdir, stat } = await import('node:fs/promises');
+  const { join } = await import('node:path');
+  const until = Date.now() + ms;
+  while (Date.now() < until) {
+    for (const name of await sandboxesIn(parent)) {
+      for (const box of await readdir(join(parent, name)).catch(() => [])) {
+        const size = await stat(join(parent, name, box, 'in', 'image')).then((s) => s.size, () => 0);
+        if (size > 0) return;
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, 2));
+  }
+  throw new Error('the copy did not start');
+}
+
+/** Runs `fn` with TMPDIR (and TEMP, TMP) set to `dir`. */
+async function withTmpdir(dir, fn) {
+  const kept = Object.fromEntries(['TMPDIR', 'TEMP', 'TMP'].map((k) => [k, process.env[k]]));
+  for (const k of Object.keys(kept)) process.env[k] = dir;
+  try {
+    return await fn();
+  } finally {
+    for (const [k, v] of Object.entries(kept)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+}
+
+test('supervise: copying an input from another filesystem stops between two chunks once the run is stopped', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const dirs = await twoFilesystems();
+  if (dirs === null) t.skip('no second filesystem to copy across (/dev/shm, /var/tmp and TMPDIR are one)');
+  const { from, to } = /** @type {NonNullable<typeof dirs>} */ (dirs);
+  const { readdir, stat } = await import('node:fs/promises');
+  const { makeSandbox, removeSandbox } = await import('../cli/supervise.mjs');
+  const { stage } = await import('../cli/plan.mjs');
+  try {
+    const image = from.path('image.tar');
+    await sparse(image, 4 * 2 ** 30);
+    const plan = { image: { kind: 'file', path: image, name: 'image.tar' }, dockerfile: null, baseFile: null, baseline: null, dockerignore: null,
+      options: { image } };
+    // Stopped before it starts: nothing is copied.
+    const before = await makeSandbox(to.dir);
+    const aborted = AbortSignal.abort();
+    await assert.rejects(stage(/** @type {any} */ (plan), before.box, { signal: aborted }), (e) => e?.name === 'AbortError');
+    assert.ok(!(await readdir(before.box)).includes('in'), 'no input was put');
+    await removeSandbox(before.base);
+    // Stopped once it is under way: it stops within a chunk, the copy not done.
+    const sandbox = await makeSandbox(to.dir);
+    const controller = new AbortController();
+    const staging = stage(/** @type {any} */ (plan), sandbox.box, { signal: controller.signal });
+    await copying(to.dir);
+    const stopped = Date.now();
+    controller.abort();
+    await assert.rejects(staging, (e) => e?.name === 'AbortError');
+    const ms = Date.now() - stopped;
+    assert.ok(ms < 1000, `it stopped ${ms} ms later`);
+    assert.ok((await stat(`${sandbox.box}/in/image`)).size < 4 * 2 ** 30, 'the copy was not finished');
+    await removeSandbox(sandbox.base);
+    assert.deepEqual(await sandboxesIn(to.dir), []);
+  } finally {
+    await from.remove();
+    await to.remove();
+  }
+}, { timeoutMs: 60_000 });
+
+test('supervise: SIGINT, SIGTERM and --timeout end a run while its input is still being copied, and nothing is left in TMPDIR', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const dirs = await twoFilesystems();
+  if (dirs === null) t.skip('no second filesystem to copy across (/dev/shm, /var/tmp and TMPDIR are one)');
+  const { from, to } = /** @type {NonNullable<typeof dirs>} */ (dirs);
+  const { UNWRAPPED, supervise } = await import('../cli/supervise.mjs');
+  try {
+    const image = from.path('image.tar');
+    // More than any disk here copies in the time this takes: the run is stopped while it copies.
+    await sparse(image, 8 * 2 ** 30);
+    const options = { wrapper: UNWRAPPED, links: { made: false } };
+    await withTmpdir(to.dir, async () => {
+      for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143]]) {
+        const stderr = sink();
+        const run = supervise([image, '--timeout', '600'], { stdout: sink(), stderr, ...options });
+        await copying(to.dir);
+        const sent = Date.now();
+        process.emit(/** @type {any} */ (signal));
+        assert.equal(await run, code, `${signal}: ${stderr.text}`);
+        const ms = Date.now() - sent;
+        assert.ok(ms < 1500, `${signal}: it ended ${ms} ms later`);
+        assert.deepEqual(await sandboxesIn(to.dir), [], signal);
+      }
+      const stderr = sink();
+      const begun = Date.now();
+      const code = await supervise([image, '--timeout', '0.5'], { stdout: sink(), stderr, ...options });
+      const ms = Date.now() - begun;
+      assert.equal(code, 3, stderr.text);
+      assert.match(stderr.text, /stopped after 0\.5 s without a result \(--timeout\)/);
+      assert.ok(ms < 2500, `it ended after ${ms} ms`);
+      assert.deepEqual(await sandboxesIn(to.dir), []);
+    });
+  } finally {
+    await from.remove();
+    await to.remove();
+  }
+}, { timeoutMs: 90_000 });
+
+test('supervise: a signal or --timeout while the system is still being probed ends the run, and the probes', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { writeFile } = await import('node:fs/promises');
+  const { UNWRAPPED, probeIsolation, probeLinks, supervise } = await import('../cli/supervise.mjs');
+  const box = await tempDir();
+  try {
+    await writeFile(box.path('image.tar'), 'x');
+    // A probe that never answers.
+    const stalled = /** @type {any} */ (new Promise(() => {}));
+    await withTmpdir(box.dir, async () => {
+      const stderr = sink();
+      const run = supervise([box.path('image.tar')], { stdout: sink(), stderr, wrapper: UNWRAPPED, links: stalled });
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      const sent = Date.now();
+      process.emit('SIGTERM');
+      assert.equal(await run, 143, stderr.text);
+      assert.ok(Date.now() - sent < 1000, `${Date.now() - sent} ms`);
+      const timed = sink();
+      const begun = Date.now();
+      assert.equal(await supervise([box.path('image.tar'), '--timeout', '0.3'], { stdout: sink(), stderr: timed, links: { made: false }, wrapper: stalled }), 3);
+      assert.match(timed.text, /stopped after 0\.3 s without a result/);
+      assert.ok(Date.now() - begun < 2000, `${Date.now() - begun} ms`);
+      assert.deepEqual(await sandboxesIn(box.dir), []);
+    });
+    // The probes themselves stop, their processes killed: they reject (what they saw then says nothing), and leave nothing.
+    const controller = new AbortController();
+    const probing = probeLinks({ parent: box.dir, options: () => ['-e', 'setInterval(() => {}, 1000)', '--'], ms: 60_000, signal: controller.signal });
+    setTimeout(() => controller.abort(), 100);
+    let begun = Date.now();
+    await assert.rejects(probing, (e) => e?.name === 'AbortError');
+    assert.ok(Date.now() - begun < 2000, `${Date.now() - begun} ms`);
+    await assert.rejects(probeLinks({ parent: box.dir, signal: AbortSignal.abort() }), (e) => e?.name === 'AbortError');
+    assert.deepEqual(await sandboxesIn(box.dir), []);
+    if (process.platform === 'linux') {
+      await writeFile(box.path('bwrap'), '#!/bin/sh\nexec sleep 60\n', { mode: 0o755 });
+      const stopping = new AbortController();
+      await withTmpdir(box.dir, async () => {
+        const wrapping = probeIsolation({ bwrap: [box.path('bwrap')], unshare: [], signal: stopping.signal });
+        setTimeout(() => stopping.abort(), 100);
+        begun = Date.now();
+        await assert.rejects(wrapping, (e) => e?.name === 'AbortError');
+        assert.ok(Date.now() - begun < 2000, `${Date.now() - begun} ms`);
+      });
+      assert.deepEqual(await sandboxesIn(box.dir), []);
+    }
+  } finally {
+    await box.remove();
+  }
+}, { timeoutMs: 60_000 });
+
+test('supervise: a TMPDIR where no directory can be made is exit 2 (the environment is the user\'s to fix), on one line', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { writeFile } = await import('node:fs/promises');
+  const { UNWRAPPED, supervise } = await import('../cli/supervise.mjs');
+  const box = await tempDir();
+  try {
+    await writeFile(box.path('image.tar'), 'x');
+    for (const tmp of [box.path('missing'), 'relative/missing', box.path('image.tar')]) {
+      const stderr = sink();
+      const code = await withTmpdir(tmp, () => supervise([box.path('image.tar')], { stdout: sink(), stderr, wrapper: UNWRAPPED, links: { made: false } }));
+      assert.equal(code, 2, `${tmp}: ${stderr.text}`);
+      assert.match(stderr.text, /^reslim: cannot create a temporary directory in .+; set TMPDIR to a writable directory\.\n$/);
+    }
+  } finally {
+    await box.remove();
+  }
+});
+
+test('sweep: only a directory of a run that has ended, as a run lays it out, with its owner file, is removed', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { mkdir, readFile, readdir, symlink, writeFile } = await import('node:fs/promises');
+  const { spawnSync } = await import('node:child_process');
+  const { join } = await import('node:path');
+  const { OWNER_FILE, SWEEP_AFTER_MS, makeSandbox, sweep } = await import('../cli/supervise.mjs');
+  const box = await tempDir();
+  const elsewhere = await tempDir();
+  try {
+    const mine = await makeSandbox(box.dir);
+    const owner = JSON.parse(await readFile(join(mine.base, OWNER_FILE), 'utf8'));
+    assert.equal(owner.pid, process.pid);
+    assert.equal(owner.until, null);
+    // A PID that is no process's any more.
+    const ended = spawnSync(process.execPath, ['-e', '']).pid;
+    /** Lays out a directory as a run's, its owner file `says` (null: none), with `extra` entries in it. */
+    const lay = async (name, says, extra = []) => {
+      const at = box.path(name);
+      await mkdir(join(at, 'f'.repeat(32), 'work'), { recursive: true });
+      await writeFile(join(at, 'f'.repeat(32), 'work', 'left'), 'x');
+      if (says !== null) await writeFile(join(at, OWNER_FILE), typeof says === 'string' ? says : JSON.stringify({ ...owner, ...says }));
+      for (const e of extra) await writeFile(join(at, e), '');
+      return at;
+    };
+    const now = Date.now();
+    const gone = [
+      await lay('reslim-dead01', { pid: ended }, ['outside', `.root-${'0'.repeat(16)}`]),
+      // This process's PID, and not one of its directories: an earlier process's with the same PID.
+      await lay('reslim-reuse1', {}),
+      // Its time limit ended long ago: whatever has its PID now is not that run.
+      await lay('reslim-stale1', { pid: process.ppid, until: now - SWEEP_AFTER_MS - 1000 }),
+      await lay('reslim-stale2', { pid: process.ppid, host: 'elsewhere', started: now - SWEEP_AFTER_MS - 1000 }),
+    ];
+    const kept = [
+      mine.base,
+      await lay('reslim-alive1', { pid: process.ppid }),
+      await lay('reslim-alive2', { pid: process.ppid, until: now - 1000 }),
+      // Another host's or container's: its PID means nothing here.
+      await lay('reslim-other1', { pid: ended, host: 'elsewhere' }),
+      await lay('reslim-other2', { pid: ended, pidns: 'pid:[1]' }),
+      await lay('reslim-noown1', null),
+      await lay('reslim-badow1', '{"pid": 1'),
+      await lay('reslim-badow2', { pid: -1 }),
+      await lay('reslim-badow3', { started: 'yesterday' }),
+      await lay('reslim-extra1', { pid: ended }, ['notes.txt']),
+      await lay('reslim-test-abc123', { pid: ended }),
+      await lay('other-dead01', { pid: ended }),
+    ];
+    // A link named as a run's directory, to a directory laid out as one: neither is touched.
+    const target = join(elsewhere.dir, 'reslim-targt1');
+    await mkdir(target);
+    await writeFile(join(target, OWNER_FILE), JSON.stringify({ ...owner, pid: ended }));
+    await symlink(target, box.path('reslim-link01'));
+    kept.push(box.path('reslim-link01'));
+    // An owner file that is a link to one that would count.
+    const linked = await lay('reslim-olink1', null);
+    await writeFile(join(elsewhere.dir, 'owner'), JSON.stringify({ ...owner, pid: ended }));
+    await symlink(join(elsewhere.dir, 'owner'), join(linked, OWNER_FILE));
+    kept.push(linked);
+
+    assert.deepEqual((await sweep(box.dir, now)).sort(), gone.sort());
+    assert.deepEqual((await readdir(box.dir)).sort(), kept.map((p) => p.slice(box.dir.length + 1)).sort());
+    assert.deepEqual(await readdir(target), [OWNER_FILE]);
+    // Its own directory goes too, once its time is long over.
+    assert.ok((await sweep(box.dir, now + SWEEP_AFTER_MS + 60_000)).includes(mine.base));
+    assert.deepEqual(await sweep(box.path('missing')), []);
+  } finally {
+    await box.remove();
+    await elsewhere.remove();
+  }
+});
+
+test('sweep: a supervisor killed outright leaves its directory, the next run removes it; an internal error removes its own', async (t) => {
+  if (!isNode) t.skip('Node only');
+  if (process.platform === 'win32') t.skip('SIGKILL');
+  const { access, readdir, writeFile } = await import('node:fs/promises');
+  const { spawn } = await import('node:child_process');
+  const { join } = await import('node:path');
+  const { fileURLToPath, pathToFileURL } = await import('node:url');
+  const bin = fileURLToPath(new URL('../bin/reslim.mjs', import.meta.url));
+  const box = await tempDir();
+  const tmp = box.path('tmp');
+  const { mkdir } = await import('node:fs/promises');
+  await mkdir(tmp);
+  const reslim = (args, env = {}) => spawn(process.execPath, [bin, ...args], { stdio: ['pipe', 'ignore', 'pipe'], env: { PATH: process.env.PATH ?? '', TMPDIR: tmp, ...env } });
+  const ended = (child) => new Promise((resolve) => {
+    let err = '';
+    child.stderr.on('data', (d) => { err += d; });
+    child.on('exit', (code, signal) => resolve({ code, signal, err }));
+  });
+  /** Resolves once the run's analysis has started: it is spooling the archive on its standard input to its work directory. */
+  const analysing = async () => {
+    for (let i = 0; i < 2000; i++) {
+      for (const name of await sandboxesIn(tmp)) {
+        for (const inner of await readdir(join(tmp, name)).catch(() => [])) {
+          if (await access(join(tmp, name, inner, 'work', 'stdin.tar')).then(() => true, () => false)) return join(tmp, name);
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    throw new Error('the analysis did not start');
+  };
+  /** @type {import('node:child_process').ChildProcess[]} */
+  const runs = [];
+  try {
+    // An archive on stdin that does not come: the run waits in its analysis (an analysis left without its supervisor waits
+    // there too, writing nothing, until its standard input closes, below).
+    const killed = reslim(['-', '--timeout', '60']);
+    runs.push(killed);
+    const done = ended(killed);
+    const left = await analysing();
+    killed.kill('SIGKILL');
+    assert.equal((await done).signal, 'SIGKILL');
+    assert.ok(await access(join(left, 'owner.json')).then(() => true, () => false), 'SIGKILL leaves the directory');
+    await writeFile(box.path('image.tar'), 'x');
+    const next = await ended(reslim([box.path('image.tar')]));
+    assert.equal(next.code, 2, next.err);
+    assert.deepEqual(await sandboxesIn(tmp), [], 'the next run removed it');
+
+    // An internal error in the supervisor (here: an exception thrown while it copies this tool for the analysis, its probes
+    // likely still running) ends it with 3, its directories removed first.
+    const thrower = box.path('throw.mjs');
+    await writeFile(thrower, `import fs from 'node:fs';
+const tmp = ${JSON.stringify(tmp)};
+const ready = () => {
+  for (const name of fs.readdirSync(tmp)) {
+    if (!/^reslim-[A-Za-z0-9]{6}$/.test(name)) continue;
+    for (const inner of fs.readdirSync(tmp + '/' + name)) {
+      if (fs.existsSync(tmp + '/' + name + '/' + inner + '/tool/package.json')) return true;
+    }
+  }
+  return false;
+};
+const timer = setInterval(() => {
+  let found = false;
+  try {
+    found = ready();
+  } catch {
+    // A probe's directory, gone while it was looked at.
+  }
+  if (!found) return;
+  clearInterval(timer);
+  setTimeout(() => { throw new Error('boom'); }, 20);
+}, 5);
+`);
+    const crashing = reslim(['-', '--timeout', '60'], { NODE_OPTIONS: `--import=${pathToFileURL(thrower).href}` });
+    runs.push(crashing);
+    const crashed = await ended(crashing);
+    assert.equal(crashed.code, 3, crashed.err);
+    assert.match(crashed.err, /internal error: boom/);
+    assert.deepEqual(await sandboxesIn(tmp), [], 'the internal error removed it');
+  } finally {
+    for (const run of runs) run.stdin?.end();
+    await box.remove();
+  }
+}, { timeoutMs: 120_000 });
+
+test('sweep: removeSandboxesSync removes what makeSandbox made and was not removed', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { makeSandbox, removeSandboxesSync } = await import('../cli/supervise.mjs');
+  const box = await tempDir();
+  try {
+    await makeSandbox(box.dir);
+    await makeSandbox(box.dir);
+    assert.equal((await sandboxesIn(box.dir)).length, 2);
+    removeSandboxesSync();
+    assert.deepEqual(await sandboxesIn(box.dir), []);
+  } finally {
+    await box.remove();
+  }
+});

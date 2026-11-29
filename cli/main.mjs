@@ -67,15 +67,19 @@ function baseReference(model) {
 }
 
 /**
- * The warning for a --pull-base pull that inspectBase refused or the engine failed. The text carries a
- * reference from the Dockerfile and the engine's stderr: it is capped here and reaches every output
- * through the renderers' escaping, like any other warning.
+ * The warning for a base image that inspectBase could not use. The text carries a reference from the
+ * Dockerfile and the engine's stderr: it is capped here and reaches every output through the
+ * renderers' escaping, like any other warning.
+ * `kind` is inspectBase's `pullWarning`: 'refused' and 'failed' are the two ways a --pull-base pull
+ * goes wrong; a warning with no kind is the one case where inspectBase warns without a pull having
+ * gone wrong, an `image inspect` output that reached the 16 MiB cap.
  * @returns {import('../engine/types.js').Warning|null}
  */
 function baseWarning(text, kind) {
   if (typeof text !== 'string' || text === '') return null;
   const message = text.length > 600 ? `${text.slice(0, 600)}…` : text;
-  const code = kind === 'refused' ? WarningCode.BASE_PULL_REFUSED : WarningCode.BASE_PULL_FAILED;
+  const code = kind === 'refused' ? WarningCode.BASE_PULL_REFUSED
+    : kind === 'failed' ? WarningCode.BASE_PULL_FAILED : WarningCode.BASE_INSPECT_TOO_LARGE;
   return makeWarning('cli', code, 'warn', message);
 }
 
@@ -135,8 +139,9 @@ export async function main(argv, io = { stdout: process.stdout, stderr: process.
   const started = await startup(argv, io);
   if (started.code !== undefined) return started.code;
   const work = await makeWorkdir();
-  const stop = () => {
-    work.cleanup().finally(() => process.exit(130));
+  // 128 + the signal's number, as a shell reports it: 130 for SIGINT, 143 for SIGTERM.
+  const stop = (signal) => {
+    work.cleanup().finally(() => process.exit(signal === 'SIGTERM' ? 143 : 130));
   };
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);
@@ -288,6 +293,14 @@ export async function run(plan, io, host) {
           ignoreText = `${current}${current === '' || current.endsWith('\n') ? '' : nl}${add.join(nl)}${nl}`;
           ignoreNote = `; added ${add.join(', ')} to ${plan.dockerignoreShown ?? plan.dockerignore}`;
         }
+      }
+      // Both or neither: the host checks each against the file as it is now before either is
+      // written, and the writes check again what was just checked, so the second write can no
+      // longer be refused once the first is done (only a file changed on disk meanwhile, or the
+      // disk itself, can stop it).
+      if (ignoreText !== null && fixText !== null) {
+        await host.check('fix', fixText);
+        await host.check('dockerignore', ignoreText);
       }
       if (ignoreText !== null) await host.write('dockerignore', ignoreText);
       if (fixText !== null) await host.write('fix', fixText);

@@ -86,14 +86,15 @@ always present and holds `null` when the value is unknown or does not apply.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `contentBytes` | bytes | Sum of the regular files' sizes over all layers: what the layers hold uncompressed. The value `--max-size`, `--max-growth` and `comparison` use. |
+| `contentBytes` | bytes | What the layers hold uncompressed: the regular files' sizes over all layers plus `markerBytes`. The value `--max-size`, `--max-growth` and `comparison` use. `visibleBytes + wasteBytes + markerBytes = contentBytes`. |
 | `tarBytes` | bytes | Sum of the layers' uncompressed tar sizes. |
 | `layerCount` | integer | Number of layers. |
 | `fileCount` | integer | Tar entries over all layers (files, directories, links, whiteouts). |
 | `compressedBytes` | bytes or null | Sum of the stored layer blobs when the archive stores them compressed (what a registry transfers). |
 | `compressedEstimateBytes` | bytes or null | The layers gzipped by reslim; set only when `--max-compressed-size` runs on an archive of uncompressed layers. |
 | `visibleBytes` | bytes | What the final filesystem shows. |
-| `wasteBytes` | bytes | Bytes shipped but hidden by a later layer (`contentBytes` minus `visibleBytes`). |
+| `wasteBytes` | bytes | Bytes shipped but hidden by a later layer. |
+| `markerBytes` | bytes | Bytes carried by entries that are not files: whiteout, opaque and root entries that have a body, and root-level AUFS metadata. 0 when the sizes come from `docker history`. They are in `contentBytes` and so in `--max-size`, but in no file (and not in `base` or `user`, which have no such field). |
 | `boundaryKnown` | boolean | The base image's layers could be told from the user's. |
 | `base`, `user` | object or null | `contentBytes`, `tarBytes`, `layerCount`, `fileCount` of the base layers and of the layers the Dockerfile added; null when `boundaryKnown` is false. |
 
@@ -115,6 +116,7 @@ always present and holds `null` when the value is unknown or does not apply.
 | `layer` | integer | Layer index, 0 is the bottom. |
 | `isBase` | boolean or null | Belongs to the base image; null when the boundary is unknown. |
 | `contentBytes`, `tarBytes` | bytes | As in `totals`, for this layer. |
+| `markerBytes` | bytes | As in `totals`, for this layer; the layers' values sum to `totals.markerBytes`. Part of this layer's `contentBytes`. |
 | `compressedBytes` | bytes or null | Stored blob size; null unless `totals.compressedBytes` is set. |
 | `sizePrecision` | `"exact"` \| `"approximate"` | `approximate` for sizes taken from `docker history`. |
 | `wastedHere` | bytes | Stored in this layer and hidden by a later one. |
@@ -144,7 +146,7 @@ Each `findings[]` entry:
 | `scope` | `"user"` \| `"base-by-user"` \| `"base"` | Who wrote the two layers. |
 | `storedInstruction`, `hidingInstruction`, `storedLine`, `hidingLine` | integer or null | Dockerfile instruction index and first line of each layer. |
 | `directory` | string or null | Directory, for opaque-directory findings. |
-| `files` | object | `count` and `paths` (the first 20). |
+| `files` | object | `count` and `paths` (the first 20; `count` is how many there are). |
 
 ## `junk`
 
@@ -160,7 +162,7 @@ Each `findings[]` entry:
 | `layers` | integer array | Layers holding the files. |
 | `instruction`, `line` | integer or null | Instruction (and its first line) of the layer holding most of the bytes. |
 | `packageId` | string or null | Set when the whole finding is one package. |
-| `leaf` | boolean or null | Only for `recommends-only`: nothing else depends on the package. |
+| `leaf` | boolean or null | Always present. For `recommends-only`: nothing else depends on the package. `null` for every other category. |
 | `files` | object | `count` and `paths` (the first 20). |
 
 ## `packages`
@@ -191,7 +193,7 @@ Each `owners[]` entry: `kind` (`"package"` or `"path-heuristic"`), `name`
 | `rule` | string | Rule id; one of the top-level `rules`. |
 | `tier` | `1` \| `2` \| `3` | 1 safe, 2 review, 3 structural. |
 | `level` | `"safe"` \| `"review"` \| `"structural"` | The name of the tier. |
-| `autoFix` | boolean | Tier 1 with a verified rewrite: what `--fix` applies. |
+| `autoFix` | boolean | Tier 1, with a verified rewrite, and no other recommendation already removes the same bytes: what `--fix` applies. |
 | `title` | string | One line for people. |
 | `instructions` | integer array | Dockerfile instruction indices targeted; empty when `lineAttribution` is false. |
 | `lines` | array | `{ start, end }` Dockerfile lines of `instructions`. |
@@ -204,7 +206,7 @@ Each `owners[]` entry: `kind` (`"package"` or `"path-heuristic"`), `name`
 | `cacheReason` | string or null | Set when `cache` is `may-slow`. |
 | `breakage` | string or null | Known way the change can break something (tiers 2 and 3). |
 | `rewrite` | object or null | The Dockerfile rewrite, else the first of `rewrites`. |
-| `rewrites` | array | Every verified rewrite. |
+| `rewrites` | array | The rewrites that make the change, as the Dockerfile and/or `.dockerignore` edits of the first way of editing that was verified (the edited Dockerfile is parsed again and checked to have the intended effect). `[]` when no rewrite was verified: the recommendation is then advice only, and its `evidence` says why. |
 | `evidence` | string array | Measured facts, one sentence each. |
 
 A rewrite is `{ file, lineStart, lineEnd, replacement, original? }`: lines
@@ -229,7 +231,8 @@ for Dockerfile rewrites. A `.dockerignore` rewrite has `lineStart` and
 
 `code` (stable `UPPER_SNAKE`), `severity` (`"info"`, `"warn"`, `"error"`),
 `message` (for people), `module` (the engine module) and, when present,
-`details` (an object).
+`details` (an object). [codes.md](codes.md) lists every code, with the errors
+that stop a run.
 
 ## `checks[]`
 

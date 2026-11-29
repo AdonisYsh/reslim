@@ -16,6 +16,8 @@ if (!(major >= 26 || minor >= (FIXED.get(major) ?? Infinity))) {
 
 /** @type {((text: string) => string)|null} */
 let safeLog = null;
+/** @type {(() => void)|null} removes the run's temporary directories at once (cli/supervise.mjs), once it is loaded */
+let removeSandboxes = null;
 
 function internal(error) {
   try {
@@ -24,7 +26,12 @@ function internal(error) {
     stderr.write(safeLog !== null ? safeLog(`\nreslim: internal error: ${error?.message ?? error}\n`)
       : `\nreslim: internal error${name === undefined ? '' : ` (${name})`}\n`);
   } finally {
-    process.exit(3);
+    // process.exit runs no finally of the run's: what it put in TMPDIR is removed here, or the next run sweeps it.
+    try {
+      removeSandboxes?.();
+    } finally {
+      process.exit(3);
+    }
   }
 }
 
@@ -55,8 +62,9 @@ process.on('uncaughtException', internal);
 process.on('unhandledRejection', internal);
 
 try {
-  const [{ supervise }, safeText] = await Promise.all([import('../cli/supervise.mjs'), import('../cli/safe-text.mjs')]);
+  const [{ removeSandboxesSync, supervise }, safeText] = await Promise.all([import('../cli/supervise.mjs'), import('../cli/safe-text.mjs')]);
   safeLog = safeText.safeLog;
+  removeSandboxes = removeSandboxesSync;
   process.exitCode = await supervise(process.argv.slice(2), { stdout, stderr });
 } catch (error) {
   stderr.write((safeLog ?? String)(`reslim: internal error\n${error?.stack ?? error}\n`));

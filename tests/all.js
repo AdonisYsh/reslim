@@ -31,6 +31,8 @@ import './adversarial.test.js';
 import './apt-logs.test.js';
 import './zstd.test.js';
 import './host.test.js';
+import './limits.test.js';
+import './supervise.test.js';
 
 import { run } from './runner.js';
 

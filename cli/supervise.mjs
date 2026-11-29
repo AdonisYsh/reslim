@@ -82,11 +82,15 @@
 //   - it ends within `--timeout` seconds (default 900; 0 = no limit),
 //   - its exit code is 0, 1, 2 or 3, and 1 only ever means "a check failed",
 //   - the temporary directory with the spooled archive is removed.
+// The time limit, SIGINT and SIGTERM hold from the start: while the inputs are
+// copied and the system is probed too. A supervisor killed outright (SIGKILL)
+// cannot remove its directory; the next run does (`sweep`).
 
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { access, constants as fsConstants, lstat, mkdir, mkdtemp, opendir, readFile, readdir, readlink, realpath, rm, stat, statfs, writeFile } from 'node:fs/promises';
-import { constants as osConstants, tmpdir, totalmem } from 'node:os';
+import { rmSync } from 'node:fs';
+import { access, constants as fsConstants, lstat, mkdir, mkdtemp, open, opendir, readFile, readdir, readlink, realpath, rm, stat, statfs, writeFile } from 'node:fs/promises';
+import { hostname, constants as osConstants, tmpdir, totalmem } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { GUNZIP_FLOOR, GUNZIP_RATIO, SPOOL_FREE_MARGIN, stopEngines } from './acquire.mjs';
 import { WRITE_LIMITS, localHost, serve } from './host.mjs';
@@ -110,23 +114,167 @@ export function timeoutOf(argv) {
   return seconds;
 }
 
+/** This process's directories from `makeSandbox` that are still there, as they really are: what `removeSandboxesSync` removes. */
+const live = new Set();
+
+/** The file in a directory from `makeSandbox` that says whose it is: `sweep` removes only a directory that has one. */
+export const OWNER_FILE = 'owner.json';
+
+/** @type {Promise<string|null>|undefined} this process's PID namespace (Linux; null elsewhere): a PID names its processes only in there */
+let pidNamespace;
+const ownNamespace = () => {
+  pidNamespace ??= readlink('/proc/self/ns/pid').catch(() => null);
+  return pidNamespace;
+};
+
 /**
  * A new temporary directory for one run, spelled as it really is: `work` in it is the work
  * directory, and `stage` puts the rest there. Its second name is 128 random bits, so that
- * nobody can lay out the same path, links included, anywhere else.
- * @returns {Promise<{ base: string, box: string, workdir: string }>}   `base` is what to remove
+ * nobody can lay out the same path, links included, anywhere else. OWNER_FILE in it names this
+ * process (its PID, and the host and PID namespace that PID means something in), when it was
+ * made, and `until`, for `sweep` to tell a directory whose run is over.
+ * @param {string} [parent]
+ * @param {{ until?: number|null }} [owner]  `until` the time (ms) by which the run ends by its time limit; null for none
+ * @returns {Promise<{ base: string, box: string, workdir: string }>}   `base` is what to remove (`removeSandbox`)
  */
-export async function makeSandbox(parent = tmpdir()) {
+export async function makeSandbox(parent = tmpdir(), { until = null } = {}) {
   const made = await mkdtemp(join(parent, 'reslim-'));
+  let base = made;
   try {
-    const base = await realpath(made);
+    base = await realpath(made);
+    // This process's before it says so: a sweep in this process never takes it for an abandoned one.
+    live.add(base);
+    const owner = { pid: process.pid, host: hostname(), pidns: await ownNamespace(), started: Date.now(), until };
+    await writeFile(join(base, OWNER_FILE), JSON.stringify(owner), { flag: 'wx', mode: 0o600 });
     const box = join(base, randomBytes(16).toString('hex'));
     await mkdir(join(box, 'work'), { recursive: true });
     return { base, box, workdir: join(box, 'work') };
   } catch (e) {
-    await rm(made, { recursive: true, force: true }).catch(() => {});
+    await removeSandbox(base);
+    if (base !== made) await rm(made, { recursive: true, force: true }).catch(() => {});
     throw e;
   }
+}
+
+/** Removes a directory from `makeSandbox` (its `base`) and everything in it. */
+export async function removeSandbox(base) {
+  await rm(base, { recursive: true, force: true }).catch(() => {});
+  live.delete(base);
+}
+
+/**
+ * Removes at once every directory from `makeSandbox` this process has not removed yet: for bin/reslim.mjs, which ends the
+ * process on an internal error without waiting for anything else.
+ */
+export function removeSandboxesSync() {
+  for (const base of live) {
+    try {
+      rmSync(base, { recursive: true, force: true, maxRetries: 2 });
+      live.delete(base);
+    } catch {
+      // What cannot be removed now is the next run's to sweep.
+    }
+  }
+}
+
+/** How long past the end of its time limit (past its making, without one) `sweep` keeps a directory, whatever its PID says. */
+export const SWEEP_AFTER_MS = 24 * 3600 * 1000;
+// How `makeSandbox` names its directories, and what may be in one: the owner file, the directory `stage` fills, what
+// `probeLinks` writes beside it, and the root the unshare wrapper builds.
+const SANDBOX_NAME = /^reslim-[A-Za-z0-9]{6}$/;
+const SANDBOX_ENTRY = (name) => name === OWNER_FILE || name === 'outside' || /^[0-9a-f]{32}$/.test(name) || /^\.root-[0-9a-f]{16}$/.test(name);
+// Opened without following a link, and without waiting on a FIFO put in its place.
+const NO_FOLLOW = (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
+
+/**
+ * @typedef {{ pid: number, host: string, pidns: string|null, started: number, until: number|null }} Owner
+ * What OWNER_FILE says
+ */
+/**
+ * What OWNER_FILE at `path` says; null unless it is a small regular file (not a link) of this user's (`uid`) that says it as
+ * `makeSandbox` does.
+ * @returns {Promise<Owner|null>}
+ */
+async function readOwner(path, uid) {
+  let fh;
+  try {
+    fh = await open(path, fsConstants.O_RDONLY | NO_FOLLOW);
+  } catch {
+    return null;
+  }
+  try {
+    const info = await fh.stat();
+    if (!info.isFile() || info.size > 1024 || (uid !== undefined && info.uid !== uid)) return null;
+    const owner = JSON.parse(await fh.readFile('utf8'));
+    const time = (t) => typeof t === 'number' && Number.isFinite(t);
+    const valid = owner !== null && typeof owner === 'object' && Number.isSafeInteger(owner.pid) && owner.pid > 0
+      && typeof owner.host === 'string' && (owner.pidns === null || typeof owner.pidns === 'string')
+      && time(owner.started) && (owner.until === null || time(owner.until));
+    return valid ? owner : null;
+  } catch {
+    return null;
+  } finally {
+    await fh.close().catch(() => {});
+  }
+}
+
+/**
+ * Whether the run that made `base` (its OWNER_FILE `owner`) is over and left it: its time limit (or its making, without one)
+ * more than SWEEP_AFTER_MS ago, or its process gone.
+ * @param {Owner} owner
+ * @param {string} base
+ * @param {number} now
+ */
+async function abandoned(owner, base, now) {
+  if (now > (owner.until ?? owner.started) + SWEEP_AFTER_MS) return true;
+  // Another machine's or container's, sharing the directory: its PID says nothing here, only its age counts.
+  if (owner.host !== hostname() || owner.pidns !== await ownNamespace()) return false;
+  // This process's PID: one of its own directories, or one that an earlier process with the same PID left (in a container).
+  if (owner.pid === process.pid) return !live.has(base);
+  try {
+    process.kill(owner.pid, 0);
+    return false;
+  } catch (e) {
+    return e?.code === 'ESRCH';
+  }
+}
+
+/**
+ * Removes from `parent` the directories a run killed outright (SIGKILL, an internal error) left: those named as `makeSandbox`
+ * names them, directories (not links) of this user's with nothing in them but what a run puts there, whose OWNER_FILE, a file
+ * of this user's, names a process of this host and PID namespace that has ended, or whose run's time limit (its making,
+ * without one) ended more than SWEEP_AFTER_MS ago. Nothing else is touched, and no link followed.
+ * @param {string} [parent]
+ * @param {number} [now]
+ * @returns {Promise<string[]>} what was removed
+ */
+export async function sweep(parent = tmpdir(), now = Date.now()) {
+  /** @type {string[]} */
+  const removed = [];
+  let names;
+  try {
+    names = await readdir(parent);
+  } catch {
+    return removed;
+  }
+  const uid = process.getuid?.();
+  for (const name of names) {
+    if (!SANDBOX_NAME.test(name)) continue;
+    const at = join(parent, name);
+    try {
+      const info = await lstat(at);
+      if (!info.isDirectory() || (uid !== undefined && info.uid !== uid)) continue;
+      const owner = await readOwner(join(at, OWNER_FILE), uid);
+      if (owner === null || !await abandoned(owner, await realpath(at), now)) continue;
+      if (!(await readdir(at)).every(SANDBOX_ENTRY)) continue;
+      // An analysis process left without its supervisor may still be writing in there: a few tries.
+      await rm(at, { recursive: true, force: true, maxRetries: 2 });
+      removed.push(at);
+    } catch {
+      // Gone already, or not this user's to look into: left as it is.
+    }
+  }
+  return removed;
 }
 
 /**
@@ -279,10 +427,12 @@ async function hops(path) {
  * The program at `path` and the files it loads as glibc's dynamic loader lists them (LD_TRACE_LOADED_OBJECTS: the loader
  * lists them and runs nothing of the program), each with the links on the way to it (`hops`); only the program where the
  * loader lists nothing.
+ * @param {string} path
+ * @param {AbortSignal} [signal]
  * @returns {Promise<string[]>}
  */
-async function loads(path) {
-  const { code, out } = await probe(path, [], PROBE_MS, { LD_TRACE_LOADED_OBJECTS: '1' });
+async function loads(path, signal) {
+  const { code, out } = await probe(path, [], PROBE_MS, { LD_TRACE_LOADED_OBJECTS: '1' }, signal);
   const listed = code === 0 ? [...out.matchAll(/^\s+(?:\S+ => )?(\/\S+) \(0x[0-9a-f]+\)$/gm)].map((m) => m[1]) : [];
   return (await Promise.all([path, ...listed].map(hops))).flat();
 }
@@ -302,12 +452,14 @@ async function loads(path) {
 const UNSHARE_INIT = [
   'm=$1 u=$2 d=$3 p=$4 c=$5 r=$6 w=$7',
   'shift 7',
-  '"$d" "$r" && "$m" -t tmpfs -o mode=0755 reslim "$r" || exit 125',
+  // What it makes, it makes in the new root (its working directory, `l` relative to it): never on the host's file system,
+  // even once the temporary directory is removed under it (a supervisor killed outright, its directory swept).
+  '"$d" "$r" && "$m" -t tmpfs -o mode=0755 reslim "$r" && cd "$r" || exit 125',
   'while [ "$1" != -- ]; do',
-  '  t=$r$2',
-  '  if [ "$1" = proc ]; then "$d" -p "$t" && "$m" -t proc proc "$t" || exit 125',
+  '  t=$r$2 l=.$2',
+  '  if [ "$1" = proc ]; then "$d" -p "$l" && "$m" -t proc proc "$t" || exit 125',
   '  else',
-  '    if [ -d "$2" ]; then "$d" -p "$t" || exit 125; else "$d" -p "${t%/*}" && : > "$t" || exit 125; fi',
+  '    if [ -d "$2" ]; then "$d" -p "$l" || exit 125; else "$d" -p "${l%/*}" && : > "$l" || exit 125; fi',
   '    if [ "$1" = system ]; then',
   '      "$m" --rbind "$2" "$t" && "$m" -o remount,bind,ro "$t" || exit 125',
   '      while read -r _ _ _ _ s _; do',
@@ -327,15 +479,21 @@ const UNSHARE_INIT = [
 
 /**
  * Starts `command` with `args`, its environment `env` (empty), and resolves with what it printed and how it ended; it is
- * killed after `ms`. Its output is read up to 64 KiB.
+ * killed after `ms`, or once `signal` aborts (which rejects with its reason: what it saw then says nothing). Its output is
+ * read up to 64 KiB.
  * @param {string} command
  * @param {string[]} args
  * @param {number} ms
  * @param {Record<string, string>} [env]
+ * @param {AbortSignal} [signal]
  * @returns {Promise<{ code: number|null, out: string }>}
  */
-function probe(command, args, ms, env = {}) {
-  return new Promise((resolve) => {
+function probe(command, args, ms, env = {}, signal = undefined) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason);
+      return;
+    }
     let out = '';
     let child;
     try {
@@ -344,14 +502,18 @@ function probe(command, args, ms, env = {}) {
       resolve({ code: null, out: '' });
       return;
     }
-    const timer = setTimeout(() => child.kill('SIGKILL'), ms);
+    const kill = () => child.kill('SIGKILL');
+    const timer = setTimeout(kill, ms);
+    signal?.addEventListener('abort', kill, { once: true });
     child.stdout?.on('data', (d) => {
       if (out.length < 65536) out += d;
     });
     child.on('error', () => {});
     child.on('close', (code) => {
       clearTimeout(timer);
-      resolve({ code, out });
+      signal?.removeEventListener('abort', kill);
+      if (signal?.aborted) reject(signal.reason);
+      else resolve({ code, out });
     });
   });
 }
@@ -378,11 +540,12 @@ async function program(paths) {
  * Under unshare the analysis is not the namespace's init: a shell is, and waits for it. An init gets no signal it has no
  * handler for, not even its own abort (a heap that runs out ends it with SIGSEGV then, not SIGABRT), and the exit code of a
  * process ended by a signal is the shell's 128 + its number, as it is bwrap's (startAnalysis reads it back as the signal).
- * @param {{ bwrap?: string[], unshare?: string[], also?: string[] }} [where]  the paths to look for each program at
- *   (SYSTEM_BIN); `also`, files for the analysis to see besides the ones this Node maps
+ * @param {{ bwrap?: string[], unshare?: string[], also?: string[], signal?: AbortSignal }} [where]  the paths to look for each
+ *   program at (SYSTEM_BIN); `also`, files for the analysis to see besides the ones this Node maps; `signal` stops the probes
+ *   (it rejects with its reason then: what they saw says nothing)
  * @returns {Promise<Wrapper>}
  */
-export async function probeIsolation({ bwrap = SYSTEM_BIN.map((d) => `${d}/bwrap`), unshare = SYSTEM_BIN.map((d) => `${d}/unshare`), also = [] } = {}) {
+export async function probeIsolation({ bwrap = SYSTEM_BIN.map((d) => `${d}/bwrap`), unshare = SYSTEM_BIN.map((d) => `${d}/unshare`), also = [], signal } = {}) {
   if (process.platform !== 'linux') return UNWRAPPED;
   let sandbox;
   try {
@@ -396,7 +559,7 @@ export async function probeIsolation({ bwrap = SYSTEM_BIN.map((d) => `${d}/bwrap
    * @param {Set<string>} names  what may be at the root of its file system besides the temporary directory
    */
   const sees = async ({ command, args }, names) => {
-    const { code, out } = await probe(command, [...args, NODE, '--input-type=module', '-e', PROBE, base, workdir], PROBE_MS);
+    const { code, out } = await probe(command, [...args, NODE, '--input-type=module', '-e', PROBE, base, workdir], PROBE_MS, {}, signal);
     let seen;
     try {
       seen = JSON.parse(out);
@@ -430,7 +593,7 @@ export async function probeIsolation({ bwrap = SYSTEM_BIN.map((d) => `${d}/bwrap
     if (unshareAt !== null && await program(['/bin/sh']) !== null && tools.every((t) => t !== null)) {
       const [mount, umount, mkdir, pivot, setpriv] = /** @type {string[]} */ (tools);
       // umount and setpriv run once the new root is the root: it shows them, and what they load.
-      const { shown, names } = await systemView([...also, ...await loads(umount), ...await loads(setpriv)]);
+      const { shown, names } = await systemView([...also, ...await loads(umount, signal), ...await loads(setpriv, signal)]);
       /** @type {string[]} */
       const view = [];
       for (const s of shown) {
@@ -452,16 +615,45 @@ export async function probeIsolation({ bwrap = SYSTEM_BIN.map((d) => `${d}/bwrap
     }
     return UNWRAPPED;
   } finally {
-    await rm(base, { recursive: true, force: true }).catch(() => {});
+    await removeSandbox(base);
   }
 }
 
-/** @type {Promise<Wrapper>|null} */
-let probed = null;
+/**
+ * A probe run once per process (`run`, given the signal that stops it): `get` its answer, the same promise each time;
+ * `stop` stops it if it has not answered yet, and the next `get` runs it again. A probe stopped rejects: it answers nothing.
+ * @template T
+ * @param {(signal: AbortSignal) => Promise<T>} run
+ */
+function once(run) {
+  /** @type {{ promise: Promise<T>, controller: AbortController, settled: boolean }|null} */
+  let current = null;
+  return {
+    get() {
+      if (current === null) {
+        const controller = new AbortController();
+        const entry = { promise: run(controller.signal), controller, settled: false };
+        entry.promise.then(() => {
+          entry.settled = true;
+        }, () => {
+          if (current === entry) current = null;
+        });
+        current = entry;
+      }
+      return current.promise;
+    },
+    stop() {
+      if (current === null || current.settled) return;
+      current.controller.abort();
+      current = null;
+    },
+  };
+}
+
+const wrapperProbe = once((signal) => probeIsolation({ signal }));
 /** How the analysis process is started on this system (`probeIsolation`), found once per process. */
 export function isolation() {
-  probed ??= probeIsolation();
-  return probed;
+  return wrapperProbe.get();
 }
 
 /**
@@ -504,11 +696,12 @@ process.stdout.write('tried');
  * directory it may write: in a temporary directory of its own in `parent`, LINK_PROBE is run under the permission model and
  * the work directory looked at afterwards. Node 22.22, 24.13 and 25.3 refuse every way (CVE-2025-55130); bin/reslim.mjs's floor
  * says so first, this is what holds.
- * @param {{ options?: (read: string[], write: string[]) => string[], parent?: string, ms?: number }} [how]  `options` in place
- *   of `permission` (a test's: a Node that does not confine); `parent` in place of tmpdir(); `ms` in place of PROBE_MS
+ * @param {{ options?: (read: string[], write: string[]) => string[], parent?: string, ms?: number, signal?: AbortSignal }} [how]
+ *   `options` in place of `permission` (a test's: a Node that does not confine); `parent` in place of tmpdir(); `ms` in place
+ *   of PROBE_MS; `signal` stops the probe (it rejects with its reason then)
  * @returns {Promise<Links>}
  */
-export async function probeLinks({ options = permission, parent = tmpdir(), ms = PROBE_MS } = {}) {
+export async function probeLinks({ options = permission, parent = tmpdir(), ms = PROBE_MS, signal } = {}) {
   let made;
   try {
     made = await makeSandbox(parent);
@@ -523,7 +716,7 @@ export async function probeLinks({ options = permission, parent = tmpdir(), ms =
     await writeFile(join(read, 'f'), '');
     await writeFile(outside, '');
     const args = [...options([read, work], [work]), '--input-type=module', '-e', LINK_PROBE({ read, work, outside })];
-    const { code, out } = await probe(NODE, args, ms);
+    const { code, out } = await probe(NODE, args, ms, {}, signal);
     const left = await readdir(work).catch(() => null);
     if (left === null) return { made: null, why: 'cannot read back its work directory' };
     // A link made counts whatever else became of the probe; that nothing is there, only once it is known to have tried.
@@ -533,18 +726,26 @@ export async function probeLinks({ options = permission, parent = tmpdir(), ms =
     }
     return { made: false };
   } catch (e) {
+    if (signal?.aborted) throw e;
     return { made: null, why: String(e?.code ?? e?.message) };
   } finally {
-    await rm(base, { recursive: true, force: true }).catch(() => {});
+    await removeSandbox(base);
   }
 }
 
-/** @type {Promise<Links>|null} */
-let linked = null;
+const linkProbe = once((signal) => probeLinks({ signal }));
 /** Whether this Node lets a confined process make links (`probeLinks`), found once per process. */
 export function linkSafety() {
-  linked ??= probeLinks();
-  return linked;
+  return linkProbe.get();
+}
+
+/**
+ * Stops `isolation`'s and `linkSafety`'s probes where they have not answered yet (a run stopped by a signal or its time
+ * limit): their processes are killed, and the next run probes again.
+ */
+export function stopProbes() {
+  wrapperProbe.stop();
+  linkProbe.stop();
 }
 
 /** The message the analysis process sends when run() has returned: `{ op: 'done', code }`. */
@@ -1153,16 +1354,8 @@ export async function supervise(argv, { stdout = process.stdout, stderr = proces
   const seconds = timeoutOf(argv);
   const limits = { ...DISK_LIMITS, ...disk };
   const begun = Date.now();
-  const wrapping = wrapper === undefined ? isolation() : Promise.resolve(wrapper);
-  const linking = links === undefined ? linkSafety() : Promise.resolve(links);
-  let sandbox;
-  try {
-    sandbox = await makeSandbox();
-  } catch (e) {
-    stderr.write(safeLog(`reslim: cannot create a temporary directory in ${tmpdir()} (${e?.code ?? e?.message}); `
-      + 'set TMPDIR to a writable directory.\n'));
-    return 3;
-  }
+  // What earlier runs killed outright left behind, removed while this one starts.
+  const swept = sweep();
   /** @type {ReturnType<typeof startAnalysis>|null} */
   let analysis = null;
   let timer = null;
@@ -1171,10 +1364,24 @@ export async function supervise(argv, { stdout = process.stdout, stderr = proces
   /** @type {string|null} why the disk watch stopped the analysis */
   let filled = null;
   let signalled = null;
+  // A signal and --timeout stop the run from here on: the copying of the inputs and the probes as well as the analysis.
+  const halt = new AbortController();
+  /** @type {Promise<never>} rejects once the run is stopped */
+  const halted = new Promise((_, reject) => {
+    halt.signal.addEventListener('abort', () => reject(halt.signal.reason), { once: true });
+  });
+  halted.catch(() => {});
+  /** @type {<T>(promise: Promise<T>) => Promise<T>} `promise`, or a rejection once the run is stopped */
+  const until = (promise) => Promise.race([promise, halted]);
+  const end = (signal) => {
+    stopEngines();
+    stopProbes();
+    halt.abort();
+    analysis?.stop(signal);
+  };
   const forward = (signal) => {
     signalled = signal;
-    stopEngines();
-    analysis?.stop(signal);
+    end(signal);
   };
   const onInt = () => forward('SIGINT');
   const onTerm = () => forward('SIGTERM');
@@ -1184,34 +1391,69 @@ export async function supervise(argv, { stdout = process.stdout, stderr = proces
   // it does not. Where the analysis process can signal this one (no PID namespace), the lockdown is all that stops it.
   const onUsr1 = () => {};
   if (process.platform !== 'win32') process.on('SIGUSR1', onUsr1);
+  if (seconds > 0) {
+    // Copying the inputs and probing the system count: the run ends within --timeout of its start.
+    timer = setTimeout(() => {
+      if (filled !== null) return;
+      timedOut = true;
+      end('SIGKILL');
+    }, seconds * 1000);
+  }
+  /** The exit code of a run stopped by --timeout or a signal. */
+  const stopped = () => {
+    if (!timedOut) return signalled === 'SIGINT' ? 130 : 143;
+    stderr.write(`\nreslim: stopped after ${seconds} s without a result (--timeout); raise --timeout for a large image, or 0 for no limit. `
+      + 'Nothing was checked. (A hostile image or Dockerfile built to stall the analysis would also end here.)\n');
+    return 3;
+  };
+  /** @type {Awaited<ReturnType<typeof makeSandbox>>|null} */
+  let sandbox = null;
   try {
-    // Nothing is copied, let alone analysed, under a permission model that lets the analysis make a link past it.
-    const { made, why } = await linking;
-    if (made === true) {
-      stderr.write(`reslim: this Node (v${process.versions.node}) lets a confined process create links past its permissions; `
-        + 'use Node 22.22, 24.13, 25.3 or newer.\n');
+    const wrapping = wrapper === undefined ? isolation() : Promise.resolve(wrapper);
+    const linking = links === undefined ? linkSafety() : Promise.resolve(links);
+    try {
+      sandbox = await makeSandbox(tmpdir(), { until: seconds > 0 ? begun + seconds * 1000 : null });
+    } catch (e) {
+      if (halt.signal.aborted) return stopped();
+      // Where this process may put its files is the environment's to give (TMPDIR), as the inputs are the command line's.
+      stderr.write(safeLog(`reslim: cannot create a temporary directory in ${tmpdir()} (${e?.code ?? e?.message}); `
+        + 'set TMPDIR to a writable directory.\n'));
       return 2;
     }
-    if (made !== false) {
-      stderr.write(safeLog(`reslim: could not check that this Node confines the analysis process: ${why}. Nothing was checked.\n`));
-      return 3;
-    }
-    if (signalled !== null) return signalled === 'SIGINT' ? 130 : 143;
+    if (halt.signal.aborted) return stopped();
     // `plan` is this process's: the paths it writes. The analysis gets `staged`, and the options that confine it to that.
     let plan;
     let staged;
     let confined;
+    let isolated;
+    let wrap;
     try {
-      plan = await makePlan(started.options, { workdir: sandbox.workdir });
-      staged = await stage(plan, sandbox.box);
-      confined = confinement(staged);
+      // Nothing is copied, let alone analysed, under a permission model that lets the analysis make a link past it.
+      const { made, why } = await until(linking);
+      if (made === true) {
+        stderr.write(`reslim: this Node (v${process.versions.node}) lets a confined process create links past its permissions; `
+          + 'use Node 22.22, 24.13, 25.3 or newer.\n');
+        return 2;
+      }
+      if (made !== false) {
+        stderr.write(safeLog(`reslim: could not check that this Node confines the analysis process: ${why}. Nothing was checked.\n`));
+        return 3;
+      }
+      try {
+        plan = await until(makePlan(started.options, { workdir: sandbox.workdir }));
+        staged = await stage(plan, sandbox.box, { signal: halt.signal });
+        confined = confinement(staged);
+      } catch (e) {
+        if (halt.signal.aborted) throw e;
+        if (!(e instanceof SandboxError)) return failure(e, io);
+        stderr.write(safeLog(`\nreslim: ${e.message}\n`));
+        return 3;
+      }
+      ({ isolation: isolated, wrap } = await until(wrapping));
     } catch (e) {
-      if (!(e instanceof SandboxError)) return failure(e, io);
-      stderr.write(safeLog(`\nreslim: ${e.message}\n`));
-      return 3;
+      if (halt.signal.aborted) return stopped();
+      throw e;
     }
-    const { isolation: isolated, wrap } = await wrapping;
-    if (signalled !== null) return signalled === 'SIGINT' ? 130 : 143;
     // What the run may write to its work directory (cli/acquire.mjs resolveImage): the archive when it is spooled there, and what
     // a gzip'd archive unpacks to. An image file is staged beside the work directory, one saved through the engine is spooled in
     // it, its size known once saved; an archive on stdin is not read by this process, and only the free space bounds it.
@@ -1234,6 +1476,8 @@ export async function supervise(argv, { stdout = process.stdout, stderr = proces
     // The analysis process prints to pipes; it is told which of this process's streams are terminals (colour, progress).
     const terminals = [stdout.isTTY ? 'stdout' : '', stderr.isTTY ? 'stderr' : ''].filter(Boolean);
     if (terminals.length > 0) env.RESLIM_TTY = terminals.join(',');
+    // Stopped while the run was being set up: nothing is started.
+    if (halt.signal.aborted) return stopped();
     analysis = startAnalysis([...confined, join(staged.tool, 'cli', 'child.mjs')], {
       // Standard input only when the archive comes from it: a terminal or a socket there is not the analysis's to use.
       stdio: [staged.image.kind === 'stdin' ? stdin : 'ignore', 'pipe', 'pipe'], env, cwd: sandbox.workdir, host: watched, onRefused: stopEngines,
@@ -1249,26 +1493,13 @@ export async function supervise(argv, { stdout = process.stdout, stderr = proces
       stopEngines();
       stop('SIGKILL');
     });
-    if (seconds > 0) {
-      // Copying the inputs counted: the run ends within --timeout of its start.
-      timer = setTimeout(() => {
-        if (filled !== null) return;
-        timedOut = true;
-        stopEngines();
-        stop('SIGKILL');
-      }, Math.max(0, seconds * 1000 - (Date.now() - begun)));
-    }
     const result = await analysis.ended;
-    if (timedOut) {
-      stderr.write(`\nreslim: stopped after ${seconds} s without a result (--timeout); raise --timeout for a large image, or 0 for no limit. `
-        + 'Nothing was checked. (A hostile image or Dockerfile built to stall the analysis would also end here.)\n');
-      return 3;
-    }
+    if (timedOut) return stopped();
     if (filled !== null) {
       stderr.write(safeLog(`\nreslim: stopped the analysis process: ${filled} Nothing was checked.\n`));
       return 3;
     }
-    if (signalled !== null) return signalled === 'SIGINT' ? 130 : 143;
+    if (signalled !== null) return stopped();
     if (result.error) {
       stderr.write(`\nreslim: could not start the analysis process: ${result.error.message}\n`);
       return 3;
@@ -1277,9 +1508,11 @@ export async function supervise(argv, { stdout = process.stdout, stderr = proces
   } finally {
     if (timer !== null) clearTimeout(timer);
     unwatch?.();
+    // Removed before the signal handlers go: a second Ctrl-C while it is removed does not leave it half there.
+    if (sandbox !== null) await removeSandbox(sandbox.base);
+    await swept;
     process.removeListener('SIGINT', onInt);
     process.removeListener('SIGTERM', onTerm);
     process.removeListener('SIGUSR1', onUsr1);
-    await rm(sandbox.base, { recursive: true, force: true }).catch(() => {});
   }
 }

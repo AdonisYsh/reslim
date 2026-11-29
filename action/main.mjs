@@ -19,7 +19,7 @@ import { MARKDOWN_MARKER, renderMarkdown } from '../cli/render.mjs';
 import { visible } from '../cli/safe-text.mjs';
 
 const BIN = fileURLToPath(new URL('../bin/reslim.mjs', import.meta.url));
-// A step summary holds 1 MiB, a comment 65,536 characters; both are counted generously.
+// A step summary holds 1 MiB, a comment 65,536 characters; renderMarkdown counts both in UTF-8 bytes, which is generous.
 const SUMMARY_LIMIT = 900_000;
 const COMMENT_LIMIT = 60_000;
 const COMMENT_PAGES = 10;

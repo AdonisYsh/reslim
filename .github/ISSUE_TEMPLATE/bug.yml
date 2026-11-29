@@ -62,6 +62,14 @@ body:
     validations:
       required: false
 
+  - type: input
+    id: code
+    attributes:
+      label: Error or warning code
+      description: Optional. The code in the message (`reslim: NOT_A_TAR: …`) or in the report's `warnings[].code`. See docs/codes.md.
+    validations:
+      required: false
+
   - type: textarea
     id: context
     attributes:

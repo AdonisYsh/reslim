@@ -22,9 +22,9 @@
 // verification against the instruction as re-parsed from the edited text.
 //
 // Only a RUN that `editableRun` accepts is edited: shell form, split by the
-// parser (`commands !== null`), no heredoc, default escape character. Anything
-// else throws EditError, and the caller reports the recommendation without a
-// rewrite instead of guessing.
+// parser (`commands !== null`) with no EMPTY_COMMAND issue, no heredoc, default
+// escape character. Anything else throws EditError, and the caller reports the
+// recommendation without a rewrite instead of guessing.
 //
 // Verification (`verify`): the edited text is parsed again. It must not gain
 // parse errors, must hold exactly the expected number of instructions, and
@@ -41,7 +41,9 @@ export function editableRun(model, ins) {
   return Boolean(ins) && ins.keyword === 'RUN' && ins.form === 'shell' && Array.isArray(ins.commands)
     && ins.commands.length > 0 && ins.heredocs.length === 0
     && (model.escapeChar === null || model.escapeChar === undefined || model.escapeChar === '\\')
-    && !ins.raw.includes('\r');
+    && !ins.raw.includes('\r')
+    // `a && ; b`: the shell refuses the RUN, so no edit can say what it does (cli/host.mjs refuses one too).
+    && !(model.issues ?? []).some((x) => x.code === 'EMPTY_COMMAND' && x.line === ins.lineStart);
 }
 
 /** Splits a RUN's raw text into its keyword, its flags and the command text. */

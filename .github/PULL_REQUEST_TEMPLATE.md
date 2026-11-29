@@ -9,6 +9,6 @@
 ## Checklist
 
 - [ ] Tests pass: `node tests/node.js`
-- [ ] Type check passes: `node tools/check-types.mjs`
+- [ ] Typedef drift check passes (JSDoc typedefs vs the keys the code writes): `node tools/check-types.mjs`
 - [ ] `CHANGELOG.md` is updated under `## [Unreleased]`
 - [ ] No new dependencies (`package.json` stays free of them)

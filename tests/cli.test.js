@@ -684,3 +684,69 @@ test('cli: input errors say what to do next (directory as image, missing image, 
     await rm(dir, { recursive: true, force: true });
   }
 }, { timeoutMs: 60_000 });
+
+test('cli: --fix writes neither the .dockerignore nor the Dockerfile when the host refuses the Dockerfile', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { mkdtemp, readFile, rm, writeFile } = await import('node:fs/promises');
+  const { existsSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { run } = await import('../cli/main.mjs');
+  const { localHost } = await import('../cli/host.mjs');
+  const { makePlan } = await import('../cli/plan.mjs');
+  const { readOptions } = await import('../cli/options.mjs');
+  const dir = await mkdtemp(join(tmpdir(), 'reslim-test-'));
+  try {
+    await writeFile(join(dir, 'image.tar'), (await wastefulImage({ git: true })).tar);
+    const dockerfile = join(dir, 'Dockerfile');
+    await writeFile(dockerfile, DOCKERFILE);
+    const o = readOptions([join(dir, 'image.tar'), '-f', dockerfile, '--fix', '--fix-level', 'review']);
+    const plan = await makePlan(o, { cwd: dir, workdir: dir });
+    // The Dockerfile changes on disk once the analysis has read it: the host refuses the fix made from the old one.
+    const changed = DOCKERFILE.replace('install -y curl', 'install -y wget');
+    const real = localHost(plan);
+    const calls = [];
+    const host = {
+      ...real,
+      check: async (kind, text) => {
+        calls.push(`check ${kind}`);
+        if (kind === 'fix') await writeFile(dockerfile, changed);
+        return real.check(kind, text);
+      },
+      write: async (kind, text) => {
+        calls.push(`write ${kind}`);
+        return real.write(kind, text);
+      },
+    };
+    let err = '';
+    const code = await run(plan, { stdout: { write: () => {} }, stderr: { write: (s) => { err += s; } } }, host);
+    assert.equal(code, 3, err);
+    assert.match(err, /refused to write the fixed Dockerfile/);
+    assert.deepEqual(calls, ['check fix'], 'nothing written once a check fails');
+    assert.ok(!existsSync(join(dir, '.dockerignore')), '.dockerignore is not written');
+    assert.equal(await readFile(dockerfile, 'utf8'), changed);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}, { timeoutMs: 60_000 });
+
+test('cli: an interrupted run exits 130 for SIGINT and 143 for SIGTERM', async (t) => {
+  if (!isNode || process.platform === 'win32') t.skip('Node on a POSIX system only');
+  const { spawn } = await import('node:child_process');
+  const main = new URL('../cli/main.mjs', import.meta.url).href;
+  // An archive on stdin that never arrives keeps main waiting; "ready" once its handlers are in place.
+  const script = `const { main } = await import(${JSON.stringify(main)});
+const before = process.listenerCount('SIGTERM');
+const at = setInterval(() => { if (process.listenerCount('SIGTERM') > before) { clearInterval(at); process.stdout.write('ready\\n'); } }, 5);
+await main(['-'], { stdout: { write: () => {} }, stderr: { write: () => {} } });`;
+  for (const [signal, want] of [['SIGINT', 130], ['SIGTERM', 143]]) {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', script], { stdio: ['pipe', 'pipe', 'pipe'] });
+    let err = '';
+    child.stderr.on('data', (c) => { err += c; });
+    child.stdout.on('data', (c) => { if (String(c).includes('ready')) child.kill(signal); });
+    const killer = setTimeout(() => child.kill('SIGKILL'), 30_000);
+    const [code, sig] = await new Promise((resolve) => child.on('close', (c, s) => resolve([c, s])));
+    clearTimeout(killer);
+    assert.deepEqual([code, sig], [want, null], `${signal}: ${err}`);
+  }
+}, { timeoutMs: 60_000 });

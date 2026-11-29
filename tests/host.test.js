@@ -63,17 +63,17 @@ test('host: an output over its size limit is refused, per kind, and nothing is w
   const { existsSync, readFileSync } = await import('node:fs');
   const d = await planIn();
   try {
-    const h = localHost(d.plan);
+    // A host per case: a run writes each output once.
     for (const kind of ['json', 'sarif', 'markdown', 'fix', 'dockerignore']) {
-      const e = await assert.rejects(h.write(kind, 'x'.repeat(WRITE_LIMITS[kind] + 1)), { message: /over the limit of \d+/ }, kind);
+      const e = await assert.rejects(localHost(d.plan).write(kind, 'x'.repeat(WRITE_LIMITS[kind] + 1)), { message: /over the limit of \d+/ }, kind);
       // Not the user's mistake: the run ends with exit code 3.
       assert.ok(!(e instanceof InputError), `${kind}: not an input error`);
     }
     assert.ok(!existsSync(d.path('r.json')) && !existsSync(d.path('r.sarif')) && !existsSync(d.path('r.md')) && !existsSync(d.path('.dockerignore')));
     assert.equal(readFileSync(d.path('Dockerfile'), 'utf8'), DOCKERFILE);
     // Bytes, not characters: a multi-byte text is measured as it is written.
-    await assert.rejects(h.write('json', 'é'.repeat(WRITE_LIMITS.json / 2 + 1)), { message: /over the limit/ });
-    await h.write('json', '{}');
+    await assert.rejects(localHost(d.plan).write('json', 'é'.repeat(WRITE_LIMITS.json / 2 + 1)), { message: /over the limit/ });
+    await localHost(d.plan).write('json', '{}');
     assert.equal(readFileSync(d.path('r.json'), 'utf8'), '{}');
     assert.ok(WRITE_LIMITS.markdown > SUMMARY_LIMIT);
   } finally {
@@ -84,8 +84,9 @@ test('host: an output over its size limit is refused, per kind, and nothing is w
   try {
     const h = localHost(s.plan);
     await assert.rejects(h.write('markdown', 'x'.repeat(SUMMARY_LIMIT + 1)), { message: /job summary: \d+ bytes, over the limit of 1048576/ });
-    await h.write('markdown', 'a\n');
-    await h.write('markdown', 'b\n');
+    // Appended to, as the job summary is: two runs, one write each.
+    await localHost(s.plan).write('markdown', 'a\n');
+    await localHost(s.plan).write('markdown', 'b\n');
     assert.equal(readFileSync(s.path('r.md'), 'utf8'), 'a\nb\n');
   } finally {
     await s.remove();
@@ -237,7 +238,7 @@ RUN go build -o /out/app . && CGO_ENABLED=0 go build ./cmd/y
 RUN npm ci && yarn install && pnpm i
 RUN yarn
 RUN uv sync && poetry install && pdm install
-RUN tar xzf /tmp/a.tgz -C /opt
+RUN tar xzf /tmp/a.tgz -C /opt && tar xf "/tmp/it's.tgz"
 RUN apt-get update
 # between
 RUN apt-get install -y make
@@ -258,7 +259,7 @@ RUN chmod -R 755 /srv
     [{ op: 'append', ins: 7, command: "rm -f /tmp/a.tgz '/tmp/it'\\''s.tgz'" }, { op: 'append', ins: 7, command: 'strip /opt/bin/a' }],
     [{ op: 'append', ins: 7, command: "find '/usr/local/lib/python3.12' -name __pycache__ -type d -prune -exec rm -rf {} +" }],
     [{ op: 'merge', from: 8, to: 9 }, { op: 'append', ins: 9, command: 'apt-get clean' }, { op: 'append', ins: 9, command: 'rm -rf /var/lib/apt/lists/*' },
-      { op: 'append', ins: 9, command: 'apt-get purge -y --auto-remove make libc6-dev:amd64' }],
+      { op: 'append', ins: 9, command: 'apt-get purge -y --auto-remove make' }],
     [{ op: 'mount', ins: 1, value: 'type=cache,target=/root/.cache/pip' }],
     [{ op: 'flag', ins: 12, value: 'chmod=755' }, { op: 'body', ins: 13, text: 'chmod 755 /srv' }],
   ];
@@ -326,10 +327,9 @@ test('host: a .dockerignore only gains ignore patterns at its end', async (t) =>
 
   const d = await planIn({ dockerignore: '*.env\n' });
   try {
-    const h = localHost(d.plan);
-    await assert.rejects(h.write('dockerignore', '*.env\n!prod.env\n'), { message: /exception/ });
+    await assert.rejects(localHost(d.plan).write('dockerignore', '*.env\n!prod.env\n'), { message: /exception/ });
     assert.equal(readFileSync(d.path('.dockerignore'), 'utf8'), '*.env\n');
-    await h.write('dockerignore', '*.env\n**/.git\n');
+    await localHost(d.plan).write('dockerignore', '*.env\n**/.git\n');
     assert.equal(readFileSync(d.path('.dockerignore'), 'utf8'), '*.env\n**/.git\n');
   } finally {
     await d.remove();
@@ -523,12 +523,15 @@ test('host: a cache mount is accepted only at a cache the rules mount', async (t
   assert.deepEqual([...CACHE_MARKERS].sort(), JSON.parse(list[1].replace(/'/g, '"')).sort());
   const original = 'FROM node:22\nRUN npm ci\n';
   const mounted = (target) => fixRefusal(original, `FROM node:22\nRUN --mount=type=cache,target=${target} npm ci\n`);
-  // Every root cacheRoots can give a mount: a marker below any directory, or one directory in /tmp or /var/tmp.
+  // Every root cacheRoots can give a mount: a marker below any directory junk.js looks in, or an
+  // npm or build cache of engine/junk.js right under /tmp (never one under /var/tmp, which no row names).
   for (const marker of CACHE_MARKERS) {
     for (const target of [`/root/${marker}`, `/${marker}`, `/home/node/${marker}`, `/usr/local/share/${marker}`]) assert.equal(mounted(target), null, target);
   }
-  for (const target of ['/tmp/node-compile-cache', '/tmp/go-build123', '/var/tmp/npm-1.x']) assert.equal(mounted(target), null, target);
-  for (const target of ['/etc', '/', '/root', '/tmp', '/tmp/a/b', '/var/cache/apt', '/var/lib/apt', '/usr/bin', '/root/.npm/x',
+  for (const target of ['/tmp/node-compile-cache', '/tmp/go-build123', '/tmp/go-build', '/tmp/npm-1.x', '/tmp/yarn-x']) assert.equal(mounted(target), null, target);
+  for (const target of ['/etc/x/.npm', '/etc/.npm', '/var/lib/dpkg/.npm', '/usr/share/fonts/.cache/pip', '/a/b.egg-info/.npm',
+    '/tmp/app', '/tmp/pip-1', '/tmp/x', '/var/tmp/npm-1.x', '/var/tmp/x', '/tmp/npm-1/x', '/tmp/node-compile-cache-x',
+    '/etc', '/', '/root', '/tmp', '/tmp/a/b', '/var/cache/apt', '/var/lib/apt', '/usr/bin', '/root/.npm/x',
     '/root/.npm/../../etc', '/../.npm', '/./.npm', '/root//.npm', '/root/.npmx', '/root/x.npm', '/root/.npm,id=other', '/root/.npm,from=evil.example/x',
     '/tmp/..', '/var/tmp/.']) {
     assert.ok(mounted(target) !== null, target);
@@ -548,19 +551,38 @@ test('host: a cleanup removes no root, and globs only the directories the rules 
   const globbed = ['var/lib/apt/lists', 'etc/apk/cache', 'var/cache/apk', ...rpm, ...docRoots];
   assert.deepEqual([...CLEANUP_GLOB_DIRS].sort(), [...new Set(globbed)].sort());
 
-  const original = 'FROM debian:12\nRUN apt-get update && apt-get install -y curl\n';
-  const cleaned = (command) => fixRefusal(original, `FROM debian:12\nRUN apt-get update && apt-get install -y curl \\\n && ${command}\n`);
+  const install = "apt-get update && apt-get install -y curl make libc6-dev:amd64 && tar xzf /opt/data.tar.gz -C /opt && tar xf /tmp/a.tgz && unzip \"/tmp/it's.tgz\" '/x/[a]?.tgz'";
+  const original = `FROM debian:12\nRUN ${install}\n`;
+  const cleaned = (command) => fixRefusal(original, `FROM debian:12\nRUN ${install} \\\n && ${command}\n`);
   const accepted = [
     'rm -rf /var/lib/apt/lists/*', 'apt-get clean', `rm -rf ${CLEANUP_GLOB_DIRS.map((r) => `/${r}/*`).join(' ')}`,
-    'rm -rf /root/.cache/pip', "rm -rf '/tmp/pip-*'", 'rm -rf /root/.cache/pnpm /root/.local/share/pnpm/store', 'rm -rf /srv/app/.git /opq',
+    'rm -rf /root/.cache/pip', "rm -rf '/tmp/pip-*'", 'rm -rf /tmp/pip-build-x /tmp/npm-1 /tmp/yarn-2 /tmp/go-build3 /tmp/node-compile-cache',
+    'rm -rf /root/.cache/pnpm /root/.local/share/pnpm/store', 'rm -rf /go/pkg/mod/cache/download /usr/local/share/.cache/yarn',
+    'rm -rf /srv/app/.git /opt/x.git /.git /src/a/.svn /src/b/.hg /src/c/.bzr',
     "rm -rf '/home/a b/.npm'", 'rm -f /opt/data.tar.gz', "rm -f /tmp/a.tgz '/tmp/it'\\''s.tgz'", "rm -f '/x/[a]?.tgz'",
-    'strip /usr/bin/sq /usr/lib/x86_64-linux-gnu/libasan.so.8.0.0', "strip '/opt/a b/bin'",
+    'strip /usr/bin/sq /usr/lib/x86_64-linux-gnu/libasan.so.8.0.0', "strip '/opt/a b/bin'", 'strip /app', 'strip /usr/local/bin/x',
     'find /usr/local/lib/python3.13 -name __pycache__ -type d -prune -exec rm -rf {} +',
     "find '/usr/local/lib/python3.12' -name __pycache__ -type d -prune -exec rm -rf {} +",
-    'apt-get purge -y --auto-remove make libc6-dev:amd64',
+    'find /usr/local -name __pycache__ -type d -prune -exec rm -rf {} +',
+    // The packages the RUN's own apt-get install names, as engine/shell-words.js reduces them (no :arch).
+    'apt-get purge -y --auto-remove make libc6-dev', 'apt-get purge -y --auto-remove curl',
   ];
   for (const command of accepted) assert.equal(cleaned(command), null, command);
   const refused = [
+    // Not a cache, emptied directory, metadata or archive the rules remove: system directories and anything else.
+    'rm -rf /usr', 'rm -rf /etc', 'rm -rf /root', 'rm -rf /var/lib/dpkg', 'rm -rf /bin', 'rm -rf /lib', 'rm -rf /home',
+    'rm -rf /opq', 'rm -rf /var/lib/apt/lists', 'rm -rf /usr/share/doc', 'rm -rf /root/.cache', 'rm -rf /root/.npmrc',
+    'rm -rf /var/lib/apt/lists/* /etc', 'rm -rf /etc/x/.npm', 'rm -rf /etc/.git', 'rm -rf /var/lib/dpkg/.cache/pip', 'rm -rf /lib/modules/.git',
+    'rm -rf /tmp/app', 'rm -rf /var/tmp/pip-1', 'rm -rf /tmp/pip-1/x', 'rm -rf /opt/.github', 'rm -rf /srv/.git/objects',
+    // rm -f only of an archive an unpacker of this RUN names.
+    'rm -f /usr/bin/sudo', 'rm -f /opt/other.tar.gz', 'rm -f /opt/data.tar', 'rm -f /etc/passwd', 'rm -f /root/.cache/pip',
+    'rm -rf /opt/data.tar.gz', 'rm -f /var/lib/apt/lists/*', 'rm -fr /root/.npm', 'rm -r /root/.npm',
+    // strip only of files: no system directory, nothing junk.js never looks at.
+    'strip /usr', 'strip /usr/bin', 'strip /lib', 'strip /etc/x', 'strip /lib/modules/6/x.ko', 'strip /usr/lib/locale/x',
+    'find /etc/python -name __pycache__ -type d -prune -exec rm -rf {} +',
+    // purge only what this RUN installs.
+    'apt-get purge -y --auto-remove bash', 'apt-get purge -y --auto-remove libc6', 'apt-get purge -y --auto-remove make make',
+    'apt-get purge -y --auto-remove libc6-dev:amd64', 'apt-get purge -y --auto-remove make bash',
     'rm -rf /', 'rm -rf /*', 'rm -rf /x/*', 'rm -rf /usr/*', 'rm -rf /usr/share/*', 'rm -rf /var/lib/apt/*', 'rm -rf /tmp/*',
     'rm -rf //', 'rm -rf /.', 'rm -rf /..', 'rm -rf /x/..', 'rm -rf /x/../..', 'rm -rf /x//y', 'rm -rf /x/', "rm -rf '/'", "rm -rf '/'*",
     'rm -rf /var/lib/apt/lists/*/x', 'rm -rf /var/lib/apt/lists/**', 'rm -rf /var/lib/apt/lists*', 'rm -rf /var/lib/apt/lists/a*',
@@ -570,4 +592,151 @@ test('host: a cleanup removes no root, and globs only the directories the rules 
     'find /usr/local/lib /etc -name __pycache__ -type d -prune -exec rm -rf {} +',
   ];
   for (const command of refused) assert.ok(cleaned(command) !== null, command);
+});
+
+/** The quoted strings of the JavaScript array literal right after `prefix` in `source`. */
+function listAfter(source, prefix) {
+  const at = source.indexOf(prefix);
+  assert.ok(at >= 0, prefix);
+  const list = /^\[([^\]]*)\]/.exec(source.slice(at + prefix.length));
+  assert.ok(list, `${prefix} is followed by a list`);
+  return [...list[1].matchAll(/'([^']*)'/g)].map((m) => m[1]);
+}
+
+test('host: the cleanup operands are those of engine/rules.js and engine/junk.js', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { NEVER_JUNK, TMP_CACHES, VCS_DIRS, IGNORE_LINES, ARCHIVE_SUFFIXES, UNPACKERS, PACKAGE_LOGS } = await host();
+  const rules = await readText('engine/rules.js');
+  const junk = await readText('engine/junk.js');
+  assert.deepEqual([...NEVER_JUNK], listAfter(junk, 'const NEVER = pathMatcher('));
+  for (const category of Object.keys(TMP_CACHES)) {
+    const rows = listAfter(junk, `'${category}': pathMatcher(`).filter((p) => p.startsWith('tmp/')).map((p) => p.replace(/\/\*\*$/, ''));
+    assert.deepEqual([...TMP_CACHES[category]].sort(), rows.sort(), category);
+  }
+  // No other category's cache is taken by cacheRoots: pip-no-cache-dir and cache-mount call it, for these three.
+  assert.deepEqual([...rules.matchAll(/junkIn\(layer, \[([^\]]*)\]\);\n(?:.*\n){1,4}?.*cacheRoots/g)].flatMap((m) => [...m[1].matchAll(/'([^']*)'/g)].map((x) => x[1])).sort(),
+    Object.keys(TMP_CACHES).sort());
+  assert.ok(rules.includes("/^((?:var\\/)?tmp\\/[^/]+)\\//.exec(p)"), 'cacheRoots takes the directory under /tmp');
+  assert.deepEqual(listAfter(junk, "'source-archives': pathMatcher(").map((p) => p.replace(/^\*\*\/\*/, '')), [...ARCHIVE_SUFFIXES]);
+  assert.deepEqual([...UNPACKERS], listAfter(rules, 'const UNPACKERS = new Set('));
+  assert.ok(rules.includes('words.has(`/${p}`)'), 'remove-archive removes what an unpacker names');
+  assert.deepEqual([...VCS_DIRS], listAfter(rules, 'const kinds = '));
+  assert.ok(rules.includes(String.raw`/^(.*?\/?\.(?:git|svn|hg|bzr))(?:\/|$)/`), 'the metadata directories a RUN removes');
+  assert.ok(rules.includes("ops = [{ op: 'dockerignore', lines: kinds.map((k) => `**/${k}`) }]"));
+  assert.equal(rules.split("op: 'dockerignore'").length, 2, 'one rule adds to .dockerignore');
+  assert.deepEqual([...IGNORE_LINES], VCS_DIRS.map((k) => `**/${k}`));
+  assert.ok(rules.includes('const dpkg = named.filter((n) => n.startsWith(\'dpkg:\')).map((n) => n.slice(5));')
+    && rules.includes('.flatMap((ic) => ic.named.filter('), 'remove-compilers purges what the RUN installs');
+  assert.deepEqual(Object.fromEntries(Object.entries(PACKAGE_LOGS).map(([k, re]) => [k, String(re)])),
+    Object.fromEntries([.../const PACKAGE_LOGS = \{([^}]*)\}/.exec(rules)[1].matchAll(/(\w+): (\/.*\/),/g)].map((m) => [m[1], m[2]])));
+  assert.ok(rules.includes('command: `rm -rf ${paths.map((p) => quote(`/${p}`)).join(\' \')}`'), 'the logs are removed by name');
+  // Every cleanup command the rules write, up to its operands: a new one must be checked in cli/host.mjs as well.
+  const written = [...new Set([...rules.matchAll(/[`'](rm -r?f [^\n(`']*|strip [^\n(`']*|find [^\n(`']*|apt-get (?:purge|clean)[^\n(`']*)/g)].map((m) => m[1]))];
+  assert.deepEqual(written.sort(), ['apt-get clean', 'apt-get purge -y --auto-remove ${dpkg.join', 'find ${quote', 'rm -f ${named.sort',
+    'rm -rf ${[...roots].sort', 'rm -rf ${dirs.map', 'rm -rf ${paths.map', 'rm -rf ${roots.map', 'rm -rf /var/lib/apt/lists/*', 'strip ${paths.map'].sort());
+});
+
+test('host: a .dockerignore gains only the patterns a fix adds', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { ignoreRefusal, IGNORE_LINES } = await host();
+  assert.equal(ignoreRefusal('', `${IGNORE_LINES.join('\n')}\n`), null);
+  assert.equal(ignoreRefusal('a\r\n', 'a\r\n**/.hg\r\n**/.bzr\r\n'), null);
+  // Lines that leave out everything, or what the build needs, or bring back in what the file leaves out.
+  for (const line of ['*', '**', '/*', '**/*', '.', '/', './', '*/', '**/', 'node_modules', '.git', '**/.git/', ' **/.git', '**/.git ',
+    '**/.git\t', '**/.GIT', '**/.github', '!.env', '\u0085!.env', '﻿!.env', ' !.env', ' !.env', '\u0080**/.git', '**/.git\u0085',
+    '#**/.git', '**/.git\\']) {
+    assert.ok(ignoreRefusal('.env\n', `.env\n${line}\n`) !== null, JSON.stringify(line));
+  }
+  assert.ok(ignoreRefusal('', '**/.git\n**/.git\n') !== null, 'a line twice');
+});
+
+test('host: a fix adds no character that is not printable ASCII', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { fixRefusal } = await host();
+  const original = 'FROM debian:12\nRUN apt-get update && apt-get install -y curl\n';
+  const fixed = 'FROM debian:12\nRUN apt-get update && apt-get install -y curl \\\n && rm -rf /var/lib/apt/lists/*\n';
+  assert.equal(fixRefusal(original, fixed), null);
+  for (const c of ['﻿', '\u0085', ' ', ' ', ' ', '\u0080', '\u009f', '​', '　', 'а']) {
+    for (const text of [fixed.replace('RUN', `${c}RUN`), fixed.replace('&& rm', `&&${c}rm`), fixed.replace('curl \\', `curl${c} \\`),
+      fixed.replace('lists/*', `lists/*${c}`), fixed.replace('update &&', `update${c}&&`), `${fixed}${c}\n`]) {
+      assert.ok(fixRefusal(original, text) !== null, JSON.stringify(text));
+    }
+  }
+  // A word the Dockerfile has as it is stays as it was, also on a line a fix changes.
+  const accented = 'FROM debian:12\nRUN apt-get update && apt-get install -y curl && echo café\n';
+  assert.equal(fixRefusal(accented, accented.replace('café\n', 'café \\\n && rm -rf /var/lib/apt/lists/*\n')), null);
+  assert.ok(fixRefusal(accented, accented.replace('café\n', 'café  \\\n && rm -rf /var/lib/apt/lists/*\n')) !== null);
+});
+
+test('host: a fix that changes nothing is accepted as it is, even with no instruction', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { fixRefusal, localHost } = await host();
+  for (const text of [DOCKERFILE, '', '\n', '# only a comment\n', '# syntax=docker/dockerfile:1\n']) assert.equal(fixRefusal(text, text), null, JSON.stringify(text));
+  assert.ok(fixRefusal('', 'FROM x\n') !== null);
+  assert.ok(fixRefusal('# a\n', '# b\n') !== null);
+  const { readFileSync } = await import('node:fs');
+  const d = await planIn({ dockerfile: '﻿# nothing here\r\n' });
+  try {
+    await localHost(d.plan).write('fix', '﻿# nothing here\r\n');
+    assert.equal(readFileSync(d.path('Dockerfile'), 'utf8'), '﻿# nothing here\r\n');
+  } finally {
+    await d.remove();
+  }
+});
+
+test('host: each output is written once a run, and the job summary stays within its limit', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { localHost, SUMMARY_LIMIT } = await host();
+  const { readFileSync, statSync } = await import('node:fs');
+  const d = await planIn();
+  try {
+    const h = localHost(d.plan);
+    await h.write('json', '{}');
+    await assert.rejects(h.write('json', '{"a":1}'), { message: /second time/ });
+    assert.equal(readFileSync(d.path('r.json'), 'utf8'), '{}');
+    // A refused first write uses up its kind too.
+    await assert.rejects(h.write('fix', 'FROM evil\n'), { message: /refused/ });
+    await assert.rejects(h.write('fix', fixedDockerfile()), { message: /second time/ });
+    assert.equal(readFileSync(d.path('Dockerfile'), 'utf8'), DOCKERFILE);
+    await assert.rejects(h.write('other', ''), { message: /not an output kind/ });
+  } finally {
+    await d.remove();
+  }
+  const s = await planIn({ markdownAppend: true });
+  try {
+    const h = localHost(s.plan);
+    const chunk = 'a'.repeat(SUMMARY_LIMIT - 1) + '\n';
+    await h.write('markdown', chunk);
+    for (let i = 0; i < 4; i++) await assert.rejects(h.write('markdown', chunk), { message: /refused/ });
+    assert.equal(statSync(s.path('r.md')).size, SUMMARY_LIMIT);
+  } finally {
+    await s.remove();
+  }
+});
+
+test('host: a request whose operation is not a string is refused', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { localHost, serve } = await host();
+  const { EventEmitter } = await import('node:events');
+  const d = await planIn();
+  try {
+    const child = new EventEmitter();
+    const replies = [];
+    Object.assign(child, { connected: true, send: (m, cb) => { replies.push(m); cb(); } });
+    serve(child, localHost(d.plan));
+    const named = { toString: () => 'write' };
+    child.emit('message', { id: 1, op: named, args: ['json', '{}'] });
+    child.emit('message', { id: 2, op: ['write'], args: ['json', '{}'] });
+    child.emit('message', { id: 3, op: 'write', args: [['json'], '{}'] });
+    child.emit('message', { id: 4, op: 'write', args: [{ toString: () => 'json' }, '{}'] });
+    child.emit('message', { id: 5, op: '__proto__', args: [] });
+    child.emit('message', null);
+    for (let i = 0; i < 20 && replies.length < 6; i++) await new Promise((r) => setTimeout(r, 10));
+    assert.equal(replies.length, 6);
+    for (const r of replies) assert.deepEqual([r.ok, r.message], [false, 'request refused'], JSON.stringify(r));
+    const { existsSync } = await import('node:fs');
+    assert.ok(!existsSync(d.path('r.json')));
+  } finally {
+    await d.remove();
+  }
 });

@@ -261,7 +261,8 @@ export async function run(plan, io, host) {
       const target = o['fix-output'] ?? dockerfilePath;
       const changed = fixed.text !== result.ctx.model.text;
       // Read and work out everything first; nothing is written unless all of it was readable.
-      const fixText = changed ? restoreText(fixed.text, source) : null;
+      // --fix-output always leaves its file (a copy of the Dockerfile when nothing applies), so a step that reads it finds it; --fix leaves an unchanged Dockerfile alone.
+      const fixText = changed || o['fix-output'] !== undefined ? restoreText(fixed.text, source) : null;
       let ignoreNote = '';
       let ignoreText = null;
       if (fixed.dockerignore.length > 0) {
@@ -283,7 +284,7 @@ export async function run(plan, io, host) {
         .reduce((s, r) => s + r.prediction.bytes, 0);
       fixNote = changed || ignoreNote
         ? `Fixed ${target}: applied ${fixed.applied.join(', ')} (${fmt(saved)} predicted saving; rebuild to take effect)${ignoreNote}.`
-        : 'Nothing to fix automatically.';
+        : `Nothing to fix automatically.${fixText !== null ? ` ${target} is a copy of the Dockerfile.` : ''}`;
       for (const s of fixed.skipped) fixNote += `\nNot applied: ${s.id} (${s.reason}).`;
       const edited = report.alignment.editedLines;
       if (edited.length > 0) {

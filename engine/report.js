@@ -260,7 +260,7 @@ export function buildReport(result, options = {}) {
       compressedBytes: compressedKnown ? l.blobLength : null,
       sizePrecision: l.sizePrecision,
       wastedHere: wastedHere.get(l.index) ?? 0,
-      entryCount: l.fileEnd - l.fileStart,
+      entryCount: l.entryCount ?? l.fileEnd - l.fileStart,
       createdBy: h === null ? null : redactCreatedBy(h.createdBy),
       instruction: ins === null ? null : ins.index,
       line: ins === null ? null : ins.lineStart,

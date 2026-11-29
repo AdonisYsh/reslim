@@ -164,6 +164,8 @@
  * @property {number} tarBytes            uncompressed tar stream length. NOT equal to `docker history` SIZE, which
  *                                        is disk usage in 4 KiB blocks. history-json stores that SIZE here.
  * @property {number} contentBytes        Σ FileEntry.size for type 'file' in this layer
+ * @property {number} [entryCount]        every entry of the layer tar, also those the index leaves out (the root
+ *                                        directory, AUFS metadata); absent for history-json layers
  * @property {number} fileStart           files[fileStart, fileEnd) belong to this layer
  * @property {number} fileEnd
  * @property {number|null} history        matching HistoryEntry index; null on *every* layer when the

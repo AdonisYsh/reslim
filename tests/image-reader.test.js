@@ -2,6 +2,8 @@ import { test, assert } from './runner.js';
 import { indexImage, hashEntries, matchesCapture, normalizePath, layerDecompressor, registerLayerDecompressor, unregisterLayerDecompressor } from '../engine/image-reader.js';
 import { TarBuilder, buildImage, buildArchive, gzip, sha256Hex, concatBytes, headerBlock, putOctal, padded } from './helpers/tar-builder.js';
 import { buildElf, SAMPLE_SECTIONS } from './helpers/elf-builder.js';
+import { analyze } from '../engine/pipeline.js';
+import { buildReport } from '../engine/report.js';
 import { bytesToSource } from './helpers/source.js';
 
 const enc = new TextEncoder();
@@ -656,4 +658,19 @@ test('image-reader: files kept from pass 1 hash to what a second read of their l
   let opens = 0;
   await hashEntries({ ...source, open: (s, e) => { opens++; return source.open(s, e); } }, index, index.files.map((_, i) => i));
   assert.equal(opens, 0, 'nothing is read a second time');
+});
+
+test('image-reader: a layer\'s entryCount is every tar entry, the root directory and a hard link included', async () => {
+  const data = 'x'.repeat(1000);
+  const layer = tar((t) => t.dir('./').dir('usr/').dir('usr/bin/').file('usr/bin/perl', data, { mode: 0o755 })
+    .hardlink('usr/bin/perl5', 'usr/bin/perl').symlink('bin', 'usr/bin').file('etc/motd', 'hi\n'));
+  const built = await buildImage({ layers: [layer, tar((t) => t.file('app/x', 'y'))] });
+  const index = await indexImage(bytesToSource(built.tar), {});
+  assert.deepEqual(index.layers.map((l) => l.entryCount), [7, 1]);
+  const link = index.files.find((f) => f.path === 'usr/bin/perl5');
+  assert.deepEqual([link.type, link.size, link.linkTarget], ['hardlink', 0, 'usr/bin/perl'], 'the hard link is indexed, with no bytes of its own');
+  assert.equal(index.layers[0].contentBytes, 1000 + 3, 'the target\'s bytes are counted once');
+  assert.equal(index.layers[0].fileEnd - index.layers[0].fileStart, 6, 'the index leaves out the root directory only');
+  const { report } = buildReport(await analyze({ source: bytesToSource(built.tar) }), { now: new Date(0) });
+  assert.deepEqual(report.layers.map((l) => l.entryCount), [7, 1]);
 });

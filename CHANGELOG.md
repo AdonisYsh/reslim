@@ -62,6 +62,14 @@ covered and may change in any release.
 
 ### Security
 
+- Under `unshare` the analysis now gets a file system of its own too (a
+  minimal root, no host socket reachable) and runs without capabilities;
+  under both wrappers the run directory is read only apart from the work
+  directory, and only the files Node maps are shown, not their directories.
+- A `--fix` or `.dockerignore` change is written only when it is exactly a
+  shape reslim's rules make (cleanups of the paths they name, the packages
+  the same RUN installed, the ignore lines they add), in printable ASCII,
+  once per output; the job summary has a total cap.
 - The analysis process is locked down before it reads any input: only the
   built-in modules it needs can load, and sockets, `fetch`, process signals
   and native bindings are gone. On Linux it also runs in its own namespaces
@@ -110,6 +118,16 @@ covered and may change in any release.
 
 ### Fixed
 
+- A layer's `entryCount` counts every tar entry; it was one short (the root
+  directory was left out).
+- `--fix-output` always writes its file, a copy of the Dockerfile when no
+  fix applies.
+- Package-manager logs (apt, dpkg, apk, dnf/yum) written by a RUN are
+  removed together with that RUN's index cleanup, and offered for review
+  when they are all that is left.
+- The `__pycache__` cleanup no longer reaches bytecode the base image ships.
+- A `done` message sent just before the analysis process exits is no
+  longer lost.
 - `--max-savings` fails, instead of passing, when the Dockerfile does not
   match the image (or none was given, or it was edited after the build) and
   the image hides bytes a rule could act on; the headline says the saving

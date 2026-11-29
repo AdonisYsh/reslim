@@ -198,6 +198,21 @@ RUN chown 1000:1000 /app
 CMD ["curl"]
 `);
     assert.match(fixed.out, /Fixed .*Dockerfile\.fixed: applied R1, R2/);
+
+    // Nothing to fix: --fix-output still leaves its file, the Dockerfile as it was; --fix leaves the Dockerfile alone.
+    const clean = 'FROM testbase:1\nRUN apt-get update && apt-get install -y curl\nCMD ["curl"]\n';
+    const cleanFile = join(dir, 'Clean.Dockerfile');
+    const cleanOut = join(dir, 'Clean.fixed');
+    await writeFile(cleanFile, clean);
+    const none = await run([image, '-f', cleanFile, '--ignore', 'clean-apt-same-run,copy-chown', '--fix-output', cleanOut]);
+    assert.equal(none.code, 0, none.err);
+    assert.match(none.out, /Nothing to fix automatically/);
+    assert.equal(await readFile(cleanOut, 'utf8'), clean, '--fix-output writes the unchanged Dockerfile');
+    assert.equal(await readFile(cleanFile, 'utf8'), clean);
+    await rm(cleanOut);
+    assert.equal((await run([image, '-f', cleanFile, '--ignore', 'clean-apt-same-run,copy-chown', '--fix'])).code, 0);
+    assert.equal(await readFile(cleanFile, 'utf8'), clean, '--fix leaves an unchanged Dockerfile alone');
+    await assert.rejects(readFile(cleanOut, 'utf8'), 'in-place --fix writes no other file');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

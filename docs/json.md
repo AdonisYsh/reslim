@@ -77,7 +77,7 @@ always present and holds `null` when the value is unknown or does not apply.
 | `engineVersion` | string | Version of the analysis engine. |
 | `dockerfilePath` | string or null | The Dockerfile as named in annotations, relative to the working directory. |
 | `isolation` | object or null | What kept the analysis process from the rest of the system, as the four fields below. Null when the analysis ran without the supervisor. |
-| `isolation.netns` | `"bwrap"`, `"unshare"` or `"none"` | The wrapper that gave the analysis its own network namespace. `bwrap` also hides the host's Unix sockets; `unshare` does not; `none` means no namespace. |
+| `isolation.netns` | `"bwrap"`, `"unshare"` or `"none"` | The wrapper that gave the analysis its own network namespace. Both also give it a file system of its own, without the host's Unix sockets (see `mountns`); `none` means no namespace. |
 | `isolation.pidns` | boolean | The analysis has its own process namespace, so no process outside it can be signalled. |
 | `isolation.mountns` | boolean | The analysis has its own file system view, so no host Unix socket (the container engine's) is reachable. |
 | `isolation.lockdown` | boolean | The in-process lockdown is in place: network, signals and native bindings removed. False before Node 22.15. |
@@ -118,7 +118,7 @@ always present and holds `null` when the value is unknown or does not apply.
 | `compressedBytes` | bytes or null | Stored blob size; null unless `totals.compressedBytes` is set. |
 | `sizePrecision` | `"exact"` \| `"approximate"` | `approximate` for sizes taken from `docker history`. |
 | `wastedHere` | bytes | Stored in this layer and hidden by a later one. |
-| `entryCount` | integer | Tar entries in the layer. |
+| `entryCount` | integer | Every entry in the layer's tar, as `tar -t` lists them: the root directory `./`, hard links and metadata entries included. 0 when the sizes come from `docker history`. |
 | `createdBy` | string or null | The history command; build-argument values and credential-looking values are replaced by `***`. |
 | `instruction`, `line`, `lineEnd`, `keyword` | integer or null, string or null | The Dockerfile instruction that made the layer: index, first and last line, keyword. |
 | `alignConfidence` | `"normalized"` \| `"positional"` \| `"base"` \| `"none"` or null | How the layer was matched to its instruction. |
@@ -250,4 +250,4 @@ Only with `--baseline`: `baselineBytes` (the baseline's `totals.contentBytes`),
 
 Only with `--fix` or `--fix-output`: `target` (the file written), `applied`
 (recommendation ids), `skipped` (`{ id, reason }` entries) and `changed`
-(`false` when the Dockerfile text came out unchanged).
+(`false` when the Dockerfile text came out unchanged: `--fix-output` then still writes `target`, a copy of the Dockerfile, while `--fix` leaves the Dockerfile alone).

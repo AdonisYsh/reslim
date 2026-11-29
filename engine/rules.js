@@ -26,6 +26,12 @@
 //     when the two are adjacent (same commands, same order, one layer).
 //   - clean-apt-same-run, clean-apk-cache and pip-no-cache-dir fire on any RUN
 //     layer holding those files, whichever program wrote them.
+//   - clean-apt-same-run, clean-apk-cache and clean-rpm-cache also remove the package manager's own
+//     logs (/var/log/apt/*, dpkg.log, apk.log, dnf*.log, …) the RUN left, by name (`rm -rf` of the
+//     files), only when the layer's logs are all of that manager and no later instruction names a log.
+//     With an index or cache cleanup they ride in its (safe) rewrite; alone they are a review item.
+//   - remove-pycache starts its `find` at the directories holding this RUN's bytecode, never above
+//     bytecode an earlier layer (the base image) already has.
 //   - dockerignore-git is tier 2: builds that read git metadata would change.
 //   - base-swap-distroless skips interpreters (node, python, java, …).
 //
@@ -220,6 +226,46 @@ function indexCleanup(env, ins, readers, commands, what) {
   return { ops: [...merged.ops, ...cleanup(last)], why: null, last, extra };
 }
 
+// The logs a package manager writes into the RUN that runs it, by manager. A layer's `logs` finding is
+// taken out only when every file in it is one of these: its bytes are one number, claimed whole.
+const PACKAGE_LOGS = {
+  apt: /^var\/log\/(?:apt\/[^/]+|dpkg\.log|alternatives\.log)$/,
+  apk: /^var\/log\/apk\.log$/,
+  rpm: /^var\/log\/(?:dnf[\w.-]*\.log|yum\.log)$/,
+};
+const LOGS_ONLY_NOTE = 'The package manager\'s own history logs are removed, including entries a base image already held; nothing in this Dockerfile reads them.';
+// An instruction that mentions /var/log or one of those files may read them.
+const LOG_WORDS = /var\/log|\b(?:dpkg|alternatives|apk|yum|dnf[\w.-]*|history|term|eipp)\.log\b/;
+
+/**
+ * The package manager's own logs left in the layer of a RUN, and the `rm -rf` that takes them out
+ * at the end of the RUN (`last`: the RUN that ends up holding the cleanup), or null: the layer holds
+ * other logs too, or a later instruction names a log.
+ * @returns {{ claim: object, command: string, evidence: string[] }|null}
+ */
+function packageLogs(env, layer, kind, last) {
+  const found = env.junkIn(layer, ['logs']);
+  if (found.length !== 1 || found[0].partial) return null;
+  const paths = env.paths(found[0]).sort();
+  if (paths.length === 0 || !paths.every((p) => PACKAGE_LOGS[kind].test(p))) return null;
+  if (env.lineage.slice(env.pos.get(last.index) + 1).some((later) => LOG_WORDS.test(later.raw))) return null;
+  // A log the base image already has is written again by this RUN: its older entries go with the copy.
+  const earlier = new Set();
+  for (let i = 0; i < env.index.layers[layer].fileStart; i++) {
+    const e = env.index.files[i];
+    if (e.type === 'file' || e.type === 'hardlink') earlier.add(e.path);
+  }
+  const existed = paths.filter((p) => earlier.has(p));
+  return {
+    claim: claim('junk', found[0]),
+    command: `rm -rf ${paths.map((p) => quote(`/${p}`)).join(' ')}`,
+    evidence: [
+      `${fmt(found[0].bytes)} of package manager logs (${paths.slice(0, 3).map((p) => `/${p}`).join(', ')}${paths.length > 3 ? ', …' : ''}) are stored in this layer; nothing later in the Dockerfile names them.`,
+      ...(existed.length > 0 ? [`${existed.length === 1 ? `/${existed[0]} is` : `${existed.length} of them are`} also in an earlier layer: removing the copy this RUN wrote drops the earlier entries from the image too.`] : []),
+    ],
+  };
+}
+
 /** The cache directories holding these files, or null when one of them is in no known cache. */
 function cacheRoots(paths) {
   const roots = new Set();
@@ -405,13 +451,10 @@ function cleanApt(env) {
   const out = [];
   for (const [layer, ins] of runTargets(env)) {
     const found = env.junkIn(layer, ['apt-lists', 'apt-cache']);
-    if (found.length === 0) continue;
     const listBytes = sum(found.filter((j) => j.category === 'apt-lists').map((j) => j.bytes));
     const cacheBytes = sum(found.filter((j) => j.category === 'apt-cache').map((j) => j.bytes));
-    const commands = [];
-    if (cacheBytes > 0) commands.push('apt-get clean');
-    if (listBytes > 0) commands.push('rm -rf /var/lib/apt/lists/*');
-    const readers = indexReaders(env, ins, (other) => {
+    const index = listBytes + cacheBytes > 0;
+    const readers = !index ? [] : indexReaders(env, ins, (other) => {
       for (const an of env.commands(other)) {
         if (an.programName === null || !APT_PROGRAMS.has(an.programName)) continue;
         if (parseArgs(an.args).operands[0]?.word.text === 'update') return 'refreshes';
@@ -419,30 +462,40 @@ function cleanApt(env) {
       }
       return null;
     });
+    const logs = packageLogs(env, layer, 'apt', readers.length > 0 ? readers[readers.length - 1] : ins);
+    if (!index && logs === null) continue;
+    const commands = [];
+    if (cacheBytes > 0) commands.push('apt-get clean');
+    if (listBytes > 0) commands.push('rm -rf /var/lib/apt/lists/*');
+    if (logs !== null) commands.push(logs.command);
     const fix = indexCleanup(env, ins, readers, commands, 'the package lists');
     const span = env.lineage.slice(env.pos.get(ins.index), env.pos.get(fix.last.index) + 1);
     out.push({
       rule: 'clean-apt-same-run',
-      tier: 1,
-      title: readers.length === 0
-        ? `Remove the apt package lists in the RUN that downloads them (${lines(ins)})`
-        : `Run apt-get update and the installs that use it as one RUN, and remove the package lists at its end (lines ${ins.lineStart}–${fix.last.lineEnd})`,
+      // The logs alone are a review item: nothing here is cache, and a Dockerfile that cleans its index is already safe.
+      tier: index ? 1 : 2,
+      title: !index
+        ? `Remove the apt logs in the RUN that writes them (${lines(ins)})`
+        : readers.length === 0
+          ? `Remove the apt package lists in the RUN that downloads them (${lines(ins)})`
+          : `Run apt-get update and the installs that use it as one RUN, and remove the package lists at its end (lines ${ins.lineStart}–${fix.last.lineEnd})`,
       // The files are in this layer whoever ran apt (a wrapper script, `playwright install --with-deps`).
       instructions: fix.ops !== null && readers.length > 0 ? span.map((i) => i.index) : [ins.index],
       layers: [layer],
-      claims: [...found.map((j) => claim('junk', j)), ...fix.extra.map((w) => claim('waste', w))],
+      claims: [...found.map((j) => claim('junk', j)), ...(logs ? [logs.claim] : []), ...fix.extra.map((w) => claim('waste', w))],
       predict: exact,
       cache: fix.ops !== null && readers.length > 0 ? 'may-slow' : 'none',
       cacheReason: fix.ops !== null && readers.length > 0 ? `lines ${ins.lineStart}–${fix.last.lineEnd} rebuild together whenever any of them changes` : null,
-      breakage: null,
+      breakage: index ? null : LOGS_ONLY_NOTE,
       evidence: [
         ...(listBytes > 0 ? [`${fmt(listBytes)} of package lists under /var/lib/apt/lists are stored in this layer.`] : []),
         ...(cacheBytes > 0 ? [`${fmt(cacheBytes)} of downloaded packages under /var/cache/apt are stored in this layer.`] : []),
-        readers.length === 0
+        ...(!index ? [] : [readers.length === 0
           ? 'The lists are only read by apt-get install; a later install must run apt-get update first.'
           : `The RUN on ${lines(readers[0])} installs from these lists, so they can only be removed once it has run: in the same RUN. `
-            + 'It also stops a cached apt-get update layer from serving an install weeks later.',
-        ...(env.alignment.builder === 'buildkit'
+            + 'It also stops a cached apt-get update layer from serving an install weeks later.']),
+        ...(logs ? logs.evidence : []),
+        ...(index && env.alignment.builder === 'buildkit'
           ? ['BuildKit can keep the lists between builds instead with --mount=type=cache,target=/var/lib/apt/lists.'] : []),
       ],
       ops: fix.ops,
@@ -456,9 +509,9 @@ function cleanApk(env) {
   const out = [];
   for (const [layer, ins] of runTargets(env)) {
     const found = env.junkIn(layer, ['apk-cache']);
-    if (found.length === 0) continue;
     const dirs = [...new Set(found.flatMap((j) => env.paths(j)).map((p) => (p.startsWith('etc/apk/cache/') ? '/etc/apk/cache' : '/var/cache/apk')))].sort();
-    const readers = indexReaders(env, ins, (other) => {
+    const index = sum(found.map((j) => j.bytes)) > 0;
+    const readers = !index ? [] : indexReaders(env, ins, (other) => {
       for (const an of env.commands(other)) {
         if (an.programName !== 'apk') continue;
         const parsed = parseArgs(an.args);
@@ -468,26 +521,35 @@ function cleanApk(env) {
       }
       return null;
     });
-    const fix = indexCleanup(env, ins, readers, [`rm -rf ${dirs.map((d) => `${d}/*`).join(' ')}`], 'the index');
+    const logs = packageLogs(env, layer, 'apk', readers.length > 0 ? readers[readers.length - 1] : ins);
+    if (!index && logs === null) continue;
+    const commands = index ? [`rm -rf ${dirs.map((d) => `${d}/*`).join(' ')}`] : [];
+    if (logs !== null) commands.push(logs.command);
+    const fix = indexCleanup(env, ins, readers, commands, 'the index');
     const merged = fix.ops !== null && readers.length > 0;
     out.push({
       rule: 'clean-apk-cache',
-      tier: 1,
-      title: readers.length === 0
-        ? `Remove the apk index cache in the RUN that downloads it (${lines(ins)})`
-        : `Run apk update and the installs that use it as one RUN, and remove the index at its end (lines ${ins.lineStart}–${fix.last.lineEnd})`,
+      // The logs alone are a review item: nothing here is cache, and a Dockerfile that cleans its index is already safe.
+      tier: index ? 1 : 2,
+      title: !index
+        ? `Remove the apk log in the RUN that writes it (${lines(ins)})`
+        : readers.length === 0
+          ? `Remove the apk index cache in the RUN that downloads it (${lines(ins)})`
+          : `Run apk update and the installs that use it as one RUN, and remove the index at its end (lines ${ins.lineStart}–${fix.last.lineEnd})`,
       instructions: merged ? env.lineage.slice(env.pos.get(ins.index), env.pos.get(fix.last.index) + 1).map((i) => i.index) : [ins.index],
       layers: [layer],
-      claims: [...found.map((j) => claim('junk', j)), ...fix.extra.map((w) => claim('waste', w))],
+      claims: [...found.map((j) => claim('junk', j)), ...(logs ? [logs.claim] : []), ...fix.extra.map((w) => claim('waste', w))],
       predict: exact,
       cache: merged ? 'may-slow' : 'none',
       cacheReason: merged ? `lines ${ins.lineStart}–${fix.last.lineEnd} rebuild together whenever any of them changes` : null,
-      breakage: null,
+      breakage: index ? null : LOGS_ONLY_NOTE,
       evidence: [
-        `${fmt(sum(found.map((j) => j.bytes)))} of apk index files under ${dirs.join(' and ')} are stored in this layer.`,
-        readers.length === 0
-          ? 'apk add --no-cache avoids writing the index at all; apk update writes it.'
-          : `The RUN on ${lines(readers[0])} installs from this index, so it can only be removed once that has run: in the same RUN.`,
+        ...(!index ? [] : [
+          `${fmt(sum(found.map((j) => j.bytes)))} of apk index files under ${dirs.join(' and ')} are stored in this layer.`,
+          readers.length === 0
+            ? 'apk add --no-cache avoids writing the index at all; apk update writes it.'
+            : `The RUN on ${lines(readers[0])} installs from this index, so it can only be removed once that has run: in the same RUN.`]),
+        ...(logs ? logs.evidence : []),
       ],
       ops: fix.ops,
       why: fix.why,
@@ -1165,6 +1227,41 @@ function removePyDevDeps(env) {
   return out;
 }
 
+// The most `find` commands a bytecode cleanup is split into: past that the directories are too scattered to name.
+const MAX_PYCACHE_FINDS = 8;
+const BYTECODE = /(?:^|\/)__pycache__(?:\/|$)|\.py[co]$/;
+
+/**
+ * The directories whose __pycache__ directories one RUN removes, or why there are none. Each bytecode
+ * file the layer holds is covered by the highest directory above its __pycache__ (from the
+ * site-packages or dist-packages directory down) that holds no bytecode of an earlier layer: a find
+ * over a directory removes all of it, and the base image's bytecode is no gain (it stays in the
+ * base layer) and slows the start.
+ * @param {string[]} paths   the layer's bytecode files
+ * @param {Set<string>} held  every directory above a bytecode file of the earlier layers
+ */
+function pycacheRoots(paths, held) {
+  const unsafe = (dir) => held.has(dir);
+  const roots = new Set();
+  for (const p of paths) {
+    const parts = p.split('/');
+    const at = parts.indexOf('__pycache__');
+    if (at < 0) return { roots: null, why: 'some of the bytecode is not in a __pycache__ directory' };
+    // The cache directory itself is the narrowest directory a find can start from.
+    const candidates = [];
+    const top = Math.max(parts.lastIndexOf('site-packages', at), parts.lastIndexOf('dist-packages', at));
+    for (let k = top >= 0 ? top + 1 : at; k <= at + 1; k++) if (k >= 2) candidates.push(parts.slice(0, k).join('/'));
+    const root = candidates.find((c) => !unsafe(c));
+    if (root === undefined) return { roots: null, why: 'an earlier layer holds bytecode in the same __pycache__ directory' };
+    roots.add(root);
+  }
+  // A directory inside another one in the set is covered by it.
+  const all = [...roots].sort();
+  const kept = all.filter((r) => !all.some((o) => o !== r && r.startsWith(`${o}/`)));
+  if (kept.length > MAX_PYCACHE_FINDS) return { roots: null, why: 'the base image holds bytecode among this RUN\'s, in too many directories to name' };
+  return { roots: kept, why: null };
+}
+
 function removePycache(env) {
   const out = [];
   for (const [layer, ins] of runTargets(env)) {
@@ -1172,6 +1269,14 @@ function removePycache(env) {
     if (found.length === 0) continue;
     if (!env.commands(ins).some((an) => pipArgs(an) !== null && installCommand(an) !== null)) continue;
     const paths = found.flatMap((j) => env.paths(j));
+    const held = new Set();
+    for (let k = 0; k < env.index.layers[layer].fileStart; k++) {
+      const e = env.index.files[k];
+      if ((e.type !== 'file' && e.type !== 'hardlink' && e.type !== 'symlink') || !BYTECODE.test(e.path)) continue;
+      const parts = e.path.split('/');
+      for (let n = 1; n < parts.length; n++) held.add(parts.slice(0, n).join('/'));
+    }
+    const { roots, why } = pycacheRoots(paths, held);
     let common = paths[0].split('/').slice(0, -1);
     for (const p of paths) {
       const parts = p.split('/');
@@ -1180,7 +1285,7 @@ function removePycache(env) {
       common = common.slice(0, k);
     }
     while (common.length > 0 && common[common.length - 1] === '__pycache__') common.pop();
-    const dir = `/${common.join('/')}`;
+    const where = `/${common.join('/')}`;
     out.push({
       rule: 'remove-pycache',
       tier: 2,
@@ -1193,12 +1298,12 @@ function removePycache(env) {
       cacheReason: null,
       breakage: 'Python recompiles each module it imports at every container start (slower start, more CPU), and again on every start when the directory is not writable by the run-time user.',
       evidence: [
-        `${fmt(sum(found.map((j) => j.bytes)))} of .pyc files under ${dir} are stored in this layer.`,
+        `${fmt(sum(found.map((j) => j.bytes)))} of .pyc files under ${where} are stored in this layer.`,
         'PYTHONDONTWRITEBYTECODE=1 during the install avoids writing them in the first place.',
       ],
-      ops: common.length >= 2
-        ? [{ op: 'append', ins: ins.index, command: `find ${quote(dir)} -name __pycache__ -type d -prune -exec rm -rf {} +` }] : null,
-      why: 'the bytecode is spread over the whole filesystem',
+      ops: roots === null ? null
+        : roots.map((r) => `/${r}`).map((dir) => ({ op: 'append', ins: ins.index, command: `find ${quote(dir)} -name __pycache__ -type d -prune -exec rm -rf {} +` })),
+      why: why ?? 'the bytecode is spread over the whole filesystem',
     });
   }
   return out;
@@ -1208,32 +1313,41 @@ function cleanRpm(env) {
   const out = [];
   for (const [layer, ins] of runTargets(env)) {
     const found = env.junkIn(layer, ['rpm-cache']);
-    if (found.length === 0) continue;
     const dirs = [...new Set(found.flatMap((j) => env.paths(j)).map((p) => `/${p.split('/').slice(0, 3).join('/')}`))].sort();
     const program = env.programs(ins).find((p) => RPM_PROGRAMS.includes(p)) ?? null;
     // A later RUN that calls the package manager downloads the metadata again into its own
     // layer: the cache is gone for good only when they run as one RUN that ends by removing it.
-    const readers = indexReaders(env, ins, (other) => (env.hasProgram(other, RPM_PROGRAMS) ? 'needs' : null));
-    const fix = indexCleanup(env, ins, readers, [`rm -rf ${dirs.map((d) => `${d}/*`).join(' ')}`], 'the metadata');
+    const index = sum(found.map((j) => j.bytes)) > 0;
+    const readers = !index ? [] : indexReaders(env, ins, (other) => (env.hasProgram(other, RPM_PROGRAMS) ? 'needs' : null));
+    const logs = packageLogs(env, layer, 'rpm', readers.length > 0 ? readers[readers.length - 1] : ins);
+    if (!index && logs === null) continue;
+    const commands = index ? [`rm -rf ${dirs.map((d) => `${d}/*`).join(' ')}`] : [];
+    if (logs !== null) commands.push(logs.command);
+    const fix = indexCleanup(env, ins, readers, commands, 'the metadata');
     const merged = fix.ops !== null && readers.length > 0;
     out.push({
       rule: 'clean-rpm-cache',
-      tier: 1,
-      title: readers.length === 0
-        ? `Remove the package manager's cache in the RUN that fills it (${lines(ins)})`
-        : `Run the package manager's steps as one RUN and remove its cache at the end (lines ${ins.lineStart}–${fix.last.lineEnd})`,
+      // The logs alone are a review item: nothing here is cache, and a Dockerfile that cleans its index is already safe.
+      tier: index ? 1 : 2,
+      title: !index
+        ? `Remove the package manager's log in the RUN that writes it (${lines(ins)})`
+        : readers.length === 0
+          ? `Remove the package manager's cache in the RUN that fills it (${lines(ins)})`
+          : `Run the package manager's steps as one RUN and remove its cache at the end (lines ${ins.lineStart}–${fix.last.lineEnd})`,
       instructions: merged ? env.lineage.slice(env.pos.get(ins.index), env.pos.get(fix.last.index) + 1).map((i) => i.index) : [ins.index],
       layers: [layer],
-      claims: [...found.map((j) => claim('junk', j)), ...fix.extra.map((w) => claim('waste', w))],
+      claims: [...found.map((j) => claim('junk', j)), ...(logs ? [logs.claim] : []), ...fix.extra.map((w) => claim('waste', w))],
       predict: exact,
       cache: merged ? 'may-slow' : 'none',
       cacheReason: merged ? `lines ${ins.lineStart}–${fix.last.lineEnd} rebuild together whenever any of them changes` : null,
-      breakage: null,
+      breakage: index ? null : LOGS_ONLY_NOTE,
       evidence: [
-        `${fmt(sum(found.map((j) => j.bytes)))} of repository metadata and downloaded packages under ${dirs.join(', ')} are stored in this layer.`,
-        readers.length === 0
-          ? `${program ?? 'The package manager'} downloads the metadata again when it next needs it.`
-          : `The RUN on ${lines(readers[0])} calls ${program ?? 'the package manager'} again, which would download the metadata a second time into its own layer.`,
+        ...(!index ? [] : [
+          `${fmt(sum(found.map((j) => j.bytes)))} of repository metadata and downloaded packages under ${dirs.join(', ')} are stored in this layer.`,
+          readers.length === 0
+            ? `${program ?? 'The package manager'} downloads the metadata again when it next needs it.`
+            : `The RUN on ${lines(readers[0])} calls ${program ?? 'the package manager'} again, which would download the metadata a second time into its own layer.`]),
+        ...(logs ? logs.evidence : []),
       ],
       ops: fix.ops,
       why: fix.why,
@@ -1596,7 +1710,7 @@ export function runRules(ctx, options = {}) {
       if (ignore.has(d.rule)) continue;
       d.prediction = d.predict(d.claims, find);
       if (d.claims.length > 0 && bound(d.prediction) === 0) continue; // saves nothing: noise
-      const floor = d.tier === 2 ? REVIEW_FLOOR : d.tier === 1 ? SAFE_FLOOR : 0;
+      const floor = d.floor ?? (d.tier === 2 ? REVIEW_FLOOR : d.tier === 1 ? SAFE_FLOOR : 0);
       if (d.claims.length > 0 && bound(d.prediction) < floor && bound(d.prediction) < SMALL_SHARE * imageBytes) continue;
       // The first option whose rewrite verifies wins.
       let rewrites = null;

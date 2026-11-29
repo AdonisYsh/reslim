@@ -226,7 +226,7 @@
         "compressedBytes": { "$ref": "#/$defs/nullableBytes", "description": "The stored blob size; null unless totals.compressedBytes is set." },
         "sizePrecision": { "enum": ["exact", "approximate"], "description": "'approximate' for sizes from docker history rather than from the layer tar." },
         "wastedHere": { "$ref": "#/$defs/bytes", "description": "Bytes stored in this layer and hidden by a later one." },
-        "entryCount": { "$ref": "#/$defs/bytes" },
+        "entryCount": { "$ref": "#/$defs/bytes", "description": "Every entry in the layer's tar, as tar -t lists them (the root directory and hard links included); 0 when sizes come from docker history." },
         "createdBy": { "$ref": "#/$defs/nullableString", "description": "The history command with build-argument values and credential-looking values replaced by '***'." },
         "instruction": { "$ref": "#/$defs/nullableIndex", "description": "Index of the Dockerfile instruction that made the layer." },
         "line": { "$ref": "#/$defs/nullableLine", "description": "First Dockerfile line of that instruction." },

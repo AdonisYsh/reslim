@@ -16,8 +16,10 @@
     "remove-compilers"
   ],
   "mustNotRecommend": [
-    "clean-apt-same-run",
     "merge-create-delete"
+  ],
+  "reviewOnly": [
+    "clean-apt-same-run"
   ],
   "safeBytes": 0
 }

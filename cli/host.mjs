@@ -13,13 +13,16 @@
 // What the analysis asks to write is held to what it could be if the analysis
 // had not been subverted by the image or Dockerfile it reads: no output over its
 // size limit, a Dockerfile fix only of the kinds reslim's fixes make to the
-// Dockerfile as the supervisor reads it itself (`fixRefusal`), and a
-// .dockerignore only with ignore patterns added at its end (`ignoreRefusal`).
-// A refused write is an Error, not an InputError: the run ends with exit code 3.
+// Dockerfile as the supervisor reads it itself (`fixRefusal`), a .dockerignore
+// only with the patterns a fix adds at its end (`ignoreRefusal`), and each
+// output at most once a run. A refused write is an Error, not an InputError:
+// the run ends with exit code 3.
 
 import { appendFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parseDockerfile } from '../engine/dockerfile.js';
+import { pathMatcher } from '../engine/path-glob.js';
+import { installCommand, runSegments } from '../engine/shell-words.js';
 import { InputError, findEngine, inspectBase, isImageReference, readTextFile, saveImage, writeFileAtomic } from './acquire.mjs';
 
 /**
@@ -49,6 +52,10 @@ export function localHost(plan) {
   let engine;
   /** @type {Promise<Set<string>>|undefined} */
   let bases;
+  // cli/main.mjs writes each output once: a second request of a kind is refused, whatever came of
+  // the first, and the job summary never grows past SUMMARY_LIMIT in one run.
+  const asked = new Set();
+  let summaryBytes = 0;
   const host = {
     async engine() {
       if (engine === undefined) {
@@ -77,11 +84,20 @@ export function localHost(plan) {
     },
     async write(kind, text) {
       if (typeof text !== 'string') throw new TypeError('text expected');
+      if (typeof kind !== 'string' || !KINDS.includes(kind)) throw new Error('refused to write: not an output kind');
+      if (asked.has(kind)) throw new Error(`refused to write the ${kind} output a second time`);
+      asked.add(kind);
       const append = kind === 'markdown' && plan.outputs.markdownAppend;
-      const limit = append ? SUMMARY_LIMIT : KINDS.includes(kind) ? WRITE_LIMITS[kind] : 0;
+      const limit = append ? SUMMARY_LIMIT : WRITE_LIMITS[kind];
       const bytes = Buffer.byteLength(text);
       if (bytes > limit) {
         throw new Error(`refused to write the ${append ? 'job summary' : `${kind} output`}: ${bytes} bytes, over the limit of ${limit}`);
+      }
+      if (append) {
+        if (summaryBytes + bytes > SUMMARY_LIMIT) {
+          throw new Error(`refused to write the job summary: ${summaryBytes + bytes} bytes in this run, over the limit of ${SUMMARY_LIMIT}`);
+        }
+        summaryBytes += bytes;
       }
       if (kind === 'dockerignore') {
         if (plan.outputs.fix === null || plan.dockerignore === null) throw new InputError('this run does not write .dockerignore');
@@ -175,7 +191,7 @@ const OPS = {
   saveImage: () => [],
   inspectBase: ([ref, platform]) => (typeof ref === 'string' && ref.length <= 512 && (platform == null || (typeof platform === 'string' && platform.length <= 64))
     ? [ref, platform ?? null] : null),
-  write: ([kind, text]) => (KINDS.includes(kind) && typeof text === 'string' ? [kind, text] : null),
+  write: ([kind, text]) => (typeof kind === 'string' && KINDS.includes(kind) && typeof text === 'string' ? [kind, text] : null),
 };
 
 // The flags the engine's `sub` edits insert right after an install or build command
@@ -203,17 +219,121 @@ const withoutInserted = (text) => {
   return t;
 };
 
-// The commands a fix may add at the end of a RUN: removing a cache or an archive, stripping
-// binaries, purging packages. Every path is an absolute, literal path: no expansion, no quoting
-// beyond single quotes, so nothing in it can be a command (`literalPaths`).
+// The commands a fix may add at the end of a RUN, each only with the operands its rule writes
+// (engine/rules.js): `apt-get clean`; `rm -rf` of a cache, an emptied package or doc directory or
+// version-control metadata; `rm -f` of an archive the same RUN unpacks; `strip` of binaries;
+// `find <dir> … __pycache__ …`; `apt-get purge` of packages the same RUN installs. Every path is an
+// absolute, literal path: no expansion, no quoting beyond single quotes, so nothing in it can be a
+// command (`literalPaths`). Each check gets the words after the command and the RUN of the
+// Dockerfile the command was added to.
 const PATHS = String.raw`((?:[ \t]+(?:[\w@%+=:,./*-]|'[^']*'|\\')+)+)`;
 const CLEANUPS = [
-  [String.raw`apt-get[ \t]+clean`, null],
-  [String.raw`rm[ \t]+-r?f${PATHS}`, { glob: true }],
-  [String.raw`strip${PATHS}`, {}],
-  [String.raw`find${PATHS}[ \t]+-name[ \t]+__pycache__[ \t]+-type[ \t]+d[ \t]+-prune[ \t]+-exec[ \t]+rm[ \t]+-rf[ \t]+\{\}[ \t]+\+`, { one: true, depth: 2 }],
-  [String.raw`apt-get[ \t]+purge[ \t]+-y[ \t]+--auto-remove(?:[ \t]+[a-z0-9][a-z0-9+.:~-]*)+`, null],
-].map(([s, paths]) => [new RegExp(`^${s}$`), paths]);
+  [String.raw`apt-get[ \t]+clean()`, () => true],
+  [String.raw`rm[ \t]+-rf${PATHS}`, (text) => literalPaths(text)?.every(removableDir) ?? false],
+  [String.raw`rm[ \t]+-f${PATHS}`, (text, o) => literalPaths(text)?.every((p) => !p.star && isArchive(p.path) && unpacked(o).has(p.path)) ?? false],
+  [String.raw`strip${PATHS}`, (text) => literalPaths(text)?.every(strippable) ?? false],
+  [String.raw`find${PATHS}[ \t]+-name[ \t]+__pycache__[ \t]+-type[ \t]+d[ \t]+-prune[ \t]+-exec[ \t]+rm[ \t]+-rf[ \t]+\{\}[ \t]+\+`,
+    (text) => {
+      const ps = literalPaths(text);
+      return ps !== null && ps.length === 1 && !ps[0].star && ps[0].names.length >= 2 && !neverJunkUnder(ps[0].names);
+    }],
+  [String.raw`apt-get[ \t]+purge[ \t]+-y[ \t]+--auto-remove((?:[ \t]+[a-z0-9][a-z0-9+.:~-]*)+)`, (text, o) => {
+    const names = words(text);
+    const installed = aptInstalled(o);
+    return new Set(names).size === names.length && names.every((n) => installed.has(n));
+  }],
+].map(([s, check]) => [new RegExp(`^${s}$`), check]);
+
+// The paths engine/junk.js never takes for junk (its NEVER list): no rule removes or strips
+// anything there. A change there must be made here as well.
+export const NEVER_JUNK = Object.freeze(['usr/lib/locale/**', 'usr/share/zoneinfo/**', 'usr/share/ca-certificates/**', 'etc/**',
+  'usr/share/python-wheels/**', '**/ensurepip/_bundled/**', '**/*.jar', '**/*.zip', '**/*.egg-info/**',
+  '**/*.dist-info/**', '**/node_modules/**/package.json', 'usr/share/terminfo/**', 'lib/apk/db/**',
+  'var/lib/dpkg/**', 'var/lib/apt/extended_states', 'usr/lib/*/gconv/**', 'usr/share/misc/magic*',
+  'usr/share/mime/**', 'usr/share/fonts/**', 'lib/modules/**', 'usr/share/common-licenses/**']);
+const neverJunk = pathMatcher(NEVER_JUNK);
+/** True when no file below the directory `names` can be junk. */
+const neverJunkUnder = (names) => neverJunk(`${names.join('/')}/f`);
+
+// The caches engine/junk.js finds right under /tmp, by category ('pip-cache', 'npm-cache',
+// 'build-cache' rows `tmp/<name>/**`): with no cache marker in their path, engine/rules.js
+// cacheRoots takes the directory under /tmp for the cache. A change there must be made here as well.
+export const TMP_CACHES = Object.freeze({
+  'pip-cache': Object.freeze(['tmp/pip-*']),
+  'npm-cache': Object.freeze(['tmp/node-compile-cache', 'tmp/npm-*', 'tmp/yarn-*']),
+  'build-cache': Object.freeze(['tmp/go-build*']),
+});
+// pip-no-cache-dir and cache-mount remove any of them; cache-mount mounts only its own categories'.
+const tmpCacheRemoved = pathMatcher(Object.values(TMP_CACHES).flat());
+const tmpCacheMounted = pathMatcher([...TMP_CACHES['npm-cache'], ...TMP_CACHES['build-cache']]);
+
+// Version-control metadata (engine/rules.js dockerignoreGit): removed after a clone as the first
+// directory of a path whose name ends in one of these, kept out of the context as `**/<name>`.
+export const VCS_DIRS = Object.freeze(['.git', '.svn', '.hg', '.bzr']);
+/** The lines a fix adds to .dockerignore, and nothing else. */
+export const IGNORE_LINES = Object.freeze(VCS_DIRS.map((k) => `**/${k}`));
+
+// The archives engine/junk.js finds ('source-archives'), and the programs engine/rules.js
+// removeArchive reads their names from (UNPACKERS): a fix removes an archive only when an argument
+// of one of these in the same RUN names it. A change there must be made here as well.
+export const ARCHIVE_SUFFIXES = Object.freeze(['.tar', '.tar.gz', '.tgz', '.tar.xz', '.txz', '.tar.bz2', '.tbz2', '.tar.zst',
+  '.deb', '.rpm', '.apk', '.whl', '.gem', '.crate']);
+export const UNPACKERS = Object.freeze(['tar', 'bsdtar', 'unzip', 'gunzip', 'dpkg', 'rpm', 'apk', 'pip', 'pip3', 'gem', 'unxz', '7z']);
+const isArchive = (path) => ARCHIVE_SUFFIXES.some((s) => path.endsWith(s));
+
+// The directories right under / (and the other usual ones): `strip` of a directory is no binary.
+const SYSTEM_DIRS = new Set(['bin', 'boot', 'dev', 'etc', 'home', 'lib', 'lib32', 'lib64', 'libx32', 'media', 'mnt', 'opt', 'proc',
+  'root', 'run', 'sbin', 'srv', 'sys', 'tmp', 'usr', 'var']);
+
+// The logs a package manager writes, which a fix removes by name in the RUN that ran it
+// (engine/rules.js PACKAGE_LOGS). A change there must be made here as well.
+export const PACKAGE_LOGS = Object.freeze({
+  apt: /^var\/log\/(?:apt\/[^/]+|dpkg\.log|alternatives\.log)$/,
+  apk: /^var\/log\/apk\.log$/,
+  rpm: /^var\/log\/(?:dnf[\w.-]*\.log|yum\.log)$/,
+});
+const isPackageLog = (names) => Object.values(PACKAGE_LOGS).some((re) => re.test(names.join('/')));
+
+/** True when the path `names` names a cache directory: one ending in a marker. */
+const atMarker = (names) => {
+  const path = names.join('/');
+  return CACHE_MARKERS.some((m) => path === m || path.endsWith(`/${m}`));
+};
+
+/**
+ * One `rm -rf` operand a rule writes: a glob of CLEANUP_GLOB_DIRS, a cache, version-control
+ * metadata, or a package manager's log.
+ */
+function removableDir(p) {
+  if (p.star) return CLEANUP_GLOB_DIRS.includes(p.names.slice(0, -1).join('/'));
+  if (neverJunkUnder(p.names)) return false;
+  const last = p.names[p.names.length - 1];
+  return atMarker(p.names) || tmpCacheRemoved(p.names.join('/')) || VCS_DIRS.some((k) => last.endsWith(k)) || isPackageLog(p.names);
+}
+
+/** One `strip` operand: a file, so no glob, no system directory, nothing junk.js never looks at. */
+const strippable = (p) => !p.star && !neverJunk(p.names.join('/')) && !(p.names.length <= 2 && p.names.every((n) => SYSTEM_DIRS.has(n)));
+
+/** The words the unpacking commands of the RUN `o` name: the archives a fix may remove. */
+function unpacked(o) {
+  const out = new Set();
+  for (const s of runSegments(o)) {
+    for (const an of s.pipeline) if (UNPACKERS.includes(an.programName)) for (const w of an.args) out.add(w.text);
+  }
+  return out;
+}
+
+/** The packages the apt-get install commands of the RUN `o` name: the only ones a fix may purge. */
+function aptInstalled(o) {
+  const out = new Set();
+  for (const s of runSegments(o)) {
+    for (const an of s.pipeline) {
+      const ic = installCommand(an);
+      if (ic !== null && ic.manager === 'dpkg') for (const n of ic.named) out.add(n);
+    }
+  }
+  return out;
+}
 
 // The directories whose content a cleanup removes with a glob, `rm -rf <dir>/*` (engine/rules.js:
 // cleanApt, cleanApk, cleanRpm with the rpm-cache paths of engine/junk.js, and DOC_ROOTS for
@@ -227,16 +347,17 @@ export const CLEANUP_GLOB_DIRS = Object.freeze([
 ]);
 
 /**
- * True when `text` (the words after the command) is one or more absolute literal paths, each with
- * at least `depth` names after the `/` and no `.`, `..` or empty name: `/` alone, `//` or `/x/..`
- * is not one. An unquoted `*` is allowed (`glob`) only as `<dir>/*` for a dir of CLEANUP_GLOB_DIRS;
- * `?` and `[` never stand unquoted (PATHS has no room for them), and inside single quotes nothing
- * is a pattern. `one`: exactly one path.
+ * The paths `text` (the words after the command) is, as { path, names, star }, or null unless it
+ * is one or more absolute literal paths with no `.`, `..` or empty name: `/` alone, `//` or `/x/..`
+ * is not one. An unquoted `*` stands only as the last name, alone (`star`: `<dir>/*`); `?` and `[`
+ * never stand unquoted (PATHS has no room for them), and inside single quotes nothing is a pattern.
+ * @returns {{ path: string, names: string[], star: boolean }[]|null}
  */
-function literalPaths(text, { glob = false, one = false, depth = 1 } = {}) {
+function literalPaths(text) {
   const ws = text.match(/(?:[\w@%+=:,./*-]|'[^']*'|\\')+/g) ?? [];
-  if (ws.length === 0 || (one && ws.length > 1)) return false;
-  return ws.every((w) => {
+  if (ws.length === 0) return null;
+  const out = [];
+  for (const w of ws) {
     let path = '';
     const stars = [];
     for (const [piece] of w.matchAll(/'[^']*'|\\'|[^'\\]+/g)) {
@@ -247,31 +368,37 @@ function literalPaths(text, { glob = false, one = false, depth = 1 } = {}) {
         path += piece;
       }
     }
-    if (!path.startsWith('/')) return false;
+    if (!path.startsWith('/')) return null;
     const names = path.slice(1).split('/');
-    if (names.some((n) => n === '' || n === '.' || n === '..')) return false;
-    if (stars.length === 0) return names.length >= depth;
-    return glob && stars.length === 1 && stars[0] === path.length - 1 && names[names.length - 1] === '*'
-      && CLEANUP_GLOB_DIRS.includes(names.slice(0, -1).join('/'));
-  });
+    if (names.some((n) => n === '' || n === '.' || n === '..')) return null;
+    const star = stars.length > 0;
+    if (star && (stars.length !== 1 || stars[0] !== path.length - 1 || names[names.length - 1] !== '*')) return null;
+    out.push({ path, names, star });
+  }
+  return out;
 }
 
-/** True when `text` is a command a fix may add at the end of a RUN. */
-const isCleanup = (text) => CLEANUPS.some(([re, paths]) => {
+/** True when `text` is a command a fix may add at the end of the RUN `o` of the Dockerfile. */
+const isCleanup = (text, o) => CLEANUPS.some(([re, check]) => {
   const m = re.exec(text);
-  return m !== null && (paths === null || literalPaths(m[1], paths));
+  return m !== null && check(m[1], o);
 });
 
 // The caches the cache-mount fix mounts (engine/rules.js cacheMount, cacheRoots, CACHE_MARKERS):
-// a directory whose path ends in one of these, or one directory right under /tmp or /var/tmp.
-// A new marker there must be added here as well.
+// a directory whose path ends in one of these, outside what junk.js never looks at, or a cache of
+// TMP_CACHES right under /tmp. A new marker there must be added here as well.
 export const CACHE_MARKERS = Object.freeze(['go/pkg/mod/cache/download', '.local/share/pnpm/store', '.gradle/wrapper/dists', '.cache/go-build',
   '.cache/composer', '.cache/pypoetry', '.cargo/registry', '.composer/cache', '.gradle/caches', '.m2/repository',
   '.cache/ccache', '.cache/yarn', '.cache/pnpm', '.cache/pipx', '.yarn/cache', '.pnpm-store', '.cache/pip', '.cache/uv',
   '.cargo/git', '.ccache', '.npm']);
 // A cache mount a fix may add to a RUN. No comma: nothing else (`from=`, `source=`, `id=`) comes with it.
-const CACHE_TARGET = new RegExp(String.raw`^type=cache,target=/(?:(?:[\w.-]+/)*(?:${CACHE_MARKERS.map((m) => m.replace(/\./g, '\\.')).join('|')})|(?:var/)?tmp/[\w.-]+)$`);
-const isCacheMount = (m) => CACHE_TARGET.test(m) && !m.slice(m.indexOf('=/') + 2).split('/').some((n) => n === '.' || n === '..');
+const isCacheMount = (m) => {
+  const target = /^type=cache,target=\/([\w./-]+)$/.exec(m)?.[1];
+  if (target === undefined) return false;
+  const names = target.split('/');
+  if (names.some((n) => n === '' || n === '.' || n === '..') || neverJunkUnder(names)) return false;
+  return atMarker(names) || tmpCacheMounted(target);
+};
 // The options a fix drops from a recursive chown or chmod it reduces to the COPY's targets.
 const CHOWN_OPTION = /^(?:-[Rfhvc]+|--recursive)$/;
 const ARCHIVE = /\.(?:tar|t?gz|tbz2?|bz2|t?xz|zst|tzst|lz4|lzma|zip)$/i;
@@ -281,6 +408,7 @@ const editableRun = (ins) => ins.keyword === 'RUN' && ins.form === 'shell' && Ar
 const otherFlags = (ins) => JSON.stringify(Object.entries(ins.flags ?? {}).filter(([k]) => k !== 'mount').sort(([a], [b]) => (a < b ? -1 : 1)));
 const mounts = (ins) => (typeof ins.flags?.mount === 'string' ? ins.flags.mount.split('\n') : []);
 const words = (text) => text.split(/[ \t]+/).filter((w) => w !== '');
+const PRINTABLE = /^[\t\x20-\x7e]*$/;
 
 /**
  * Why `next` is not a Dockerfile reslim's `--fix` could have made from `original`, or null.
@@ -298,6 +426,8 @@ const words = (text) => text.split(/[ \t]+/).filter((w) => w !== '');
  * @returns {string|null}
  */
 export function fixRefusal(original, next) {
+  // --fix-output writes the Dockerfile as it is when no fix applies: that is never a change.
+  if (next === original) return null;
   const om = parseDockerfile(original);
   const nm = parseDockerfile(next);
   const O = om.instructions;
@@ -322,11 +452,18 @@ export function fixRefusal(original, next) {
     return lines.map((line, k) => (covered[k + 1] || line.trim() === '' ? null : line));
   };
   const known = new Set(oLines);
+  // What a fix adds is printable ASCII and tabs. Anything else on a line it changed (a byte-order
+  // mark, U+0085, a no-break space, U+2028: space to one reader and not to another) is only in a
+  // word the Dockerfile has as it is.
+  const knownWords = new Set(oLines.flatMap((line) => line.split(/[ \t]+/)));
   const loose = new Set(outside(om, oLines));
   const nOutside = outside(nm, nLines);
   for (let l = 1; l <= nLines.length; l++) {
     const line = nLines[l - 1];
     if (/[\0-\x08\x0b-\x1f\x7f]/.test(line) && !known.has(line)) return `line ${l} holds a control character`;
+    if (!PRINTABLE.test(line) && !known.has(line) && line.split(/[ \t]+/).some((w) => !PRINTABLE.test(w) && !knownWords.has(w))) {
+      return `line ${l} holds a character that is not printable ASCII`;
+    }
     if (nOutside[l - 1] !== null && !loose.has(line)) return `line ${l} is not from the Dockerfile`;
   }
 
@@ -419,7 +556,7 @@ function runOf(O, j, n) {
           seen.set(key, more);
           return more;
         }
-        if (nc[q].joiner !== '&&' || !isCleanup(nc[q].text)) break;
+        if (nc[q].joiner !== '&&' || !isCleanup(nc[q].text, o)) break;
         q++;
       }
     }
@@ -464,8 +601,10 @@ function reordered(O, j, N, i) {
 }
 
 /**
- * Why `next` is not `current` with ignore patterns added at its end, or null. A pattern
- * only leaves files out of the build context; a `!` line would bring some back in.
+ * Why `next` is not `current` with patterns of IGNORE_LINES added at its end, or null. Those
+ * are the only lines a fix adds: each leaves version-control metadata out of the build context.
+ * Any other line could leave out what the build needs (`*`), or bring back in (`!`, also behind
+ * a space only Go's TrimSpace removes, U+0085) what the file leaves out.
  */
 export function ignoreRefusal(current, next) {
   if (!next.startsWith(current)) return 'it changes what the file already holds';
@@ -475,10 +614,12 @@ export function ignoreRefusal(current, next) {
     rest = rest.replace(/^\r?\n/, '');
   }
   if (rest === '' || !rest.endsWith('\n')) return 'it adds no whole line';
-  for (const line of rest.replace(/\r?\n$/, '').split(/\r?\n/)) {
-    if (line.trim() === '' || /[\0-\x1f\x7f]/.test(line) || line.length > 4096) return 'it adds a line that is not a pattern';
+  const added = rest.replace(/\r?\n$/, '').split(/\r?\n/);
+  for (const line of added) {
     if (line.trim().startsWith('!')) return 'it adds an exception (!) that brings files back into the build context';
+    if (!IGNORE_LINES.includes(line)) return `it adds a line that is not one of ${IGNORE_LINES.join(', ')}`;
   }
+  if (new Set(added).size !== added.length) return 'it adds a line twice';
   return null;
 }
 
@@ -489,7 +630,8 @@ export function serve(child, host) {
     const reply = (body) => {
       if (child.connected) child.send({ id, ...body }, () => {});
     };
-    const args = Object.hasOwn(OPS, m?.op) && Array.isArray(m.args) ? OPS[m.op](m.args) : null;
+    // Only a string names an operation: anything else would be turned into a property name.
+    const args = typeof m?.op === 'string' && Object.hasOwn(OPS, m.op) && Array.isArray(m.args) ? OPS[m.op](m.args) : null;
     if (!Number.isInteger(id) || args === null) {
       reply({ ok: false, message: 'request refused' });
       return;

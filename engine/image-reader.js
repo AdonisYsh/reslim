@@ -644,6 +644,7 @@ async function readLayer(run, plan) {
     contentBytes: 0,
     fileStart: files.length,
     fileEnd: files.length,
+    entryCount: 0,
     history: null,
     sizePrecision: 'exact',
     sizeSource: 'layer-tar',
@@ -742,6 +743,9 @@ async function readLayer(run, plan) {
 
   info.tarBytes = tar.bytesRead;
   info.fileEnd = files.length;
+  // Every entry the tar holds, also those the index leaves out (the root directory, AUFS
+  // metadata, a whiteout with no name): the number `tar -t` lists.
+  info.entryCount = ordinal + 1;
   for (const w of tar.warnings) {
     run.warnings.push({ ...w, details: { ...(w.details ?? {}), layer } });
   }

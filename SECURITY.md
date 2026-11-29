@@ -52,8 +52,10 @@ Two more layers sit on top of that. Both apply to the analysis only:
   analysis starts in namespaces of its own. With `bwrap` (bubblewrap) it has
   its own network (loopback only), its own process list and its own file
   system, so no Unix socket of the host, Docker's included, is reachable. With
-  `unshare` it has its own network and processes only, and socket files stay
-  reachable. Neither is used on macOS or Windows, or where the system restricts
+  `unshare` it gets the same: reslim builds a minimal root of its own (the
+  system directories read only, the run directory read only apart from the work
+  directory) and starts Node without capabilities; `unshare` is offered only when
+  the tools for that are installed. Neither is used on macOS or Windows, or where the system restricts
   user namespaces. GitHub's Ubuntu 24.04 runners restrict them. Install the
   bubblewrap package there (`sudo apt-get install -y bubblewrap`) for the
   strongest isolation: Ubuntu's own bubblewrap should be allowed through that
@@ -128,9 +130,8 @@ shell, no package manager.
   its answer honest. A gate result is only as trustworthy as the analysis.
 - Native-code flaws. The lockdown and the permission model are checks in
   JavaScript. A flaw in V8 or Node that gets past them leaves only the
-  namespaces. With `bwrap` the host's Unix sockets stay out of reach. With
-  `unshare` the container engine's socket is still reachable. With no
-  namespaces, everything the runner's user can reach is.
+  namespaces. With `bwrap` or `unshare` the host's Unix sockets, the
+  container engine's included, stay out of reach. With no namespaces, everything the runner's user can reach is.
 - Windows and macOS have no namespaces. There only the permission model and
   the lockdown apply.
 - Before Node 22.15 there is no lockdown. Then the network is not closed in

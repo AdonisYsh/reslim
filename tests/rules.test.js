@@ -10,6 +10,7 @@ import { analyzeIndex } from '../engine/pipeline.js';
 import { buildReport } from '../engine/report.js';
 import { RULE_ORDER, fmt, runRules } from '../engine/rules.js';
 import { loadImage } from './helpers/fixture-pipeline.js';
+import { buildIndex } from './helpers/synthetic-image.js';
 
 const DOCKERFILE = { 'a-legacy': 'a' };
 const cache = new Map();
@@ -39,6 +40,10 @@ for (const name of FIXTURE_NAMES) {
     const fired = new Set(report.recommendations.map((r) => r.rule));
     for (const rule of expected.mustRecommend) assert.ok(fired.has(rule), `${rule} must fire`);
     for (const rule of expected.mustNotRecommend) assert.ok(!fired.has(rule), `${rule} must not fire`);
+    // `reviewOnly`: may fire, but never at the safe level (what an already-clean Dockerfile still leaves: the package manager's logs).
+    for (const rule of expected.reviewOnly ?? []) {
+      assert.ok(report.recommendations.filter((r) => r.rule === rule).every((r) => r.level === 'review' && !r.autoFix), `${rule} only at review`);
+    }
     assert.equal(report.headline.safeBytes, expected.safeBytes, 'safe bytes');
   });
 
@@ -109,14 +114,18 @@ function f(findings, c) {
   return finding.bytesMax ?? finding.bytes;
 }
 
-test('rules: fixture a rewrite is the fix a-fixed was built with, to the byte', async () => {
-  const { report } = await analyzed('a');
+test('rules: fixture a rewrite is the fix a-fixed was built with, plus the package logs, to the byte', async () => {
+  const { report, result } = await analyzed('a');
   const r = report.recommendations.find((x) => x.rule === 'clean-apt-same-run');
-  assert.equal(r.rewrite.replacement, 'RUN apt-get update \\\n && apt-get install -y build-essential \\\n && apt-get install -y curl \\\n && apt-get install -y git \\\n && rm -rf /var/lib/apt/lists/*');
-  // a-fixed is the same Dockerfile with that line added; its real content is smaller by exactly the prediction.
+  const lists = 'RUN apt-get update \\\n && apt-get install -y build-essential \\\n && apt-get install -y curl \\\n && apt-get install -y git \\\n && rm -rf /var/lib/apt/lists/*';
+  // a-fixed is the same Dockerfile with the first line added: the apt logs the RUN also leaves go in the same rewrite.
+  const logs = '\n && rm -rf /var/log/alternatives.log /var/log/apt/eipp.log.xz /var/log/apt/history.log /var/log/apt/term.log /var/log/dpkg.log';
+  assert.equal(r.rewrite.replacement, lists.replace(/\/\*$/, '/* \\') + logs);
+  const junk = r.claims.map((c) => result.ctx.junk.find((j) => j.id === c.id));
+  const logBytes = junk.find((j) => j.category === 'logs').bytes;
   const a = (await loadImage('a')).index.layers.reduce((s, l) => s + l.contentBytes, 0);
   const fixed = (await loadImage('a-fixed')).index.layers.reduce((s, l) => s + l.contentBytes, 0);
-  assert.equal(a - fixed, r.prediction.bytes);
+  assert.equal(a - fixed, r.prediction.bytes - logBytes, 'the real image shrank by the lists; the logs are the new part');
 });
 
 test('rules: fixture b merges the chown into the RUN and mounts the npm cache, together', async () => {
@@ -204,4 +213,198 @@ test('rules: fmt uses decimal units', () => {
   assert.equal(fmt(1500), '1.5 kB');
   assert.equal(fmt(21564585), '21.6 MB');
   assert.equal(fmt(1400000000), '1.40 GB');
+});
+
+// ---------------------------------------------------------------- synthetic images
+
+const DEBIAN_BASE = "# debian.sh --arch 'amd64' out/ 'bookworm' '@1787529600'";
+const ALPINE_BASE = 'ADD alpine-minirootfs-3.24.1-x86_64.tar.gz / # buildkit';
+
+/**
+ * A base layer plus one RUN layer, analyzed and run through the rules. `files`: [layer, path, type, size];
+ * `after`: instructions that follow the RUN in the Dockerfile (they build no layer).
+ */
+async function synthetic({ base = DEBIAN_BASE, from = 'debian:bookworm', files, run, after = '' }) {
+  const index = buildIndex({ layers: 2, files });
+  index.history = [
+    { index: 0, created: null, createdBy: base, emptyLayer: false, comment: null, layer: 0 },
+    { index: 1, created: null, createdBy: `RUN /bin/sh -c ${run} # buildkit`, emptyLayer: false, comment: 'buildkit.dockerfile.v0', layer: 1 },
+  ];
+  const dockerfile = `FROM ${from}\nRUN ${run}\n${after}`;
+  const result = await analyzeIndex(index, { dockerfile });
+  return { result, junk: result.ctx.junk, ...buildReport(result, { now: new Date(0) }) };
+}
+
+const appended = (r) => r.rewrite.replacement.split('\n').join(' ');
+
+test('rules: apt logs alone (lists already cleaned) are a review item, removed by name in that RUN, to the byte', async () => {
+  const run = 'apt-get update && apt-get install -y jq && rm -rf /var/lib/apt/lists/*';
+  const { report, ops } = await synthetic({
+    run,
+    files: [
+      [0, 'usr/bin/base', 'file', 1_000_000],
+      [1, 'var/log/apt/history.log', 'file', 2_000],
+      [1, 'var/log/apt/term.log', 'file', 100_000],
+      [1, 'var/log/apt/eipp.log.xz', 'file', 9_581],
+      [1, 'var/log/dpkg.log', 'file', 30_000],
+      [1, 'usr/bin/jq', 'file', 5_000],
+    ],
+  });
+  const r = report.recommendations.find((x) => x.rule === 'clean-apt-same-run');
+  assert.ok(r, 'the logs get a recommendation');
+  assert.equal(r.level, 'review');
+  assert.equal(r.autoFix, false, 'never applied by default');
+  assert.equal(report.headline.safeBytes, 0, 'and not counted as a safe saving');
+  assert.ok(r.breakage, 'it names its trade-off');
+  assert.equal(r.prediction.kind, 'exact');
+  assert.equal(r.prediction.bytes, 141_581);
+  assert.ok(ops.has(r.id));
+  assert.equal(r.rewrite.replacement,
+    `RUN ${run} \\\n && rm -rf /var/log/apt/eipp.log.xz /var/log/apt/history.log /var/log/apt/term.log /var/log/dpkg.log`);
+  assert.equal(r.claims.length, 1);
+  assert.equal(r.claims[0].bytes, 141_581);
+  assert.ok(r.evidence.some((e) => /package manager logs/.test(e)));
+});
+
+test('rules: the logs join the lists cleanup in one recommendation, and a log the base has is said so', async () => {
+  const { report } = await synthetic({
+    run: 'apt-get update && apt-get install -y jq',
+    files: [
+      [0, 'var/log/dpkg.log', 'file', 400],
+      [1, 'var/lib/apt/lists/deb.debian.org_dists_bookworm_InRelease', 'file', 150_000],
+      [1, 'var/log/dpkg.log', 'file', 30_400],
+      [1, 'usr/bin/jq', 'file', 5_000],
+    ],
+  });
+  const apt = report.recommendations.filter((x) => x.rule === 'clean-apt-same-run');
+  assert.equal(apt.length, 1);
+  assert.equal(apt[0].level, 'safe', 'the logs ride along with the lists cleanup');
+  assert.equal(apt[0].autoFix, true);
+  assert.equal(apt[0].breakage, null);
+  assert.equal(report.headline.safeBytes, 180_400);
+  assert.equal(apt[0].prediction.bytes, 180_400);
+  assert.ok(apt[0].rewrite.replacement.endsWith(' && rm -rf /var/lib/apt/lists/* \\\n && rm -rf /var/log/dpkg.log'), apt[0].rewrite.replacement);
+  assert.ok(apt[0].evidence.some((e) => /also in an earlier layer/.test(e)), 'the earlier copy is named');
+});
+
+test('rules: logs are left alone when a later instruction names them or the layer holds other logs', async () => {
+  const files = [
+    [0, 'usr/bin/base', 'file', 1_000_000],
+    [1, 'var/log/apt/term.log', 'file', 100_000],
+    [1, 'usr/bin/jq', 'file', 5_000],
+  ];
+  const run = 'apt-get update && apt-get install -y jq && rm -rf /var/lib/apt/lists/*';
+  const read = await synthetic({ run, files, after: 'COPY --from=0 /var/log/apt/term.log /build.log\n' });
+  assert.ok(!read.report.recommendations.some((x) => x.rule === 'clean-apt-same-run'), 'a later COPY of /var/log');
+  const other = await synthetic({ run, files: [...files.slice(0, 3), [1, 'var/log/myapp/app.log', 'file', 50_000]] });
+  assert.ok(!other.report.recommendations.some((x) => x.rule === 'clean-apt-same-run'), 'a log of another program');
+  const plain = await synthetic({ run, files });
+  assert.ok(plain.report.recommendations.some((x) => x.rule === 'clean-apt-same-run'), 'control: without them it fires');
+});
+
+test('rules: the apk log is removed in the RUN that wrote it', async () => {
+  const run = 'apk add --no-cache jq';
+  const { report } = await synthetic({
+    base: ALPINE_BASE, from: 'alpine:3.20', run,
+    files: [
+      [0, 'bin/busybox', 'file', 800_000],
+      [1, 'var/log/apk.log', 'file', 15_084],
+      [1, 'usr/bin/jq', 'file', 300_000],
+    ],
+  });
+  const r = report.recommendations.find((x) => x.rule === 'clean-apk-cache');
+  // 15,084 B is under the 16 KiB floor of a safe rule; it stays because it is over 1% of this small image.
+  assert.ok(r, 'the apk log gets a recommendation');
+  assert.equal(r.level, 'review', 'the log alone is a review item');
+  assert.equal(r.prediction.bytes, 15_084);
+  assert.equal(r.rewrite.replacement, `RUN ${run} \\\n && rm -rf /var/log/apk.log`);
+});
+
+test('rules: dnf and yum logs are removed with the metadata cache', async () => {
+  const run = 'dnf install -y jq';
+  const { report } = await synthetic({
+    base: 'ADD rootfs.tar.xz / # buildkit', from: 'fedora:40', run,
+    files: [
+      [0, 'usr/bin/base', 'file', 1_000_000],
+      [1, 'var/cache/dnf/fedora-abc/repodata/primary.xml.gz', 'file', 400_000],
+      [1, 'var/log/dnf.log', 'file', 20_000],
+      [1, 'var/log/dnf.rpm.log', 'file', 5_000],
+      [1, 'var/log/hawkey.log', 'file', 1_000],
+    ],
+  });
+  // hawkey.log is not on the list: the layer's logs are not all the package manager's, so none are taken.
+  const r = report.recommendations.find((x) => x.rule === 'clean-rpm-cache');
+  assert.ok(r);
+  assert.equal(r.prediction.bytes, 400_000);
+  const ok = await synthetic({
+    base: 'ADD rootfs.tar.xz / # buildkit', from: 'fedora:40', run,
+    files: [
+      [0, 'usr/bin/base', 'file', 1_000_000],
+      [1, 'var/cache/dnf/fedora-abc/repodata/primary.xml.gz', 'file', 400_000],
+      [1, 'var/log/dnf.log', 'file', 20_000],
+      [1, 'var/log/dnf.rpm.log', 'file', 5_000],
+    ],
+  });
+  const r2 = ok.report.recommendations.find((x) => x.rule === 'clean-rpm-cache');
+  assert.equal(r2.prediction.bytes, 425_000);
+  assert.ok(appended(r2).includes('rm -rf /var/log/dnf.log /var/log/dnf.rpm.log'));
+  assert.equal(r2.level, 'safe', 'with the cache cleanup the logs are safe too');
+});
+
+test('rules: remove-pycache starts its find at the bytecode the RUN wrote, not above the base image\'s', async () => {
+  const run = 'pip install flask';
+  const pyc = (dir, name) => `${dir}/__pycache__/${name}.cpython-312.pyc`;
+  const site = 'usr/local/lib/python3.12/site-packages';
+  const files = [
+    [0, 'usr/local/bin/python3', 'file', 5_000_000],
+    [0, pyc('usr/local/lib/python3.12', 'os'), 'file', 40_000],
+    [0, pyc(`${site}/pip`, '__init__'), 'file', 30_000],
+    [1, `${site}/flask/__init__.py`, 'file', 3_000],
+    [1, pyc(`${site}/flask`, '__init__'), 'file', 600_000],
+    [1, pyc(`${site}/flask/json`, 'provider'), 'file', 500_000],
+    [1, pyc(`${site}/click`, 'core'), 'file', 400_000],
+  ];
+  const { report, ops } = await synthetic({ from: 'python:3.12', run, files, base: 'CMD ["python3"]' });
+  const r = report.recommendations.find((x) => x.rule === 'remove-pycache');
+  assert.ok(r, 'fires');
+  assert.equal(r.prediction.bytes, 1_500_000);
+  assert.equal(r.rewrite.replacement.split('\n').filter((l) => /find /.test(l)).length, 2);
+  const text = r.rewrite.replacement;
+  // The base ships bytecode in site-packages (pip) and in python3.12: neither is a find root.
+  assert.ok(text.includes(`find /${site}/flask -name __pycache__ -type d -prune -exec rm -rf {} +`));
+  assert.ok(text.includes(`find /${site}/click -name __pycache__ -type d -prune -exec rm -rf {} +`));
+  assert.ok(!/find \/usr\/local\/lib\/python3\.12 /.test(text));
+  assert.ok(!new RegExp(`find /${site} `).test(text));
+  assert.ok(!text.includes(`${site}/pip`));
+  assert.ok(ops.has(r.id));
+});
+
+test('rules: remove-pycache over a base without bytecode is one find over site-packages', async () => {
+  const site = 'usr/local/lib/python3.12/site-packages';
+  const { report } = await synthetic({
+    from: 'python:3.12', run: 'pip install flask', base: 'CMD ["python3"]',
+    files: [
+      [0, 'usr/local/bin/python3', 'file', 5_000_000],
+      [1, `${site}/flask/__pycache__/__init__.cpython-312.pyc`, 'file', 600_000],
+      [1, `${site}/click/__pycache__/core.cpython-312.pyc`, 'file', 500_000],
+    ],
+  });
+  const r = report.recommendations.find((x) => x.rule === 'remove-pycache');
+  assert.ok(r);
+  assert.equal(r.rewrite.replacement, `RUN pip install flask \\\n && find /${site} -name __pycache__ -type d -prune -exec rm -rf {} +`);
+});
+
+test('rules: remove-pycache gives no rewrite when the base holds bytecode in the same __pycache__', async () => {
+  const site = 'usr/local/lib/python3.12/site-packages';
+  const { report } = await synthetic({
+    from: 'python:3.12', run: 'pip install flask', base: 'CMD ["python3"]',
+    files: [
+      [0, `${site}/flask/__pycache__/old.cpython-312.pyc`, 'file', 1_000],
+      [1, `${site}/flask/__pycache__/__init__.cpython-312.pyc`, 'file', 2_000_000],
+    ],
+  });
+  const r = report.recommendations.find((x) => x.rule === 'remove-pycache');
+  assert.ok(r);
+  assert.equal(r.rewrite, null);
+  assert.ok(r.evidence.some((e) => /No automatic rewrite: an earlier layer holds bytecode in the same __pycache__/.test(e)));
 });

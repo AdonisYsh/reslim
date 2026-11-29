@@ -508,6 +508,10 @@ else if (mode === 'honest') {
   // Three at once: the supervisor takes them one at a time.
   for (let id = 1; id <= 3; id++) process.send({ id, op: 'write', args: ['json', text + id] });
 }
+else if (mode === 'request-done-exit') {
+  // A request, the completion message and the end, without waiting for the answer.
+  process.send({ id: 1, op: 'write', args: ['json', arg] }, () => process.send({ op: 'done', code: 0 }, () => process.exit(0)));
+}
 else if (mode === 'exit3') process.exit(3);
 else if (mode === 'kill-self') process.kill(process.pid, 'SIGKILL');
 else if (mode === 'hang') {
@@ -593,6 +597,38 @@ test('channel: the analysis process\'s requests reach the host one at a time, an
     assert.deepEqual(texts, [`${text}1`, `${text}2`, `${text}3`]);
     // Node's own channel, which Windows uses, delivers them as they come; the one-at-a-time reading is the supervisor's own.
     if (process.platform !== 'win32') assert.equal(most, 1);
+  } finally {
+    await box.remove();
+  }
+}, { timeoutMs: 60_000 });
+
+test('channel: a completion message sent after a request, by a process that ends before the answer, is not lost', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { writeFile } = await import('node:fs/promises');
+  const { outcome, startAnalysis } = await import('../cli/supervise.mjs');
+  const box = await tempDir();
+  try {
+    await writeFile(box.path('stand-in.mjs'), STAND_IN);
+    for (const wrapper of await wrappers()) {
+      const name = wrapper.isolation.netns;
+      const texts = [];
+      // The host answers late: the process has ended by then, and the completion message waits behind the request.
+      const host = {
+        engine: async () => null, saveImage: async () => '', inspectBase: async () => null,
+        write: async (kind, text) => {
+          await new Promise((resolve) => setTimeout(resolve, 1000));
+          texts.push(text);
+        },
+      };
+      const begun = Date.now();
+      const ended = await startAnalysis([box.path('stand-in.mjs'), 'request-done-exit', 'late'],
+        { stdio: ['ignore', 'ignore', 'pipe'], env: {}, cwd: box.dir, host, wrap: wrapper.wrap?.(box.dir, box.dir) ?? null }).ended;
+      assert.deepEqual([ended.code, ended.done, ended.refused], [0, 0, null], name);
+      assert.equal(outcome(ended, ended.done, { write: () => {} }), 0, name);
+      assert.deepEqual(texts, ['late'], name);
+      // Ended once the channel was read to its end, not by the wait for one held open.
+      assert.ok(Date.now() - begun < 4000, `${name}: ${Date.now() - begun} ms`);
+    }
   } finally {
     await box.remove();
   }
@@ -892,16 +928,17 @@ test('disk: the analysis process is stopped when it writes more than its input c
 
 /**
  * The wrappers this machine has: UNWRAPPED always; util-linux's unshare and bubblewrap where they work here (each
- * looked for on PATH too, where a test may find one the supervisor would not).
+ * looked for on PATH too, where a test may find one the supervisor would not), showing the analysis `also` too.
+ * @param {string[]} [also]
  * @returns {Promise<import('../cli/supervise.mjs').Wrapper[]>}
  */
-async function wrappers() {
+async function wrappers(also = []) {
   const { UNWRAPPED, probeIsolation } = await import('../cli/supervise.mjs');
   const { delimiter, join } = await import('node:path');
   const onPath = (name) => [`/usr/bin/${name}`, `/bin/${name}`, ...(process.env.PATH ?? '').split(delimiter).filter(Boolean).map((d) => join(d, name))];
   const found = [UNWRAPPED];
   for (const where of [{ bwrap: [], unshare: onPath('unshare') }, { bwrap: onPath('bwrap'), unshare: [] }]) {
-    const wrapper = await probeIsolation(where);
+    const wrapper = await probeIsolation({ ...where, also });
     if (wrapper.wrap !== null) found.push(wrapper);
   }
   return found;
@@ -1048,30 +1085,91 @@ test('lockdown: once cli/child.mjs has run, the analysis reaches no socket, fetc
   }
 }, { timeoutMs: 180_000 });
 
-test('isolation: the namespaces alone hold the analysis to no network and no other process, and under bubblewrap to no socket of the host\'s', async (t) => {
+test('isolation: the namespaces alone hold the analysis to no network, no other process, no socket of the host\'s, and nothing to write but its work directory', async (t) => {
   if (!isNode) t.skip('Node only');
   const found = (await wrappers()).filter((w) => w.wrap !== null);
   if (found.length === 0) t.skip('this system lets this user make no namespaces');
-  const { startAnalysis } = await import('../cli/supervise.mjs');
+  const { existsSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const { makeSandbox, startAnalysis } = await import('../cli/supervise.mjs');
   const box = await tempDir();
   const outside = await tempDir();
   const servers = await listeners(outside.dir);
+  // The container engine's socket where it usually is, rootful or rootless, and where DOCKER_HOST says.
+  const engine = ['/var/run/docker.sock', '/run/docker.sock', `/run/user/${process.getuid?.()}/docker.sock`,
+    ...(/^unix:\/\/(\/.+)$/.exec(process.env.DOCKER_HOST ?? '')?.slice(1) ?? [])];
   try {
-    // Plain Node, without the permission model or the lockdown: what the namespaces stop by themselves.
-    const script = `
-      const net = require('node:net');
-      const out = {};
-      const reach = (to) => new Promise((resolve) => {
-        const s = net.connect(to, () => { s.destroy(); resolve('connected'); });
-        s.on('error', (e) => resolve(e.code));
+    for (const wrapper of found) {
+      const name = wrapper.isolation.netns;
+      const sandbox = await makeSandbox(box.dir);
+      // Plain Node, without the permission model or the lockdown: what the namespaces stop by themselves.
+      const script = `
+        const net = require('node:net');
+        const fs = require('node:fs');
+        const out = {};
+        const reach = (to) => new Promise((resolve) => {
+          const s = net.connect(to, () => { s.destroy(); resolve('connected'); });
+          s.on('error', (e) => resolve(e.code));
+        });
+        const write = (path) => { try { fs.writeFileSync(path, 'x'); return 'written'; } catch (e) { return e.code; } };
+        (async () => {
+          out.unix = await reach({ path: ${JSON.stringify(servers.unix)} });
+          out.tcp = await reach({ host: '127.0.0.1', port: ${servers.port} });
+          try { process.kill(${process.pid}, 0); out.signal = 'signalled'; } catch (e) { out.signal = e.code; }
+          out.base = write(${JSON.stringify(join(sandbox.base, 'planted'))});
+          out.box = write(${JSON.stringify(join(sandbox.box, 'planted'))});
+          out.work = write(${JSON.stringify(join(sandbox.workdir, 'made'))});
+          out.home = fs.existsSync('/home');
+          out.engine = ${JSON.stringify(engine)}.filter((p) => fs.existsSync(p));
+          process.stdout.write(JSON.stringify(out));
+          process.disconnect();
+        })();`;
+      let out = '';
+      const analysis = startAnalysis(['-e', script], {
+        stdio: ['ignore', 'pipe', 'ignore'], env: {}, cwd: sandbox.workdir, wrap: wrapper.wrap?.(sandbox.base, sandbox.workdir) ?? null,
+        host: { engine: async () => null, saveImage: async () => '', inspectBase: async () => null, write: async () => {} },
       });
-      (async () => {
-        out.unix = await reach({ path: ${JSON.stringify(servers.unix)} });
-        out.tcp = await reach({ host: '127.0.0.1', port: ${servers.port} });
-        try { process.kill(${process.pid}, 0); out.signal = 'signalled'; } catch (e) { out.signal = e.code; }
-        process.stdout.write(JSON.stringify(out));
-        process.disconnect();
-      })();`;
+      analysis.child.stdout?.on('data', (d) => { out += d; });
+      const ended = await analysis.ended;
+      assert.equal(ended.code, 0, name);
+      const seen = JSON.parse(out);
+      // Both wrappers give the analysis all three namespaces, and a file system of its own.
+      assert.deepEqual(wrapper.isolation, { netns: name, pidns: true, mountns: true }, name);
+      assert.ok(['ENETUNREACH', 'ECONNREFUSED'].includes(seen.tcp), `${name}: ${out}`);
+      assert.equal(seen.signal, 'ESRCH', `${name}: ${out}`);
+      // No Unix socket of the host's is there: not this test's, not the container engine's, nothing in a home directory.
+      assert.equal(seen.unix, 'ENOENT', `${name}: ${out}`);
+      assert.deepEqual(seen.engine, [], `${name}: ${out}`);
+      if (!process.execPath.startsWith('/home/')) assert.equal(seen.home, false, `${name}: ${out}`);
+      // Its temporary directory (the staged inputs, the tool's copy) is read only to the system too; its work directory is not.
+      assert.deepEqual([seen.base, seen.box, seen.work], ['EROFS', 'EROFS', 'written'], `${name}: ${out}`);
+      assert.deepEqual([existsSync(join(sandbox.base, 'planted')), existsSync(join(sandbox.box, 'planted')), existsSync(join(sandbox.workdir, 'made'))],
+        [false, false, true], name);
+    }
+  } finally {
+    await servers.close();
+    await box.remove();
+    await outside.remove();
+  }
+}, { timeoutMs: 60_000 });
+
+test('isolation: a file the analysis is shown outside the system\'s directories is shown alone, not the directory it is in', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { writeFile } = await import('node:fs/promises');
+  const sentinel = await tempDir();
+  const box = await tempDir();
+  try {
+    // As a Node installed in a home directory would be: a file among others the analysis has no business seeing.
+    await writeFile(sentinel.path('libshown.so'), 'shown\n');
+    await writeFile(sentinel.path('secret'), 'not shown\n');
+    const found = (await wrappers([sentinel.path('libshown.so')])).filter((w) => w.wrap !== null);
+    if (found.length === 0) t.skip('this system lets this user make no namespaces');
+    const { startAnalysis } = await import('../cli/supervise.mjs');
+    const script = `
+      const fs = require('node:fs');
+      process.stdout.write(JSON.stringify({ listed: fs.readdirSync(${JSON.stringify(sentinel.dir)}),
+        shown: fs.readFileSync(${JSON.stringify(sentinel.path('libshown.so'))}, 'utf8'), secret: fs.existsSync(${JSON.stringify(sentinel.path('secret'))}) }));
+      process.disconnect();`;
     for (const wrapper of found) {
       const name = wrapper.isolation.netns;
       let out = '';
@@ -1080,21 +1178,12 @@ test('isolation: the namespaces alone hold the analysis to no network and no oth
         host: { engine: async () => null, saveImage: async () => '', inspectBase: async () => null, write: async () => {} },
       });
       analysis.child.stdout?.on('data', (d) => { out += d; });
-      const ended = await analysis.ended;
-      assert.equal(ended.code, 0, name);
-      const seen = JSON.parse(out);
-      assert.ok(wrapper.isolation.pidns && wrapper.isolation.netns !== 'none', name);
-      assert.ok(['ENETUNREACH', 'ECONNREFUSED'].includes(seen.tcp), `${name}: ${out}`);
-      assert.equal(seen.signal, 'ESRCH', `${name}: ${out}`);
-      // Under unshare the file system is the host's: a Unix socket its user may open is still a path away, and only the
-      // lockdown stops the analysis from opening one (the test above).
-      if (wrapper.isolation.mountns) assert.equal(seen.unix, 'ENOENT', `${name}: ${out}`);
-      else assert.equal(name, 'unshare');
+      assert.equal((await analysis.ended).code, 0, name);
+      assert.deepEqual(JSON.parse(out), { listed: ['libshown.so'], shown: 'shown\n', secret: false }, name);
     }
   } finally {
-    await servers.close();
+    await sentinel.remove();
     await box.remove();
-    await outside.remove();
   }
 }, { timeoutMs: 60_000 });
 

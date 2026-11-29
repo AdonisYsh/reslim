@@ -55,21 +55,23 @@
 // applied (meta.isolation):
 //   - on Linux, the namespaces of its own the analysis is started in
 //     (`isolation`), where the system lets this user make them: bubblewrap's
-//     (`bwrap`): no network but a loopback of its own, no process but its own,
-//     and a file system of the system's programs and libraries and its
-//     temporary directory, where no Unix socket of the host's is there to
-//     connect to; else util-linux's (`unshare`): the network and the processes
-//     only, every Unix socket its user may open still a path away. Where the
-//     system does not let this user make namespaces (GitHub's ubuntu-24.04
-//     runners restrict them, kernel.apparmor_restrict_unprivileged_userns;
-//     a container usually forbids them), there is the lockdown alone;
+//     (`bwrap`), else util-linux's (`unshare`, with a shell that builds the
+//     same file system): no network but a loopback of its own, no process but
+//     its own, no capability, and a file system of the system's programs and
+//     libraries and its temporary directory, read only but for its work
+//     directory, where no Unix socket of the host's is there to connect to.
+//     Where the system does not let this user make namespaces (GitHub's
+//     ubuntu-24.04 runners restrict them,
+//     kernel.apparmor_restrict_unprivileged_userns; a container usually
+//     forbids them), there is the lockdown alone;
 //   - in cli/child.mjs, before any input or any more of this tool is loaded,
 //     `lockdown`: the ways to a socket or to another process that Node's
 //     JavaScript offers are taken away (tests/sandbox.test.js tries each one
 //     known), for whatever the namespaces leave open.
 // Code that gets past JavaScript itself (a flaw in V8 or in Node) is held by
-// neither the permission model nor the lockdown, only by the namespaces: in
-// full by bubblewrap's alone. What the analysis may still read is what any
+// neither the permission model nor the lockdown, only by the namespaces
+// (bubblewrap's also give it IPC and host name namespaces of its own, and a
+// session without a terminal). What the analysis may still read is what any
 // process may learn of the system (the network interfaces and its user's name
 // in process.report).
 //
@@ -85,7 +87,7 @@ import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { access, constants as fsConstants, lstat, mkdir, mkdtemp, opendir, readFile, readdir, readlink, realpath, rm, stat, statfs, writeFile } from 'node:fs/promises';
 import { constants as osConstants, tmpdir, totalmem } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { GUNZIP_FLOOR, GUNZIP_RATIO, SPOOL_FREE_MARGIN, stopEngines } from './acquire.mjs';
 import { WRITE_LIMITS, localHost, serve } from './host.mjs';
 import { failure, startup } from './main.mjs';
@@ -169,85 +171,175 @@ export function heapMegabytes() {
  * @property {'bwrap'|'unshare'|'none'} netns  the program that started it in a network namespace of its own (no interface but a
  *   loopback of its own: no TCP or UDP connection, no abstract Unix socket out of it), or 'none'
  * @property {boolean} pidns    in a PID namespace of its own: no process outside it can be signalled, this one included
- * @property {boolean} mountns  in a file system of its own: the system's programs and libraries (read only) and its temporary
- *   directory, and no Unix socket of the host's, the container engine's among them
+ * @property {boolean} mountns  in a file system of its own: the system's programs and libraries and its temporary directory, read
+ *   only, its work directory, and no Unix socket of the host's, the container engine's among them
  */
 /**
  * @typedef {Object} Wrapper  how the analysis process is started
  * @property {Isolation} isolation
- * @property {((base: string|null, workdir: string) => { command: string, args: string[] })|null} wrap  the program to start and its
- *   arguments up to Node's path, for a run whose temporary directory is `base` and working directory `workdir`; null: Node itself
+ * @property {((base: string, workdir: string) => { command: string, args: string[] })|null} wrap  the program to start and its
+ *   arguments up to Node's path, for a run whose temporary directory is `base` and work directory `workdir` (`base` or in it,
+ *   the one it may write); null: Node itself
  */
 /** @type {Readonly<Wrapper>} Node started as it is: its permission model and cli/child.mjs's lockdown only. */
 export const UNWRAPPED = Object.freeze({ isolation: Object.freeze({ netns: 'none', pidns: false, mountns: false }), wrap: null });
 
 /**
- * Where the two programs are looked for: system directories only, not PATH, which a workflow may extend with a directory
- * of the repository. NixOS keeps them in /run/current-system/sw/bin.
+ * Where the programs are looked for: system directories only, not PATH, which a workflow may extend with a directory
+ * of the repository. NixOS keeps them in /run/current-system/sw/bin; the ones unshare's view is built with may be in sbin.
  */
 const SYSTEM_BIN = ['/usr/bin', '/bin', '/usr/local/bin', '/run/current-system/sw/bin'];
-/** The directories of the system's programs and libraries, which the analysis sees under bubblewrap (read only), as they are. */
+const SYSTEM_SBIN = [...SYSTEM_BIN, '/usr/sbin', '/sbin'];
+/** The directories of the system's programs and libraries, which the analysis sees (read only), as they are. */
 const SYSTEM_DIRS = ['/usr', '/bin', '/sbin', '/lib', '/lib32', '/lib64', '/libx32'];
+/** The devices it sees under unshare: bubblewrap's (--dev) but for the terminal. */
+const DEVICES = ['/dev/null', '/dev/zero', '/dev/full', '/dev/random', '/dev/urandom'];
 /** This Node, the one the analysis process runs; process.execPath may change later (a test's stand-in). */
 const NODE = process.execPath;
 /**
- * The probe each wrapper is tried with, run in it (plain Node, not confined): what of the namespaces it can see. Its
- * process ids (1 is the namespace's init: bwrap's, or a shell's), its network interfaces, the names at its file system's root.
+ * The probe each wrapper is tried with, run in it (plain Node, not confined), given a temporary directory and the work
+ * directory in it: what of the namespaces it can see. Its process ids and those in /proc (1 is the namespace's init:
+ * bwrap's, or a shell's), its network interfaces, the names at its file system's root, and what writing a file in the
+ * temporary directory and in the work directory does, and the capabilities it has (in its user namespace).
  */
-const PROBE = 'import os from "node:os"; import fs from "node:fs"; process.stdout.write(JSON.stringify({ pid: process.pid, '
-  + 'ppid: process.ppid, interfaces: Object.keys(os.networkInterfaces()), root: fs.readdirSync("/") }));';
+const PROBE = 'import os from "node:os"; import fs from "node:fs"; const [base, work] = process.argv.slice(1); '
+  + 'const write = (dir) => { try { fs.writeFileSync(`${dir}/probe`, ""); return "written"; } catch (e) { return e.code; } }; '
+  + 'process.stdout.write(JSON.stringify({ pid: process.pid, ppid: process.ppid, interfaces: Object.keys(os.networkInterfaces()), '
+  + 'root: fs.readdirSync("/"), processes: fs.readdirSync("/proc").filter((n) => /^[0-9]+$/.test(n)).map(Number), '
+  + 'caps: /^CapEff:\\s*(\\S+)$/m.exec(fs.readFileSync("/proc/self/status", "utf8"))?.[1] ?? null, base: write(base), work: write(work) }));';
 const PROBE_MS = 5000;
 
 /**
- * What of the file system the analysis process sees under bubblewrap besides its temporary directory: SYSTEM_DIRS as they
- * are (a directory read only, a link as a link), the dynamic loader's cache, and the files this Node maps where those do not
- * have them (Nix's store, a Node installed on its own: their directories).
- * @returns {Promise<{ args: string[], names: Set<string> }>}  bwrap's arguments; the names they put at the root
+ * A path the analysis process sees as it is on the host: a directory (with what is mounted in it) or a file, read only,
+ * or a symbolic link (`to` its target).
+ * @typedef {{ kind: 'dir'|'file'|'link', path: string, to?: string }} Shown
  */
-async function systemView() {
-  const args = [];
+/**
+ * What of the file system the analysis process sees besides its temporary directory, /dev and /proc: SYSTEM_DIRS as they
+ * are, the dynamic loader's cache, and the files this Node maps where those do not have them, and `also`. A file in Nix's
+ * store is shown with its store path (one package, which never changes); any other file is shown alone, not its directory:
+ * a Node in a home directory shows nothing else of it.
+ * @param {string[]} also  more files to show so
+ * @returns {Promise<{ shown: Shown[], names: Set<string> }>}  what it sees; the names at its root
+ */
+async function systemView(also) {
+  /** @type {Shown[]} */
+  const shown = [];
   const names = new Set(['dev', 'proc']);
-  const top = (path) => path.split('/')[1];
   for (const dir of SYSTEM_DIRS) {
     const info = await lstat(dir).catch(() => null);
-    if (info?.isSymbolicLink()) args.push('--symlink', await readlink(dir), dir);
-    else if (info?.isDirectory()) args.push('--ro-bind', dir, dir);
+    if (info?.isSymbolicLink()) shown.push({ kind: 'link', path: dir, to: await readlink(dir) });
+    else if (info?.isDirectory()) shown.push({ kind: 'dir', path: dir });
     else continue;
-    names.add(top(dir));
+    names.add(topName(dir));
   }
   if (await access('/etc/ld.so.cache').then(() => true, () => false)) {
-    args.push('--ro-bind', '/etc/ld.so.cache', '/etc/ld.so.cache');
+    shown.push({ kind: 'file', path: '/etc/ld.so.cache' });
     names.add('etc');
   }
   const maps = await readFile('/proc/self/maps', 'utf8').catch(() => '');
-  const files = [NODE, ...maps.split('\n').map((line) => /^(?:\S+\s+){5}(\/.+)$/.exec(line)?.[1] ?? '')];
+  const files = [NODE, ...maps.split('\n').map((line) => /^(?:\S+\s+){5}(\/.+)$/.exec(line)?.[1] ?? ''), ...also];
   /** @type {string[]} */
   const roots = [];
   for (const file of files) {
     if (!file.startsWith('/') || file.endsWith(' (deleted)') || /^\/(dev|proc|sys|memfd:)/.test(file)) continue;
     if (SYSTEM_DIRS.some((d) => file.startsWith(`${d}/`))) continue;
-    const root = /^\/nix\/store\/[^/]+/.exec(file)?.[0] ?? dirname(file);
-    if (root !== '/' && !roots.includes(root)) roots.push(root);
+    const root = /^\/nix\/store\/[^/]+/.exec(file)?.[0] ?? file;
+    if (!roots.includes(root)) roots.push(root);
   }
   for (const root of roots.sort()) {
     if (roots.some((r) => r !== root && root.startsWith(`${r}/`))) continue;
-    args.push('--ro-bind', root, root);
-    names.add(top(root));
+    const info = await stat(root).catch(() => null);
+    if (info === null) continue;
+    shown.push({ kind: info.isDirectory() ? 'dir' : 'file', path: root });
+    names.add(topName(root));
   }
-  return { args, names };
+  return { shown, names };
+}
+
+/** The first name of an absolute path. */
+function topName(path) {
+  return path.split('/')[1];
+}
+
+/** `path`, each link on the way from it to the file it names, and that file as it really is. */
+async function hops(path) {
+  const found = [];
+  let at = path;
+  for (let i = 0; i < 40; i++) {
+    found.push(at);
+    if (!(await lstat(at).catch(() => null))?.isSymbolicLink()) break;
+    at = resolve(dirname(at), await readlink(at));
+  }
+  const real = await realpath(path).catch(() => null);
+  return real === null ? found : [...found, real];
 }
 
 /**
- * Starts `command` with `args`, its environment empty, and resolves with what it printed and how it ended; it is killed
- * after `ms`. Its output is read up to 64 KiB.
+ * The program at `path` and the files it loads as glibc's dynamic loader lists them (LD_TRACE_LOADED_OBJECTS: the loader
+ * lists them and runs nothing of the program), each with the links on the way to it (`hops`); only the program where the
+ * loader lists nothing.
+ * @returns {Promise<string[]>}
+ */
+async function loads(path) {
+  const { code, out } = await probe(path, [], PROBE_MS, { LD_TRACE_LOADED_OBJECTS: '1' });
+  const listed = code === 0 ? [...out.matchAll(/^\s+(?:\S+ => )?(\/\S+) \(0x[0-9a-f]+\)$/gm)].map((m) => m[1]) : [];
+  return (await Promise.all([path, ...listed].map(hops))).flat();
+}
+
+/**
+ * The shell unshare starts as the namespaces' init: it builds the file system the analysis process sees (what bubblewrap's
+ * arguments give it, its root read only too), starts the process and waits for it. Its arguments: the paths of mount,
+ * umount, mkdir, pivot_root and setpriv; the directory to build the new root on (made here, in the temporary directory);
+ * the work directory; then what to show, each a kind and a path, up to `--`: `system` (read only, with what is mounted in
+ * it, read only too), `ro` and `rw` (as it is, read only or not), `proc` (a /proc of the PID namespace); then Node and
+ * its arguments. Then the new root becomes the root and the host's is let go (pivot_root and a lazy umount: nothing of it
+ * is left in the namespace but what was shown), and Node starts without the capabilities the namespace's root has in it
+ * (setpriv), as bubblewrap starts it: it can mount nothing, nor make a read-only mount writable again. A step that fails
+ * ends the shell with 125 before Node starts. The path of every program it runs is absolute (it has no PATH); umount and
+ * setpriv run once the new root is the root, which shows them.
+ */
+const UNSHARE_INIT = [
+  'm=$1 u=$2 d=$3 p=$4 c=$5 r=$6 w=$7',
+  'shift 7',
+  '"$d" "$r" && "$m" -t tmpfs -o mode=0755 reslim "$r" || exit 125',
+  'while [ "$1" != -- ]; do',
+  '  t=$r$2',
+  '  if [ "$1" = proc ]; then "$d" -p "$t" && "$m" -t proc proc "$t" || exit 125',
+  '  else',
+  '    if [ -d "$2" ]; then "$d" -p "$t" || exit 125; else "$d" -p "${t%/*}" && : > "$t" || exit 125; fi',
+  '    if [ "$1" = system ]; then',
+  '      "$m" --rbind "$2" "$t" && "$m" -o remount,bind,ro "$t" || exit 125',
+  '      while read -r _ _ _ _ s _; do',
+  '        case $s in "$t"/*) "$m" -o remount,bind,ro "$s" || exit 125 ;; esac',
+  '      done < /proc/self/mountinfo',
+  '    else',
+  '      "$m" --bind "$2" "$t" || exit 125',
+  '      if [ "$1" = ro ]; then "$m" -o remount,bind,ro "$t" || exit 125; fi',
+  '    fi',
+  '  fi',
+  '  shift 2',
+  'done',
+  'shift',
+  '"$m" -o remount,bind,ro "$r" && cd "$r" && "$p" . . && "$u" -l . && cd "$w" || exit 125',
+  '"$c" --inh-caps=-all --bounding-set=-all -- "$@"; exit $?',
+].join('\n');
+
+/**
+ * Starts `command` with `args`, its environment `env` (empty), and resolves with what it printed and how it ended; it is
+ * killed after `ms`. Its output is read up to 64 KiB.
+ * @param {string} command
+ * @param {string[]} args
+ * @param {number} ms
+ * @param {Record<string, string>} [env]
  * @returns {Promise<{ code: number|null, out: string }>}
  */
-function probe(command, args, ms) {
+function probe(command, args, ms, env = {}) {
   return new Promise((resolve) => {
     let out = '';
     let child;
     try {
-      child = spawn(command, args, { stdio: ['ignore', 'pipe', 'ignore'], env: {}, cwd: '/' });
+      child = spawn(command, args, { stdio: ['ignore', 'pipe', 'ignore'], env, cwd: '/' });
     } catch {
       resolve({ code: null, out: '' });
       return;
@@ -274,55 +366,94 @@ async function program(paths) {
 
 /**
  * Finds how this system lets the analysis process be started in namespaces of its own (Linux; elsewhere, or where the
- * system does not let this user make them, UNWRAPPED): bubblewrap, else util-linux's unshare. Each is tried with PROBE,
- * and counts only for what the probe saw from inside: a network of nothing but a loopback, a PID namespace (and, for
- * bubblewrap, nothing at the root of the file system but what it was given). A wrapper that cannot be run, or fails, or
- * isolates less than that, is passed over without a word; the report says what applied.
+ * system does not let this user make them, UNWRAPPED): bubblewrap, else util-linux's unshare with a shell that builds the
+ * same file system (UNSHARE_INIT; with mount, umount, mkdir, pivot_root and setpriv from the system's directories, or not
+ * at all).
+ * Each is tried with PROBE in a temporary directory of its own, made as a run's is, and counts only for what the probe saw
+ * from inside: a network of nothing but a loopback, a PID namespace with no other process but its init, nothing at the
+ * root of the file system but what it was given, of the temporary directory only the work directory writable, and no
+ * capability. A
+ * wrapper that cannot be run, or fails, or isolates less than that, is passed over without a word; the report says what
+ * applied.
  * Under unshare the analysis is not the namespace's init: a shell is, and waits for it. An init gets no signal it has no
  * handler for, not even its own abort (a heap that runs out ends it with SIGSEGV then, not SIGABRT), and the exit code of a
  * process ended by a signal is the shell's 128 + its number, as it is bwrap's (startAnalysis reads it back as the signal).
- * @param {{ bwrap?: string[], unshare?: string[] }} [where]  the paths to look for each program at (SYSTEM_BIN)
+ * @param {{ bwrap?: string[], unshare?: string[], also?: string[] }} [where]  the paths to look for each program at
+ *   (SYSTEM_BIN); `also`, files for the analysis to see besides the ones this Node maps
  * @returns {Promise<Wrapper>}
  */
-export async function probeIsolation({ bwrap = SYSTEM_BIN.map((d) => `${d}/bwrap`), unshare = SYSTEM_BIN.map((d) => `${d}/unshare`) } = {}) {
+export async function probeIsolation({ bwrap = SYSTEM_BIN.map((d) => `${d}/bwrap`), unshare = SYSTEM_BIN.map((d) => `${d}/unshare`), also = [] } = {}) {
   if (process.platform !== 'linux') return UNWRAPPED;
+  let sandbox;
+  try {
+    sandbox = await makeSandbox();
+  } catch {
+    return UNWRAPPED;
+  }
+  const { base, workdir } = sandbox;
   /**
-   * @param {{ command: string, args: string[] }} started  the wrapper, as a run would start it, but without a temporary directory
-   * @param {Set<string>|null} names  what may be at the root of its file system; null: the host's own
+   * @param {{ command: string, args: string[] }} started  the wrapper, as a run would start it
+   * @param {Set<string>} names  what may be at the root of its file system besides the temporary directory
    */
   const sees = async ({ command, args }, names) => {
-    const { code, out } = await probe(command, [...args, NODE, '--input-type=module', '-e', PROBE], PROBE_MS);
+    const { code, out } = await probe(command, [...args, NODE, '--input-type=module', '-e', PROBE, base, workdir], PROBE_MS);
     let seen;
     try {
       seen = JSON.parse(out);
     } catch {
       return false;
     }
-    return code === 0 && seen?.pid <= 2 && seen.ppid === 1 && Array.isArray(seen.interfaces) && seen.interfaces.every((i) => i === 'lo')
-      && (names === null || (Array.isArray(seen.root) && seen.root.every((n) => names.has(n))));
+    const allowed = new Set([...names, topName(base)]);
+    return code === 0 && seen?.ppid === 1 && Array.isArray(seen.processes) && seen.processes.includes(seen.pid)
+      && seen.processes.every((p) => p === 1 || p === seen.pid)
+      && Array.isArray(seen.interfaces) && seen.interfaces.every((i) => i === 'lo')
+      && Array.isArray(seen.root) && seen.root.every((n) => allowed.has(n)) && seen.base === 'EROFS' && seen.work === 'written'
+      && /^0+$/.test(seen.caps);
   };
-
-  const bwrapAt = await program(bwrap);
-  if (bwrapAt !== null) {
-    const view = await systemView();
-    const wrap = (base, workdir) => ({
-      command: bwrapAt,
-      // --new-session: no terminal to push input into (TIOCSTI); --die-with-parent: nothing of it outlives bwrap.
-      args: ['--unshare-all', '--die-with-parent', '--new-session', ...view.args, '--dev', '/dev', '--proc', '/proc',
-        ...(base === null ? [] : ['--bind', base, base]), '--chdir', workdir, '--'],
-    });
-    if (await sees(wrap(null, '/'), view.names)) return { isolation: { netns: 'bwrap', pidns: true, mountns: true }, wrap };
+  try {
+    const bwrapAt = await program(bwrap);
+    if (bwrapAt !== null) {
+      const { shown, names } = await systemView(also);
+      const view = shown.flatMap((s) => (s.kind === 'link' ? ['--symlink', /** @type {string} */ (s.to), s.path] : ['--ro-bind', s.path, s.path]));
+      /** @param {string} at  @param {string} work */
+      const wrap = (at, work) => ({
+        command: bwrapAt,
+        // --new-session: no terminal to push input into (TIOCSTI); --die-with-parent: nothing of it outlives bwrap.
+        args: ['--unshare-all', '--die-with-parent', '--new-session', ...view, '--dev', '/dev', '--proc', '/proc',
+          // --remount-ro /: its own root (a tmpfs) read only as well, as under unshare; the work directory's bind keeps its own flags.
+          '--ro-bind', at, at, '--bind', work, work, '--remount-ro', '/', '--chdir', work, '--'],
+      });
+      if (await sees(wrap(base, workdir), names)) return { isolation: { netns: 'bwrap', pidns: true, mountns: true }, wrap };
+    }
+    const unshareAt = await program(unshare);
+    const tools = await Promise.all(['mount', 'umount', 'mkdir', 'pivot_root', 'setpriv'].map((name) => program(SYSTEM_SBIN.map((d) => `${d}/${name}`))));
+    if (unshareAt !== null && await program(['/bin/sh']) !== null && tools.every((t) => t !== null)) {
+      const [mount, umount, mkdir, pivot, setpriv] = /** @type {string[]} */ (tools);
+      // umount and setpriv run once the new root is the root: it shows them, and what they load.
+      const { shown, names } = await systemView([...also, ...await loads(umount), ...await loads(setpriv)]);
+      /** @type {string[]} */
+      const view = [];
+      for (const s of shown) {
+        // A link to a directory is shown as that directory; one to nothing, not at all.
+        if (s.kind !== 'link' || await stat(s.path).then((i) => i.isDirectory(), () => false)) view.push('system', s.path);
+      }
+      for (const device of DEVICES) {
+        if (await access(device).then(() => true, () => false)) view.push('rw', device);
+      }
+      /** @param {string} at  @param {string} work */
+      const wrap = (at, work) => ({
+        command: unshareAt,
+        // --kill-child: the shell, and with it the namespace, ends when unshare does.
+        args: ['--user', '--map-root-user', '--mount', '--net', '--pid', '--fork', '--kill-child', '--', '/bin/sh', '-c', UNSHARE_INIT, 'sh',
+          mount, umount, mkdir, pivot, setpriv, join(at, `.root-${randomBytes(8).toString('hex')}`), work,
+          ...view, 'proc', '/proc', 'ro', at, 'rw', work, '--'],
+      });
+      if (await sees(wrap(base, workdir), names)) return { isolation: { netns: 'unshare', pidns: true, mountns: true }, wrap };
+    }
+    return UNWRAPPED;
+  } finally {
+    await rm(base, { recursive: true, force: true }).catch(() => {});
   }
-  const unshareAt = await program(unshare);
-  if (unshareAt !== null && await program(['/bin/sh']) !== null) {
-    const wrap = () => ({
-      command: unshareAt,
-      // --kill-child: the shell, and with it the namespace, ends when unshare does.
-      args: ['--user', '--map-root-user', '--net', '--pid', '--fork', '--kill-child', '--mount-proc', '--', '/bin/sh', '-c', '"$@"; exit $?', 'sh'],
-    });
-    if (await sees(wrap(), null)) return { isolation: { netns: 'unshare', pidns: true, mountns: false }, wrap };
-  }
-  return UNWRAPPED;
 }
 
 /** @type {Promise<Wrapper>|null} */
@@ -452,15 +583,25 @@ const PAGE = 64 * 1024;
  *   - refuses a message longer than MESSAGE_LIMIT before it holds more of it than that, one with
  *     more structure than STRUCTURE_LIMIT before it is parsed, one that is not UTF-8 or not JSON, and more than
  *     MESSAGE_COUNT_LIMIT messages. A refusal ends the reading: `refuse` is called once, with why.
- * Every message but the completion message gets exactly one answer (cli/host.mjs `serve`).
+ * Every message but the completion message gets exactly one answer (cli/host.mjs `serve`). Once the analysis process has
+ * ended (`ended`, or its end of the socket closed), what it sent is still read, a request of it still answered (the answer
+ * goes nowhere), and `whenIdle` says when nothing is held any more: a completion message it sent after a request, before
+ * it ended, is not lost.
  * @param {import('node:stream').Duplex} socket
  * @param {(why: string) => void} refuse
- * @returns {{ on: (event: string, listener: (m: any) => void) => void, readonly connected: boolean, send: (m: unknown, callback?: (e: Error|null) => void) => boolean }}
+ * @returns {{ on: (event: string, listener: (m: any) => void) => void, readonly connected: boolean, send: (m: unknown, callback?: (e: Error|null) => void) => boolean,
+ *   ended: () => void, whenIdle: (callback: () => void) => void }}
+ *   `ended`: the analysis process has ended; `whenIdle` calls `callback` once, when no request waits for its answer and no
+ *   bytes it received are unread (or the reading has stopped)
  */
 export function readChannel(socket, refuse) {
   /** @type {((m: any) => void)[]} */
   const listeners = [];
+  // `open`: reading, until a refusal; `gone`: the analysis process's end is closed, an answer goes nowhere.
   let open = true;
+  let gone = false;
+  /** @type {(() => void)[]} */
+  let idle = [];
   let count = 0;
   let waiting = false;
   /** @type {Buffer|null} the bytes received and not yet read */
@@ -565,17 +706,21 @@ export function readChannel(socket, refuse) {
   };
   const pump = () => {
     while (open && !waiting && rest !== null) rest = take(rest);
-    if (!open) return;
     // Paused, the socket reads no more than its buffer's worth ahead.
-    if (waiting) socket.pause();
-    else socket.resume();
+    if (open && waiting) socket.pause();
+    else if (open) socket.resume();
+    if (open && (waiting || rest !== null)) return;
+    const called = idle;
+    idle = [];
+    for (const callback of called) callback();
   };
   socket.on('data', (chunk) => {
     rest = chunk;
     pump();
   });
+  // What it sent before its end closed is still read.
   const close = () => {
-    open = false;
+    gone = true;
   };
   socket.on('end', close);
   socket.on('close', close);
@@ -586,16 +731,27 @@ export function readChannel(socket, refuse) {
       if (event === 'message') listeners.push(listener);
     },
     get connected() {
-      return open && socket.writable;
+      return open;
     },
     send: (m, callback) => {
       if (!open) return false;
-      socket.write(`${JSON.stringify(m)}\n`, (e) => {
+      const answered = (e) => {
         waiting = false;
         callback?.(e ?? null);
         pump();
-      });
+      };
+      // Written to a process that has ended, an answer would fail, and the socket be let go with what is still unread in it.
+      if (gone || !socket.writable) setImmediate(answered, new Error('the analysis process has ended'));
+      else socket.write(`${JSON.stringify(m)}\n`, answered);
       return true;
+    },
+    ended: () => {
+      gone = true;
+      pump();
+    },
+    whenIdle: (callback) => {
+      idle.push(callback);
+      pump();
     },
   };
 }
@@ -628,6 +784,8 @@ function nodeChannel(child, refuse) {
       return child.connected;
     },
     send: (m, callback) => child.send(/** @type {import('node:child_process').Serializable} */ (m), callback),
+    ended: () => {},
+    whenIdle: (callback) => callback(),
   };
 }
 
@@ -661,10 +819,16 @@ export function startAnalysis(args, { stdio, env, host, cwd, onRefused = () => {
     cwd,
     windowsHide: true,
   });
+  /** @type {{ code: number|null, signal: NodeJS.Signals|null }|null} how it ended, once it has */
+  let exited = null;
+  /** @type {(code: number|null, signal: NodeJS.Signals|null, error: Error|null) => void} */
+  let end = () => {};
   // A wrapped analysis is stopped by killing the wrapper: the namespace's init dies with it (bwrap --die-with-parent,
   // unshare --kill-child), and every process in the namespace with that. Its init would ignore any other signal.
+  // Once it has ended, what is left is the wait for its channel (below), and that ends.
   const stop = (signal) => {
     child.kill(wrap === null ? signal : 'SIGKILL');
+    if (exited !== null) end(exited.code, exited.signal, null);
   };
   let done = null;
   /** @type {string|null} */
@@ -684,18 +848,35 @@ export function startAnalysis(args, { stdio, env, host, cwd, onRefused = () => {
   if (channel !== null) serve(requestsOf(channel), host);
   const ended = new Promise((resolve) => {
     let settle = null;
-    const end = (code, signal, error) => {
+    let settled = false;
+    end = (code, signal, error) => {
+      if (settled) return;
+      settled = true;
       if (settle !== null) clearTimeout(settle);
       // Through a wrapper, Node ended by a signal is the wrapper's exit code: the signal it stands for, as Node's own would be.
       const stood = wrap === null ? null : signalOf(code);
       resolve(stood === null ? { code, signal, error, done, refused } : { code: null, signal: stood, error, done, refused });
     };
     child.on('error', (error) => end(null, null, error));
-    // 'close', not 'exit': it comes once the channel has delivered all the process sent, 'exit' can come before its last message.
-    child.on('close', (code, signal) => end(code, signal, null));
-    // Something that kept the channel open after the process ended (nothing in there may start a process) does not keep this one waiting.
+    // 'close', not 'exit': it comes once the socket has delivered all the process sent, 'exit' can come before its last message;
+    // and once the channel has read it all, a request it held answered.
+    child.on('close', (code, signal) => {
+      if (channel === null) end(code, signal, null);
+      else channel.whenIdle(() => end(code, signal, null));
+    });
+    // What it sent before it ended is still read and a request of it still answered: a completion message may follow a
+    // request. Once the channel holds nothing more, something that kept it open after the process ended (nothing in there
+    // may start a process) keeps this one waiting 5 s at most; until then, `stop` (--timeout) ends the wait.
     child.on('exit', (code, signal) => {
-      settle = setTimeout(() => end(code, signal, null), 5000);
+      exited = { code, signal };
+      const settleLater = () => {
+        if (!settled && settle === null) settle = setTimeout(() => end(code, signal, null), 5000);
+      };
+      if (channel === null) settleLater();
+      else {
+        channel.ended();
+        channel.whenIdle(settleLater);
+      }
     });
   });
   return { child, stop, ended };
@@ -716,9 +897,11 @@ function requestsOf(child) {
 
 /**
  * The exit code for how the analysis process ended. Its 3 stands as it is (it has said why);
- * its 0, 1 or 2 only when it reported the same code in its completion message first. Node ends a
- * process with 1 on its own (code that does not load, an exception nothing caught), and 1 must
- * only ever mean that a check failed.
+ * its 0, 1 or 2 only when it reported the same code in its completion message first. That
+ * protects against Node's own exit codes and crashes: Node ends a process with 1 on its own (code
+ * that does not load, an exception nothing caught), and 1 must only ever mean that a check
+ * failed. It does not protect against an analysis process that lies: one taken over can send any
+ * completion message and exit with the same code. Its verdict is trusted (SECURITY.md, Limits).
  * When this process stopped it for what it sent over the channel (`ended.refused`), the run ends with 3.
  * @param {{ code: number|null, signal: string|null, refused?: string|null }} ended
  * @param {number|null} done the code of the completion message; null when none came

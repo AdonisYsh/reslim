@@ -65,7 +65,7 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
-      - run: node tools/corpus.mjs --only clean --jobs 4
+      - run: node tools/corpus.mjs --only clean/ --jobs 4
 
   action:
     # The action on the tool's own image, as a user would run it. The image must

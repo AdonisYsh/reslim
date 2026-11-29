@@ -604,6 +604,8 @@ test('channel: the analysis process\'s requests reach the host one at a time, an
 
 test('channel: a completion message sent after a request, by a process that ends before the answer, is not lost', async (t) => {
   if (!isNode) t.skip('Node only');
+  // On Windows the channel is Node's own (nodeChannel), which keeps no queue of its own to drain after an exit.
+  if (process.platform === 'win32') t.skip('this reading of the channel is the one Linux and macOS use');
   const { writeFile } = await import('node:fs/promises');
   const { outcome, startAnalysis } = await import('../cli/supervise.mjs');
   const box = await tempDir();

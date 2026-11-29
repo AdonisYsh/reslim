@@ -92,7 +92,9 @@ function run(cmd, argv, { cwd } = {}) {
 
 async function build(tag, dir, dockerfile, network) {
   const argv = ['build', '--quiet', '--tag', tag, '--file', dockerfile, ...(network ? ['--network', network] : []), dir];
-  const r = await run('docker', argv);
+  let r = await run('docker', argv);
+  // Once more on a failure: a package mirror that is mid-sync fails a build that has nothing wrong with it.
+  if (r.code !== 0) r = await run('docker', argv);
   if (r.code !== 0) throw new Error(`docker build failed:\n${r.stderr.trim().split('\n').slice(-12).join('\n')}`);
 }
 

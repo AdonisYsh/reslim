@@ -404,11 +404,12 @@ test('cli: supervised --fix --fix-level review names the real .dockerignore, nev
   const { tmpdir } = await import('node:os');
   const { join } = await import('node:path');
   const { spawn } = await import('node:child_process');
+  const { fileURLToPath } = await import('node:url');
   const dir = await mkdtemp(join(tmpdir(), 'ws-'));
   try {
     await writeFile(join(dir, 'image.tar'), (await wastefulImage({ git: true })).tar);
     await writeFile(join(dir, 'Dockerfile'), DOCKERFILE);
-    const bin = new URL('../bin/reslim.mjs', import.meta.url).pathname;
+    const bin = fileURLToPath(new URL('../bin/reslim.mjs', import.meta.url));
     const r = await new Promise((resolve) => {
       const c = spawn(process.execPath, [bin, 'image.tar', '-f', 'Dockerfile', '--fix', '--fix-level', 'review'], { cwd: dir, stdio: ['ignore', 'pipe', 'pipe'] });
       let out = '';

@@ -141,7 +141,8 @@ shell, no package manager.
   permission model alone.
 - `--timeout 0` removes the time limit. The default is 900 s.
 - Windows is not tested. On Windows the channel between the two processes has
-  only a message-count limit, not the size limits it has on Linux and macOS.
+  only a message-count limit, not the size limits it has on Linux and macOS, and
+  the requests are not taken one at a time.
 - `--pull-base` decides from the reference's spelling, without DNS, whether a
   registry is local or private. A registry name whose DNS points at a private
   address is not caught. Name such a base with `--base` only if you mean it.

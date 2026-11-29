@@ -375,7 +375,8 @@ test('output paths: a bad --json path is exit 2 on one line, before any analysis
     const d = run(join(dir, 'asdir'));
     oneLine(d);
     assert.match(d.stderr, /is a directory/);
-    if (process.getuid?.() !== 0) {
+    // Windows has no directory that chmod makes read-only: the write goes through there.
+    if (process.platform !== 'win32' && process.getuid?.() !== 0) {
       await mkdir(join(dir, 'ro'));
       await chmod(join(dir, 'ro'), 0o555);
       const ro = run(join(dir, 'ro', 'r.json'));

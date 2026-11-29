@@ -141,7 +141,7 @@ shell, no package manager.
   If `netns` is `none` and `lockdown` is `false`, the analysis ran on the
   permission model alone.
 - `--timeout 0` removes the time limit. The default is 900 s.
-- Windows is not tested. On Windows the channel between the two processes has
+- Windows is experimental: it runs in CI but is not supported. On Windows the channel between the two processes has
   only a message-count limit, not the size limits it has on Linux and macOS, and
   the requests are not taken one at a time.
 - `--pull-base` decides from the reference's spelling, without DNS, whether a

@@ -89,7 +89,12 @@ const CACHE_TOOLS = {
   'npm-cache': ['npm', 'npx', 'node', 'corepack', 'yarn', 'pnpm'],
   'build-cache': ['go', 'cargo', 'rustup', 'mvn', 'gradle', 'gradlew', 'composer', 'ccache', 'gcc', 'cc', 'g++', 'clang', 'make'],
 };
-const CACHE_RUNTIME_TOOLS = ['go', 'cargo', 'mvn', 'gradle', 'gradlew', 'composer'];
+// The tools that read a category's cache when the image's start command runs them. (node itself
+// never reads ~/.npm; npx, npm, yarn and pnpm do: `npx pkg` runs what is in it, offline.)
+const CACHE_RUNTIME_TOOLS = {
+  'npm-cache': ['npm', 'npx', 'yarn', 'pnpm', 'pnpx', 'corepack'],
+  'build-cache': ['go', 'cargo', 'mvn', 'gradle', 'gradlew', 'composer'],
+};
 const DOC_ROOTS = ['usr/local/share/locale', 'usr/local/share/doc', 'usr/local/share/info', 'usr/local/share/man',
   'usr/share/doc-base', 'usr/share/gtk-doc', 'usr/share/lintian', 'usr/share/locale', 'usr/share/help', 'usr/share/info',
   'usr/share/i18n', 'usr/share/doc', 'usr/share/man', 'usr/local/man'];
@@ -559,6 +564,22 @@ function cleanApk(env) {
 }
 
 const PIP_INSTALL = /((?:^|[\s;&|(])(?:pip[\d.]*|python[\d.]*[ \t]+-m[ \t]+pip)[ \t]+install)(?=[ \t\\]|$)/g;
+// Programs that run pip themselves, or run a command (or script) this file does not see.
+const PIP_RUNNERS = new Set(['pipenv', 'pip-compile', 'pip-sync', 'pipx', 'tox', 'nox', 'hatch', 'env', 'xargs', 'sudo', 'su', 'nohup',
+  'timeout', 'time', 'nice', 'make', ...SHELLS]);
+
+/** True when the command may run pip without naming it: another tool, a script, `python -m build`. */
+function mayRunPip(an) {
+  if (an.programName === null) return an.program !== null; // a program named by a variable
+  if (PIP_RUNNERS.has(an.programName) || an.programName.endsWith('.sh')
+    || (an.program !== null && an.program.text.includes('/') && !/^(?:pip|python|pypy)/.test(an.programName))) return true;
+  if (/^(?:python|pypy)/.test(an.programName) && pipArgs(an) === null) {
+    const [first, second] = an.args.map((w) => w.text);
+    if (first === '-c' || first === '-V' || first === '--version') return false;
+    return !(first === '-m' && ['venv', 'compileall', 'site', 'ensurepip'].includes(second));
+  }
+  return false;
+}
 
 function pipNoCache(env) {
   const out = [];
@@ -571,16 +592,22 @@ function pipNoCache(env) {
     // --no-cache-dir is the usual fix. It does not reach the pip that builds a source tree's
     // build requirements, so an install from a path, or one that already has the option and
     // left a cache all the same, gets the directory removed instead.
-    const pips = env.commands(ins).filter((an) => pipArgs(an) !== null).map((an) => installCommand(an)).filter((ic) => ic !== null);
-    const direct = pips.length > 0 && pips.every((ic) => !hasOpt(ic.parsed, 'no-cache-dir', 'e', 'editable')
+    // Every pip of the RUN writes the cache (`pip wheel`, `pip download`, the version check of
+    // `pip list`), and so may a command that runs pip out of sight (a script, `python -m build`,
+    // pipenv): the option is the fix only when each pip the RUN runs is an install it reaches.
+    const cmds = env.commands(ins);
+    const pipCmds = cmds.filter((an) => pipArgs(an) !== null);
+    const pips = pipCmds.map((an) => installCommand(an)).filter((ic) => ic !== null);
+    const unseen = cmds.some((an) => mayRunPip(an));
+    const direct = !unseen && pips.length > 0 && pips.length === pipCmds.length && pips.every((ic) => !hasOpt(ic.parsed, 'no-cache-dir', 'e', 'editable')
       && !ic.parsed.operands.slice(1).some((o) => /^[./~]/.test(o.word.text)));
     if (direct && paths.every((p) => `/${p}`.includes('/.cache/pip/'))) {
       options.push([{
         op: 'sub', ins: ins.index, pattern: PIP_INSTALL, with: '$1 --no-cache-dir',
         check: (next) => {
-          const installs = runSegments(next).flatMap((s) => s.pipeline).filter((an) => pipArgs(an) !== null)
-            .map((an) => installCommand(an)).filter((ic) => ic !== null);
-          return installs.length > 0 && installs.every((ic) => hasOpt(ic.parsed, 'no-cache-dir'));
+          const all = runSegments(next).flatMap((s) => s.pipeline).filter((an) => pipArgs(an) !== null);
+          const installs = all.map((an) => installCommand(an)).filter((ic) => ic !== null);
+          return installs.length > 0 && installs.length === all.length && installs.every((ic) => hasOpt(ic.parsed, 'no-cache-dir'));
         },
       }]);
     }
@@ -639,17 +666,36 @@ function cacheMount(env) {
         ? roots.map((r) => ({ op: 'mount', ins: ins.index, value: `type=cache,target=/${r}` }))
         : [{ op: 'append', ins: ins.index, command: `rm -rf ${roots.map((r) => quote(`/${r}`)).join(' ')}` }];
     }
-    const used = found.some((j) => j.category === 'build-cache') ? runtimeUses(env, CACHE_RUNTIME_TOOLS) : null;
+    const used = runtimeUses(env, [...new Set(found.flatMap((j) => CACHE_RUNTIME_TOOLS[j.category] ?? []))]);
     // The rewrite takes the whole directories out of the layer: besides the cache files,
-    // whatever else this layer left in them (a tool's log files) goes too.
+    // whatever else this layer left in them (a tool's log files) goes too. A file another
+    // finding holds is counted by claiming that finding, so no other rule counts it again;
+    // `beside` is only what no finding holds.
     let beside = 0;
+    const also = [];
+    let split = null;
     if (ops !== null) {
       const counted = new Set(files);
+      const owner = new Map();
+      for (const j of env.junk) {
+        if (found.includes(j) || !j.layers.includes(layer)) continue;
+        for (const f of j.files) owner.set(f, j);
+      }
       const L = env.index.layers[layer];
       for (let i = L.fileStart; i < L.fileEnd; i++) {
         const e = env.index.files[i];
         if (e.type !== 'file' || counted.has(i) || pinned.has(i) || env.fs.visible.get(e.path) !== i) continue;
-        if (roots.some((r) => e.path.startsWith(`${r}/`))) beside += e.size;
+        if (!roots.some((r) => e.path.startsWith(`${r}/`))) continue;
+        const j = owner.get(i);
+        if (j === undefined) beside += e.size;
+        else if (!also.includes(j)) also.push(j);
+      }
+      // A finding only partly inside the directories would be claimed for bytes it keeps.
+      split = also.find((j) => !j.files.every((f) => roots.some((r) => env.index.files[f].path.startsWith(`${r}/`)))) ?? null;
+      if (split !== null) {
+        ops = null;
+        beside = 0;
+        also.length = 0;
       }
     }
     // Cache files this layer stored and a later step deleted (`npm cache clean` in the next RUN)
@@ -665,20 +711,22 @@ function cacheMount(env) {
         : `Remove the build tool's cache in the RUN that fills it (${lines(ins)})`,
       instructions: [ins.index],
       layers: [layer],
-      claims: [...found.map((j) => claim('junk', j)), ...hidden.map((w) => claim('waste', w))],
+      claims: [...found.map((j) => claim('junk', j)), ...also.map((j) => claim('junk', j)), ...hidden.map((w) => claim('waste', w))],
       predict: (claims) => ({ kind: 'exact', bytes: sum(claims.map((c) => c.bytes)) + beside }),
       cache: mountable ? 'improves' : 'none',
       cacheReason: null,
       breakage: used ? `The image starts with \`${used}\`, which reads this cache at run time: without it the first start downloads or compiles again.` : null,
       evidence: [
         `${fmt(sum(found.map((j) => j.bytes)) + beside)} of cache files${roots ? ` under ${roots.map((r) => `/${r}`).join(', ')}` : ''} are stored in this layer.`,
+        ...also.map((j) => `${fmt(j.bytes)} of ${j.category} in the same directories goes with them.`),
         ...hidden.map((w) => `${fmt(w.bytes)} more is deleted by line ${env.model.instructions[w.hidingInstruction]?.lineStart ?? '?'} but still shipped in this layer.`),
         ...(mountable ? ['A cache mount persists between builds on the same builder and is never part of the image.',
           'RUN --mount is a BuildKit feature (docker build since 23.0, buildx); this image was built with BuildKit. A build with another tool (kaniko, an old buildah) may reject it.'] : []),
         ...(relinked > 0 ? [`The installed files are hard-linked to the cache and to each other: in a cache mount (another filesystem) they would be copied one by one, ${fmt(relinked)} more. Removed in the same RUN, they stay linked.`] : []),
       ],
       ops,
-      why: 'the cache directory could not be derived from the files',
+      why: split !== null ? `the cache directories also hold part of another finding (${split.category}, for example /${env.index.files[split.files[0]].path}), which the rest of it keeps`
+        : 'the cache directory could not be derived from the files',
     });
   }
   return out;
@@ -701,6 +749,29 @@ function soleChown(env, ins) {
 }
 
 const CHOWN_ONLY = new Set(['chown', 'chmod', 'chgrp', 'mkdir', 'cd', 'true']);
+const ACCOUNT_FILES = new Set(['etc/passwd', 'etc/group']);
+
+/**
+ * Where /etc/passwd or /etc/group changes from the first of the layers `from` up to (not
+ * including) layer `to` (as "line N", or "layer N"), or null: unchanged, or `owner` names no
+ * account (numeric user and group are not looked up).
+ */
+function accountsChanged(env, from, to, owner) {
+  if (/^\d+(?::\d+)?$/.test(owner)) return null;
+  const start = Math.min(...from.filter((l) => Number.isInteger(l)));
+  if (!Number.isFinite(start)) return 'an unaligned step';
+  for (let layer = start; layer < to; layer++) {
+    const L = env.index.layers[layer];
+    for (let i = L.fileStart; i < L.fileEnd; i++) {
+      const e = env.index.files[i];
+      if (ACCOUNT_FILES.has(e.path) || ((e.type === 'whiteout' || e.type === 'opaque') && (e.path === 'etc' || e.path === ''))) {
+        const ins = env.targetByLayer.get(layer);
+        return ins ? `line ${ins.lineStart}` : `layer ${layer}`;
+      }
+    }
+  }
+  return null;
+}
 
 function chownFindings(env, storedKeywords) {
   const groups = new Map();
@@ -772,7 +843,17 @@ function copyChown(env) {
           }
         }
       }
+      // COPY --chown looks a name up in the stage's /etc/passwd and /etc/group as they are at the
+      // COPY; the chown read them as they are at its own RUN. The same owner only when no step
+      // from the COPY up to the chown changes them (a `useradd` in between defines the name later).
+      const lookup = flag === 'chown' ? accountsChanged(env, [...copyLayers], hLayer, chown.owner) : null;
       if (stored.some((s) => s.flags?.[flag] !== undefined || s.heredocs.length > 0)) why = `the COPY already sets ${flag === 'chown' ? 'an owner' : 'a mode'}`;
+      else if (flag === 'chown' && !/^[^:]+:[^:]+$/.test(chown.owner)) {
+        why = 'the chown names no group: it leaves each file\'s group as it is, and COPY --chown without one sets the group as well';
+      } else if (lookup !== null) {
+        why = `the owner ${chown.owner} is a name, and ${lookup} changes /etc/passwd or /etc/group after the COPY: at the COPY the name `
+          + 'may not exist yet or may stand for another user';
+      }
       else if (foreign !== null) why = `the ${flag} also changes files that no COPY created (for example /${foreign})`;
       else if (result === null) why = `the files do not all end up with one ${flag === 'chown' ? 'owner' : 'mode'}`;
       else if (flag === 'chmod' && result !== String(parseInt(chown.owner, 8))) why = 'the modes in the layer are not the mode the command names';
@@ -945,6 +1026,66 @@ function noInstallRecommends(env) {
   return out;
 }
 
+// More `rm -rf` operands than this and the cleanup is not one line a reviewer reads.
+const DOC_OPERANDS = 50;
+
+/**
+ * The `rm -rf` operands that take out what the layer added under the doc roots and nothing an
+ * earlier layer has there: a whole root (`/<root>/*`) when no earlier layer has anything under
+ * it, else per path the highest directory under the root that no earlier layer has anything in.
+ * A directory is taken whole only when every file this layer stores in it is claimed.
+ * @returns {{ paths: string[]|null, why: string|null, replaced: number }}
+ *   `replaced`: claimed files that replace a file of an earlier layer (removed from view with them)
+ */
+function docRemoval(env, layer, found, roots) {
+  const claimed = new Set(found.flatMap((j) => env.paths(j)));
+  const within = (p) => roots.some((r) => p.startsWith(`${r}/`));
+  const ancestors = (p, into) => {
+    for (let at = p.indexOf('/'); at >= 0; at = p.indexOf('/', at + 1)) into.add(p.slice(0, at));
+    into.add(p);
+  };
+  // Every path an earlier layer has under the roots, with its directories.
+  const earlier = new Set();
+  const L = env.index.layers[layer];
+  for (let i = 0; i < L.fileStart; i++) {
+    const e = env.index.files[i];
+    if (e.type !== 'whiteout' && e.type !== 'opaque' && within(e.path)) ancestors(e.path, earlier);
+  }
+  // Directories holding a file of this layer that is not claimed: never removed whole.
+  const blocked = new Set();
+  for (let i = L.fileStart; i < L.fileEnd; i++) {
+    const e = env.index.files[i];
+    if (e.type === 'file' && e.size > 0 && within(e.path) && !claimed.has(e.path)) ancestors(e.path, blocked);
+  }
+  const whole = roots.filter((r) => !earlier.has(r) && !blocked.has(r)).sort();
+  const picked = new Set();
+  let replaced = 0;
+  for (const p of [...claimed].sort()) {
+    const root = roots.find((r) => p.startsWith(`${r}/`));
+    if (whole.includes(root)) continue;
+    const names = p.split('/');
+    const depth = root.split('/').length;
+    let take = p;
+    for (let k = depth + 1; k < names.length; k++) {
+      const dir = names.slice(0, k).join('/');
+      if (!earlier.has(dir) && !blocked.has(dir)) {
+        take = dir;
+        break;
+      }
+    }
+    if (take === p && earlier.has(p)) replaced++;
+    picked.add(take);
+  }
+  // Nothing inside an operand that is already removed.
+  const takes = [...picked].sort();
+  const paths = [...whole.map((r) => `${quote(`/${r}`)}/*`),
+    ...takes.filter((p) => !takes.some((q) => q !== p && p.startsWith(`${q}/`))).map((p) => quote(`/${p}`))];
+  if (paths.length > DOC_OPERANDS) {
+    return { paths: null, why: `the files are spread over ${paths.length} places that an earlier layer also writes in`, replaced };
+  }
+  return { paths, why: null, replaced };
+}
+
 function removeDocs(env) {
   const out = [];
   for (const [layer, ins] of runTargets(env)) {
@@ -958,6 +1099,7 @@ function removeDocs(env) {
       else unknown = true;
     }
     const by = (c) => sum(found.filter((j) => j.category === c).map((j) => j.bytes));
+    const removal = unknown || roots.size === 0 ? null : docRemoval(env, layer, found, [...roots]);
     out.push({
       rule: 'remove-docs',
       tier: 2,
@@ -968,15 +1110,16 @@ function removeDocs(env) {
       predict: exact,
       cache: 'none',
       cacheReason: null,
-      breakage: '/usr/share/doc/*/copyright holds the licence texts some organisations must ship with the image; translated program messages disappear.',
+      breakage: '/usr/share/doc/*/copyright holds the licence texts some organisations must ship with the image; translated program messages disappear.'
+        + (removal?.replaced ? ` ${removal.replaced === 1 ? 'One of the files replaces' : `${removal.replaced} of the files replace`} a file an earlier layer has: that file goes as well.` : ''),
       evidence: [
         `This layer stores ${[['docs', 'documentation'], ['man', 'man pages'], ['locale', 'translations']].filter(([c]) => by(c) > 0)
           .map(([c, label]) => `${fmt(by(c))} of ${label}`).join(', ')}.`,
+        'Only what this RUN added is removed: the documentation an earlier layer (the base image) has stays.',
         'A dpkg path-exclude rule in /etc/dpkg/dpkg.cfg.d keeps later installs from writing them at all.',
       ],
-      ops: unknown || roots.size === 0 ? null
-        : [{ op: 'append', ins: ins.index, command: `rm -rf ${[...roots].sort().map((r) => `/${r}/*`).join(' ')}` }],
-      why: 'the files are spread over directories that are not removed as a whole',
+      ops: removal?.paths ? [{ op: 'append', ins: ins.index, command: `rm -rf ${removal.paths.join(' ')}` }] : null,
+      why: removal?.why ?? 'the files are spread over directories that are not removed as a whole',
     });
   }
   return out;
@@ -1032,6 +1175,22 @@ const DEV_SUBS = [
   [/((?:^|[\s;&|(])pnpm[ \t]+(?:install|i))(?=[ \t\\]|$)/g, '$1 --prod'],
 ];
 
+// Dockerfile text that brings in a Yarn other than the classic 1.x the Node images ship.
+const YARN_BERRY_TEXT = /\byarn[ \t]+set[ \t]+version\b|\bcorepack\b|\byarn@(?:berry|stable|canary|[2-9]|\d{2,})|\byarnPath\b/;
+
+/** What shows the image installs with Yarn 2 or later (Berry), or null. */
+function yarnBerry(env) {
+  for (const p of env.fs.visible.keys()) {
+    if (p.includes('node_modules/')) continue; // a package's own files say nothing of the project's Yarn
+    const name = p.slice(p.lastIndexOf('/') + 1);
+    if (name === '.yarnrc.yml') return `/${p}`;
+    if (name === '.pnp.cjs' || name === '.pnp.loader.mjs') return `/${p}`;
+    if (p.includes('.yarn/releases/')) return `/${p}`;
+  }
+  const line = env.lineage.find((ins) => YARN_BERRY_TEXT.test(ins.raw));
+  return line ? `line ${line.lineStart}` : null;
+}
+
 function removeDevDeps(env) {
   const npmInstalls = (ins) => env.commands(ins).map((an) => installCommand(an)).filter((ic) => ic !== null && ic.manager === 'npm');
   // The RUN that installed what a layer shows: the layer's own RUN, or, for a
@@ -1061,6 +1220,7 @@ function removeDevDeps(env) {
     const builds = env.lineage.some((other) => other.keyword === 'RUN' && env.pos.get(other.index) >= env.pos.get(ins.index)
       && env.commands(other).some((an) => (['npm', 'yarn', 'pnpm'].includes(an.programName) && an.args.some((w) => w.text === 'build'))
         || ['tsc', 'webpack', 'vite', 'rollup', 'esbuild', 'next', 'ng'].includes(an.programName)));
+    const berry = program === 'yarn' ? yarnBerry(env) : null;
     const layers = [...new Set(found.flatMap((j) => j.layers))];
     const elsewhere = layers.some((l) => env.targetByLayer.get(l) !== ins);
     // npm lists every installed package in node_modules/.package-lock.json; without the
@@ -1095,8 +1255,10 @@ function removeDevDeps(env) {
         ...(elsewhere ? ['A later chown stores these files a second time. That second copy is counted under the chown finding, not here: '
           + 'with both changes the savings add up, and this change alone saves about twice this figure.'] : []),
       ],
-      ops: builds || installs.length !== 1 ? null : [{ op: 'sub', ins: ins.index, pattern: sub[0], with: sub[1] }],
-      why: builds ? 'a later build step needs the development tools' : 'the install command could not be edited mechanically',
+      ops: builds || berry !== null || installs.length !== 1 ? null : [{ op: 'sub', ins: ins.index, pattern: sub[0], with: sub[1] }],
+      why: builds ? 'a later build step needs the development tools'
+        : berry !== null ? `this is Yarn 2 or later (${berry}), whose install has no --production: \`yarn workspaces focus --all --production\` installs without them`
+          : 'the install command could not be edited mechanically',
     });
   }
   return out;
@@ -1639,7 +1801,13 @@ function reorderInstructions(env) {
         if (L) for (let i = L.fileStart; i < L.fileEnd; i++) present.add(env.index.files[i].path.split('/').pop());
         const files = manifest.files.filter((f) => present.has(f.split('/').pop()));
         let ops = null;
-        if (files.length > 0 && files.includes(manifest.files[0]) && (!manifest.all || files.length === manifest.files.length)) {
+        let why = null;
+        // The full COPY moves below everything up to the install: an instruction in between that
+        // is not a RUN (WORKDIR, ENV, ARG, USER, …) would then apply to it, and the context could
+        // land in another directory or under another name.
+        const other = stage.slice(x + 1, y).find((ins) => ins.keyword !== 'RUN');
+        if (other) why = `a ${other.keyword} instruction sits between them (${lines(other)}): the moved COPY would come after it`;
+        else if (files.length > 0 && files.includes(manifest.files[0]) && (!manifest.all || files.length === manifest.files.length)) {
           const dest = words[words.length - 1];
           const flags = Object.entries(X.flags ?? {}).map(([k, v]) => (v === true ? `--${k}` : `--${k}=${v}`));
           const text = env.model.text.split('\n');
@@ -1660,7 +1828,7 @@ function reorderInstructions(env) {
           breakage: 'Install scripts that read other files (postinstall hooks, local path dependencies, workspaces) fail before the full COPY.',
           evidence: [`Line ${X.lineStart} copies the whole build context before the dependency install, so every source edit re-runs the install.`],
           ops,
-          why: null,
+          why,
         });
         break;
       }
@@ -1764,11 +1932,16 @@ export function runRules(ctx, options = {}) {
       if (d === winner) continue;
       d.claims = d.claims.filter((c) => `${c.source}/${c.id}` !== key);
       d.lostTo = winner;
+      (d.winners ??= new Set()).add(winner);
     }
   }
   for (const d of drafts) {
     if (!d.lostTo) continue;
     d.prediction = d.claims.length > 0 ? d.predict(d.claims, find) : null;
+    // Every byte it would remove is counted under rewrites that --fix applies at its level or a
+    // safer one: its own rewrite would only add a second change for the same bytes, so it is not
+    // offered. (A winner without a rewrite leaves it the only one that removes them.)
+    d.spent = d.claims.length === 0 && d.ops !== null && [...d.winners].every((w) => w.ops !== null && w.tier <= d.tier);
   }
 
   drafts.sort((a, b) => a.tier - b.tier
@@ -1781,14 +1954,14 @@ export function runRules(ctx, options = {}) {
 
   const ops = new Map();
   const recommendations = drafts.map((d) => {
-    if (d.ops) ops.set(d.id, d.ops);
+    if (d.ops && !d.spent) ops.set(d.id, d.ops);
     const rewrite = d.rewrites?.find((r) => r.file === 'Dockerfile') ?? d.rewrites?.[0] ?? null;
     return {
       id: d.id,
       rule: d.rule,
       tier: d.tier,
       level: LEVELS[d.tier],
-      autoFix: d.tier === 1 && d.rewrites !== null,
+      autoFix: d.tier === 1 && d.rewrites !== null && !d.spent,
       title: d.title,
       instructions: d.instructions,
       layers: d.layers,
@@ -1801,7 +1974,7 @@ export function runRules(ctx, options = {}) {
       breakage: d.breakage,
       rewrite,
       rewrites: d.rewrites ?? [],
-      evidence: d.evidence,
+      evidence: d.spent ? [...d.evidence, `--fix does not apply this rewrite: ${[...d.winners].map((w) => w.id).join(', ')} removes the same bytes.`] : d.evidence,
     };
   });
   return { recommendations, ops, edited: [...env.stale].sort((a, b) => a - b) };

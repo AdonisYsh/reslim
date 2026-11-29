@@ -682,6 +682,7 @@ test('cli: the analysis process stops when its supervisor is gone', async (t) =>
 test('action: publishes its own run only, fails on a missing baseline, and keeps the exit codes apart', async (t) => {
   if (!isNode) t.skip('Node only');
   const { mkdir, readFile, writeFile } = await import('node:fs/promises');
+  const { join } = await import('node:path');
   const { existsSync } = await import('node:fs');
   const box = await sandbox();
   try {
@@ -692,7 +693,7 @@ test('action: publishes its own run only, fails on a missing baseline, and keeps
     let n = 0;
     const action = async (inputs) => {
       const id = ++n;
-      const env = { RUNNER_TEMP: box.dir, GITHUB_OUTPUT: box.path(`output-${id}`), GITHUB_STEP_SUMMARY: box.path(`summary-${id}`), GITHUB_EVENT_NAME: 'push' };
+      const env = { RUNNER_TEMP: box.dir, GITHUB_WORKSPACE: box.dir, GITHUB_OUTPUT: box.path(`output-${id}`), GITHUB_STEP_SUMMARY: box.path(`summary-${id}`), GITHUB_EVENT_NAME: 'push' };
       for (const [k, v] of Object.entries(inputs)) env[`INPUT_${k.toUpperCase()}`] = v;
       await writeFile(env.GITHUB_OUTPUT, '');
       await writeFile(env.GITHUB_STEP_SUMMARY, '');
@@ -741,6 +742,39 @@ test('action: publishes its own run only, fails on a missing baseline, and keeps
 
     assert.equal((await action({ image, dockerfile: box.path('NoSuchDockerfile') })).code, 2);
     assert.equal((await action({})).code, 2);
+
+    // The default report directory is under RUNNER_TEMP, outside the workspace by design: it is accepted.
+    await mkdir(box.path('ws'));
+    const dflt = await action({ image });
+    assert.equal(dflt.code, 0, dflt.err);
+    assert.equal(dflt.outputs.json, join(box.dir, 'reslim', 'report.json'));
+    assert.equal(existsSync(join(box.dir, 'reslim', 'report.json')), true);
+    // A report-dir outside both the workspace and the runner's temp directory is not.
+    const wsOnly = { GITHUB_WORKSPACE: box.path('ws') };
+    await mkdir(box.path('runner-temp'));
+    const out = await spawnNode('action/main.mjs', [], {
+      env: { ...wsOnly, RUNNER_TEMP: box.path('runner-temp'), INPUT_IMAGE: image, 'INPUT_REPORT-DIR': box.path('elsewhere2') },
+    });
+    assert.equal(out.code, 2, out.err);
+    assert.match(out.out, /^::error title=reslim::report-dir .*elsewhere2: is outside the workspace and the runner's temp directory/m);
+    // One the workflow names under the runner's temp directory (${{ runner.temp }}/…) is accepted.
+    const underTemp = await spawnNode('action/main.mjs', [], {
+      env: { ...wsOnly, RUNNER_TEMP: box.path('runner-temp'), INPUT_IMAGE: image, 'INPUT_REPORT-DIR': join(box.path('runner-temp'), 'reports') },
+    });
+    assert.equal(underTemp.code, 0, underTemp.err);
+    assert.equal(existsSync(box.path('elsewhere2')), false, 'nothing was created there');
+    // ...and one inside it is.
+    const inside = await spawnNode('action/main.mjs', [], {
+      env: { ...wsOnly, RUNNER_TEMP: box.dir, INPUT_IMAGE: image, 'INPUT_REPORT-DIR': join(box.dir, 'ws', 'reports') },
+    });
+    assert.equal(inside.code, 0, inside.err);
+    assert.equal(existsSync(join(box.dir, 'ws', 'reports', 'report.json')), true);
+
+    // The image goes after `--`, so one that begins with a dash is an image, not an option.
+    const dashed = await action({ image: '-x.tar' });
+    assert.equal(dashed.code, 2);
+    assert.match(dashed.err, /image -x\.tar: no such file/);
+    assert.ok(!/unknown option/.test(dashed.err));
   } finally {
     await box.remove();
   }

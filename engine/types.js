@@ -206,7 +206,8 @@
 // Whiteout mapping (tar name → entry):
 //   dir/.wh.name        → { type:'whiteout', path:'dir/name' }
 //   dir/.wh..wh..opq    → { type:'opaque',   path:'dir' }
-//   dir/.wh..wh.plnk.*  → dropped, warning AUFS_PLINK_IGNORED
+//   .wh..wh.aufs, .wh..wh.plnk, .wh..wh.orph at the layer root → dropped, warning AUFS_PLINK_IGNORED;
+//   entries under them are ordinary files (containerd reads base names only)
 // Root entry ('' after normalization) → dropped. Hardlink target in the same layer only.
 
 /**

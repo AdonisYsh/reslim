@@ -69,11 +69,20 @@ const SHORT = new Map([['f', 'dockerfile'], ['v', 'verbose'], ['h', 'help']]);
 
 export function parseArgs(argv) {
   const o = { image: null };
+  const given = new Set();
+  let optionsEnded = false;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     let name = null;
     let value = null;
-    if (a.startsWith('--')) {
+    // A bare `--` ends the options: what follows is the image, even when it begins with a dash.
+    if (!optionsEnded && a === '--') {
+      optionsEnded = true;
+      continue;
+    }
+    if (optionsEnded) {
+      // positional: name stays null
+    } else if (a.startsWith('--')) {
       const eq = a.indexOf('=');
       name = eq < 0 ? a.slice(2) : a.slice(2, eq);
       if (eq >= 0) value = a.slice(eq + 1);
@@ -88,6 +97,9 @@ export function parseArgs(argv) {
       if (value !== null) throw new UsageError(`--${name} takes no value`);
       o[name] = true;
     } else if (VALUE_FLAGS.has(name)) {
+      // A value given twice would silently keep the last one, and a gate given earlier would be dropped unnoticed.
+      if (given.has(name)) throw new UsageError(`--${name} is given more than once; give it once${name === 'ignore' ? ' with a comma-separated list' : ''}`);
+      given.add(name);
       if (value === null) {
         if (i + 1 >= argv.length) throw new UsageError(`--${name} needs a value`);
         value = argv[++i];

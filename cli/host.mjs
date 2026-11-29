@@ -301,14 +301,16 @@ const atMarker = (names) => {
 };
 
 /**
- * One `rm -rf` operand a rule writes: a glob of CLEANUP_GLOB_DIRS, a cache, version-control
- * metadata, or a package manager's log.
+ * One `rm -rf` operand a rule writes: a glob of CLEANUP_GLOB_DIRS, a path below a DOC_ROOTS
+ * directory (what one RUN added there), a cache, version-control metadata, or a package manager's log.
  */
 function removableDir(p) {
   if (p.star) return CLEANUP_GLOB_DIRS.includes(p.names.slice(0, -1).join('/'));
   if (neverJunkUnder(p.names)) return false;
+  const path = p.names.join('/');
+  if (DOC_ROOTS.some((r) => path.startsWith(`${r}/`))) return true;
   const last = p.names[p.names.length - 1];
-  return atMarker(p.names) || tmpCacheRemoved(p.names.join('/')) || VCS_DIRS.some((k) => last.endsWith(k)) || isPackageLog(p.names);
+  return atMarker(p.names) || tmpCacheRemoved(path) || VCS_DIRS.some((k) => last.endsWith(k)) || isPackageLog(p.names);
 }
 
 /** One `strip` operand: a file, so no glob, no system directory, nothing junk.js never looks at. */
@@ -335,15 +337,18 @@ function aptInstalled(o) {
   return out;
 }
 
+// The documentation directories removeDocs cleans (engine/rules.js DOC_ROOTS): emptied with a
+// glob, or with the paths below one of them that a RUN added. A change there must be made here as well.
+export const DOC_ROOTS = Object.freeze(['usr/local/share/locale', 'usr/local/share/doc', 'usr/local/share/info', 'usr/local/share/man',
+  'usr/share/doc-base', 'usr/share/gtk-doc', 'usr/share/lintian', 'usr/share/locale', 'usr/share/help', 'usr/share/info',
+  'usr/share/i18n', 'usr/share/doc', 'usr/share/man', 'usr/local/man']);
 // The directories whose content a cleanup removes with a glob, `rm -rf <dir>/*` (engine/rules.js:
 // cleanApt, cleanApk, cleanRpm with the rpm-cache paths of engine/junk.js, and DOC_ROOTS for
 // removeDocs). Any other unquoted `*` is refused. A new one there must be added here as well.
 export const CLEANUP_GLOB_DIRS = Object.freeze([
   'var/lib/apt/lists', 'etc/apk/cache', 'var/cache/apk',
   'var/cache/dnf', 'var/cache/yum', 'var/cache/libdnf5', 'var/cache/zypp', 'var/cache/PackageKit',
-  'usr/local/share/locale', 'usr/local/share/doc', 'usr/local/share/info', 'usr/local/share/man',
-  'usr/share/doc-base', 'usr/share/gtk-doc', 'usr/share/lintian', 'usr/share/locale', 'usr/share/help', 'usr/share/info',
-  'usr/share/i18n', 'usr/share/doc', 'usr/share/man', 'usr/local/man',
+  ...DOC_ROOTS,
 ]);
 
 /**

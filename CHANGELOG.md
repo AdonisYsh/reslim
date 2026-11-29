@@ -53,8 +53,9 @@ covered and may change in any release.
   deprecated.
 - SARIF output carries one `error` result per failed check (`check/<name>`),
   so code scanning shows why a job failed.
-- Releases run the whole of CI first, create a GitHub Release from this
-  file, and move the image's `latest` tag only for the highest version.
+- Releases run the tests, type check and scanners of `ci.yml` first, create a
+  GitHub Release from this file, and move the image's `latest` tag only for
+  the highest version. The image corpus is run by hand before tagging.
 - CONTRIBUTING.md, a pull request template and a bug report form.
 - An `engine` input for the Action.
 - `BASE_PULL_REFUSED` and `BASE_PULL_FAILED` warnings when `--pull-base`
@@ -62,103 +63,43 @@ covered and may change in any release.
 
 ### Security
 
-- Under `unshare` the analysis now gets a file system of its own too (a
-  minimal root, no host socket reachable) and runs without capabilities;
-  under both wrappers the run directory is read only apart from the work
-  directory, and only the files Node maps are shown, not their directories.
-- A `--fix` or `.dockerignore` change is written only when it is exactly a
-  shape reslim's rules make (cleanups of the paths they name, the packages
-  the same RUN installed, the ignore lines they add), in printable ASCII,
-  once per output; the job summary has a total cap.
-- The analysis process is locked down before it reads any input: only the
-  built-in modules it needs can load, and sockets, `fetch`, process signals
-  and native bindings are gone. On Linux it also runs in its own namespaces
-  when the system allows it: bubblewrap (own network, processes and file
-  system, so no host socket such as Docker's is reachable), else `unshare`
-  (network and processes). The report says what applied in `meta.isolation`.
-- The supervisor ignores SIGUSR1, so the analysis cannot open the
-  supervisor's debugger and run code outside the sandbox.
-- `node:sqlite`, V8 flags changed at run time and diagnostic files no longer
-  get past the permission model; the analysis's own output cannot issue
-  workflow commands; a disk guard stops an analysis that fills the disk.
+- The analysis runs in a separate process under Node's permission model,
+  on private copies of the tool and its inputs in a temporary directory with a
+  random name and no links; only the supervisor calls the container engine.
+- Before it reads any input the analysis process is locked down: only the
+  built-in modules it needs can load, and sockets, `fetch`, process signals,
+  native bindings, `node:sqlite`, run-time V8 flags and diagnostic files are
+  unavailable.
+- On Linux the analysis also runs in its own namespaces when the system
+  allows it: bubblewrap (own network, processes and file system), else
+  `unshare` (own network, processes and a minimal root). The report says what
+  applied in `meta.isolation`.
+- Node 22.22, 24.13, 25.3 or newer is required (CVE-2025-55130). Before each
+  run reslim tries to make a link past its grants under the permission model
+  and refuses to run (exit 2) on a Node that lets it.
+- The supervisor reads the analysis process's channel with limits on message
+  size, nesting and count, one request at a time (Linux and macOS), and
+  ignores SIGUSR1 so the debugger cannot be opened.
 - The supervisor inspects only the base images the Dockerfile or `--base`
-  names, and passes on only the fields the analysis reads.
-- A `--fix` may add cache mounts and cleanups only of the kinds reslim's
-  rules make.
-- `--pull-base` also refuses wildcard-DNS names (`*.nip.io`, `*.sslip.io`,
-  and others) and names with an IP address in them.
-- Node 22.22, 24.13, 25.3 or newer is required (CVE-2025-55130): older
-  permission models let the analysis create links past its grants. Before each
-  run reslim also tries to make one under the permission model, and refuses to
-  run (exit 2) on a Node that lets it.
-- The analysis process no longer reads the input files or the tool's code
-  where they are. Node's permission model checks a path as it is written
-  while the system follows the links on the way, so a link in the working
-  directory, or a granted path rebuilt with a link in it, let a compromised
-  analysis read and write anything the runner could. The supervisor now
-  copies what the analysis reads into a temporary directory with a random
-  name and no links, and grants only that.
-- The supervisor reads the analysis process's channel itself, with a size
-  limit per message, a limit on nesting and on the number of messages, and
-  one request at a time (Linux and macOS).
-- The supervisor writes a `--fix` only when it is a change reslim's own
-  rules make (cleanups, flags, merges, cache mounts), and caps the size of
-  every file it writes for the analysis.
-- The Action strips its token and every `INPUT_*` variable before starting
-  the command; container engines get an allowlisted environment only.
-- `--pull-base` does not pull from an IP address, localhost, a name without
-  a dot or a `.local`/`.internal` name taken from a Dockerfile's FROM line;
-  name such a base with `--base`.
-- Regular expressions that took quadratic or exponential time on hostile
-  input (globs, Dockerfile directives and variables, secret scrubbing,
-  workflow-command guarding, dpkg relations) are now linear.
+  names, passes on only the fields the analysis reads, caps the size of every
+  file it writes for the analysis, and stops an analysis that fills the disk.
+- A `--fix` or `.dockerignore` change is written only when it is exactly a
+  shape reslim's rules make, in printable ASCII, once per output; the job
+  summary has a total cap.
+- `--pull-base` does not pull from an IP address, localhost, a name without a
+  dot, a `.local` or `.internal` name, or a wildcard-DNS name (`*.nip.io`,
+  `*.sslip.io`, and others); name such a base with `--base`.
+- The Action strips its token and every `INPUT_*` variable before starting the
+  command; container engines get an allowlisted environment only; the
+  analysis's output cannot issue workflow commands.
+- Pattern matching on hostile input (globs, Dockerfile directives, secret
+  scrubbing, workflow-command guarding, dpkg relations) runs in linear time.
 - The Action's pull request comment is replaced only when it is its own (by
-  author and a per-step key). This repository's own CI posts it from a
-  separate workflow that runs no pull request code, and not for forks.
-
-### Fixed
-
-- A layer's `entryCount` counts every tar entry; it was one short (the root
-  directory was left out).
-- `--fix-output` always writes its file, a copy of the Dockerfile when no
-  fix applies.
-- Package-manager logs (apt, dpkg, apk, dnf/yum) written by a RUN are
-  removed together with that RUN's index cleanup, and offered for review
-  when they are all that is left.
-- The `__pycache__` cleanup no longer reaches bytecode the base image ships.
-- A `done` message sent just before the analysis process exits is no
-  longer lost.
-- `--max-savings` fails, instead of passing, when the Dockerfile does not
-  match the image (or none was given, or it was edited after the build) and
-  the image hides bytes a rule could act on; the headline says the saving
-  could not be checked.
-- An output path in a directory that does not exist or cannot be written is
-  an input error (exit 2) before the analysis runs, not exit 3 after it.
-- A failed check now exits 1 even when the reader closes the pipe early
-  (`| head`); it used to exit 0. A closed stderr, on either process, no
-  longer changes the exit code either.
-- Exit 1 now always means a check failed: code that does not load, a crash
-  of either process, or an analysis process that ends without reporting its
-  result all exit 3.
-- The analysis process stops when its supervisor is killed instead of
-  running on.
-- The Action ran nothing and passed when its path went through a symbolic
-  link; its `exit-code` output now matches the step's result.
-- A Dockerfile with a few hundred thousand continuation lines no longer
-  overflows the stack.
-- A baseline written by a different report version is refused instead of
-  compared.
-- `--json -` (and the other output options) is refused instead of writing a
-  file named `-`; text output shows the rule name `--ignore` takes; `--help`
-  lists nerdctl, the `./name` rule and exit codes 130 and 143.
-- An unusable TMPDIR is one line of error and exit 3, not a stack trace.
-- A truncated zstd layer is rejected like a truncated gzip one, and a zstd
-  layer of several frames is read whole (Node 22 and early Node 24 stopped
-  after the first frame).
-- Reading a `docker save` archive's headers no longer reads about 128 times
-  the archive's size.
-- `--fix` writes nothing when the `.dockerignore` it extends cannot be read.
-- The job summary stays under GitHub's size limit.
-- A multi-member gzip apt log is handled the same on Node 22 and 24.
-- Apt-log warnings carried no code.
-- On Windows, the Dockerfile path in SARIF and annotations uses `/`.
+  author and a per-step key).
+- Every byte of every regular file in a layer counts toward the size checks,
+  whatever its name; which files are visible follows containerd.
+- Checks fail closed: a file that is not a Dockerfile is an input error, a
+  Dockerfile that matches none of the image cannot pass `--max-savings`, and
+  a flag given twice is an error instead of silently replacing the first.
+- `--` ends the options, and the Action passes the image after it; the
+  Action's reports go only to the workspace or the runner's temp directory.

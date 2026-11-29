@@ -342,6 +342,45 @@ test('options: an output option given - is a usage error, not a file named -', a
   }
 });
 
+test('options: -- ends the options; a value flag given twice is a usage error', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { parseArgs, readOptions, UsageError } = await import('../cli/options.mjs');
+  assert.equal(readOptions(['--', 'img.tar']).image, 'img.tar');
+  assert.equal(readOptions(['--max-size', '1GB', '--', '-img.tar']).image, '-img.tar');
+  assert.equal(parseArgs(['--', '--json']).image, '--json');
+  assert.equal(parseArgs(['--', '-']).image, '-');
+  assert.throws(() => readOptions(['--']), (e) => e instanceof UsageError && /no image/.test(e.message));
+  assert.throws(() => readOptions(['--', 'a', 'b']), (e) => e instanceof UsageError && /two images/.test(e.message));
+  // Flags after `--` are not read as flags, so a second `--` is the image's too.
+  assert.throws(() => readOptions(['--', 'a', '--']), (e) => e instanceof UsageError && /two images/.test(e.message));
+
+  for (const twice of [['--max-size=1MB', '--max-size=1GB'], ['--max-size', '1MB', '--max-size', '1GB'], ['-f', 'a', '--dockerfile', 'b'],
+    ['--ignore', 'clean-apt-same-run', '--ignore', 'clean-apt-same-run'], ['--timeout', '1', '--timeout=2']]) {
+    assert.throws(() => readOptions(['img.tar', ...twice]), (e) => e instanceof UsageError && /more than once/.test(e.message), twice.join(' '));
+  }
+  assert.throws(() => readOptions(['img.tar', '--max-size=1MB', '--max-size=1GB']), { message: /^--max-size is given more than once/ });
+  // --ignore takes one comma-separated list; booleans may repeat.
+  assert.deepEqual(readOptions(['img.tar', '--ignore', 'clean-apt-same-run, clean-apt-same-run']).ignore, ['clean-apt-same-run', 'clean-apt-same-run']);
+  assert.equal(readOptions(['img.tar', '--verbose', '-v', '--no-color', '--no-color']).verbose, true);
+});
+
+test('cli: -- ends the options, and a gate given twice exits 2', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { spawnSync } = await import('node:child_process');
+  const { fileURLToPath } = await import('node:url');
+  const bin = fileURLToPath(new URL('../bin/reslim.mjs', import.meta.url));
+  const tar = fileURLToPath(new URL('../fixtures/real/run.tar', import.meta.url));
+  const run = (...args) => spawnSync(process.execPath, [bin, ...args], { encoding: 'utf8', env: { PATH: process.env.PATH ?? '' } });
+  const twice = run(tar, '--max-size=1MB', '--max-size=1GB');
+  assert.equal(twice.status, 2, twice.stderr);
+  assert.match(twice.stderr, /--max-size is given more than once/);
+  assert.equal(run('--', tar).status, 0);
+  assert.equal(run('--format', 'json', '--', tar).status, 0);
+  const dashed = run('--', '-x.tar');
+  assert.equal(dashed.status, 2);
+  assert.match(dashed.stderr, /image -x\.tar: no such file/);
+});
+
 test('options: the help names nerdctl, the interrupt exit codes and the ./name rule', async (t) => {
   if (!isNode) t.skip('Node only');
   const { USAGE } = await import('../cli/options.mjs');
@@ -390,3 +429,61 @@ test('output paths: a bad --json path is exit 2 on one line, before any analysis
     await rm(dir, { recursive: true, force: true });
   }
 }, { timeoutMs: 120_000 });
+
+test('action: the Node floor is the command\'s own, and the first error line of the command is kept', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { readFile } = await import('node:fs/promises');
+  const { nodeFloorMessage, firstErrorLine } = await import('../action/main.mjs');
+  for (const v of ['22.22.0', '22.99.1', '24.13.0', '25.3.0', '26.0.0', '30.1.2']) assert.equal(nodeFloorMessage(v), null, v);
+  for (const v of ['22.21.9', '20.18.0', '24.12.9', '25.2.0', '23.11.0']) {
+    assert.match(nodeFloorMessage(v), new RegExp(`Node is ${v.replace(/\./g, '\\.')}.*22\\.22, 24\\.13, 25\\.3`), v);
+  }
+  // The same table as bin/reslim.mjs, which cannot be imported: a change to one must be made to the other.
+  const bin = await readFile(new URL('../bin/reslim.mjs', import.meta.url), 'utf8');
+  assert.ok(bin.includes('const FIXED = new Map([[22, 22], [24, 13], [25, 3]]);'));
+  assert.ok(bin.includes('if (!(major >= 26 || minor >= (FIXED.get(major) ?? Infinity)))'));
+
+  assert.equal(firstErrorLine('\nnoise\nreslim: image x: no such file\nTry reslim --help\n'), 'reslim: image x: no such file');
+  assert.equal(firstErrorLine('warning one\nwarning two\n'), 'warning one');
+  assert.equal(firstErrorLine(''), '');
+  assert.ok(firstErrorLine(`reslim: ${'x'.repeat(5000)}`).length <= 504);
+});
+
+test('action: a missing allowed baseline is said in the job summary, and exit 2 names the command\'s error', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { mkdtemp, readFile, rm, writeFile } = await import('node:fs/promises');
+  const { spawn } = await import('node:child_process');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const main = fileURLToPath(new URL('../action/main.mjs', import.meta.url));
+  const tar = fileURLToPath(new URL('../fixtures/real/run.tar', import.meta.url));
+  const dir = await mkdtemp(join(tmpdir(), 'reslim-test-'));
+  try {
+    const run = (inputs) => new Promise((resolve) => {
+      const env = { PATH: process.env.PATH ?? '', RUNNER_TEMP: dir, GITHUB_WORKSPACE: dir, GITHUB_STEP_SUMMARY: join(dir, 'summary'), GITHUB_OUTPUT: join(dir, 'output') };
+      for (const [k, v] of Object.entries(inputs)) env[`INPUT_${k.toUpperCase()}`] = v;
+      writeFile(env.GITHUB_STEP_SUMMARY, '').then(() => {
+        const child = spawn(process.execPath, [main], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+        let out = '';
+        let err = '';
+        child.stdout.on('data', (d) => { out += d; });
+        child.stderr.on('data', (d) => { err += d; });
+        child.on('exit', async (code) => resolve({ code, out, err, summary: await readFile(env.GITHUB_STEP_SUMMARY, 'utf8') }));
+      });
+    });
+    const missing = join(dir, 'no-baseline.json');
+    const skipped = await run({ image: tar, baseline: missing, 'max-growth': '5%', 'allow-missing-baseline': 'true' });
+    assert.equal(skipped.code, 0, skipped.err);
+    assert.ok(skipped.summary.startsWith('<!-- reslim-report -->'), 'the report comes first');
+    assert.ok(skipped.summary.includes(`no baseline report found at ${missing}; the growth check was not run`), skipped.summary.slice(-300));
+
+    const bad = await run({ image: join(dir, '-nothing.tar') });
+    assert.equal(bad.code, 2);
+    assert.match(bad.err, /reslim: image .*-nothing\.tar: no such file/, 'still passed through');
+    assert.match(bad.out, /^::error title=reslim::the image could not be read or an input is wrong: reslim: image .*-nothing\.tar: no such file \(see the log above\)/m);
+    assert.equal(bad.summary, '');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}, { timeoutMs: 60_000 });

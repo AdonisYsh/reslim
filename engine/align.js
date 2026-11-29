@@ -193,8 +193,15 @@ export function align(index, model, baseRef) {
   const textPositional = pairs.filter((p) => p.confidence === 'positional'
     && matchStrategy(model.instructions[p.instruction], history[p.history].createdBy) === 'text');
 
+  // A Dockerfile that matched nothing of an image with layers of its own says nothing about it.
+  const userLayers = index.layers.length > (boundary === null ? 0 : boundary.k);
+  const matchedNothing = userLayers && pairs.every((p) => p.instruction === null);
+  if (matchedNothing && reasons.length === 0 && !unreconciled) {
+    reasons.push('No Dockerfile instruction matches the image.');
+  }
+
   let status;
-  if (unreconciled || none.length > 0 || unmatched.length > 0 || finalStage === null || found === null) status = 'mismatch';
+  if (matchedNothing || unreconciled || none.length > 0 || unmatched.length > 0 || finalStage === null || found === null) status = 'mismatch';
   else if (textPositional.length > 0) status = 'partial';
   else status = 'aligned';
 

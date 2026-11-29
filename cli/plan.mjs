@@ -112,7 +112,11 @@ const PATH_SYNTAX = /^(?:\.{0,2}[\\/]|~|[A-Za-z]:[\\/])/;
 async function namesFile(value, what, suffix, cwd) {
   const there = await isFile(resolve(cwd, value));
   if (PATH_SYNTAX.test(value) || suffix.test(value)) {
-    if (!there) throw new InputError(`${what} ${value}: no such file`);
+    if (!there) {
+      const dir = await stat(resolve(cwd, value)).then((s) => s.isDirectory(), () => false);
+      if (dir) throw new InputError(`${what} ${value}: is a directory, not ${what === 'image' ? 'a `docker save` archive' : 'a file'}`);
+      throw new InputError(`${what} ${value}: no such file`);
+    }
     return true;
   }
   if (!isImageReference(value)) return there;

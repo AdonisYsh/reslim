@@ -4,6 +4,10 @@ Measures a container image layer by layer, says which bytes do not need to be
 there, and writes the Dockerfile change that removes them. Built for CI:
 offline, no dependencies, one command or one GitHub Action step.
 
+**Status:** no release has been published yet. Until the first release (this
+note will then go), pin a commit of the default branch, and build the container
+image yourself with `docker build .`: it is not on ghcr.io yet.
+
 ```
 $ reslim fixtures/real/run.tar -f fixtures/real/run.Dockerfile
 reslim 0.1.0
@@ -105,6 +109,24 @@ release (see the repository's Releases).
 The action runs on the runner's own Node (`runs.using: node24`): it installs
 nothing and uses no other action. `action.yml` lists every input.
 
+The runner's Node must be 24.13 or newer. GitHub's node24 runtime is; a
+self-hosted runner must have it too.
+
+Pick the event with care. Use `pull_request`. The action comments on both
+`pull_request` and `pull_request_target`. On `pull_request`, a fork pull
+request gets a read-only token, so no comment is posted. That is fine.
+
+If you use `pull_request_target`, never check out or build the pull request's
+code in that job. The job holds a write token, so code from the fork would run
+with it. Grant the comment its permission, and only to the job that runs reslim:
+
+```yaml
+jobs:
+  reslim:
+    permissions:
+      pull-requests: write
+```
+
 The step writes the report to the job summary, annotates the Dockerfile
 lines, and exposes `size`, `compressed-size`, `safe-savings`, `json`,
 `markdown`, `sarif` and `exit-code` outputs. Keep the JSON of the default branch
@@ -128,11 +150,14 @@ steps:
       image: myapp:ci
       dockerfile: Dockerfile
       report-dir: reslim-reports
-  - if: always() && hashFiles('reslim-reports/report.sarif') != ''
+  - if: ${{ always() && hashFiles('reslim-reports/report.sarif') != '' && (github.event.pull_request.head.repo.full_name == github.repository || github.event_name != 'pull_request') }}
     uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
     with:
       sarif_file: ${{ steps.reslim.outputs.sarif }}
 ```
+
+The upload is skipped for fork pull requests: a fork's token cannot write
+security events, so the upload would fail.
 
 Size baseline: keep the default branch's JSON report as an artifact, and
 compare pull requests against it.
@@ -145,10 +170,12 @@ compare pull requests against it.
     image: myapp:ci
     dockerfile: Dockerfile
     report-dir: reslim-reports
-- uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+- if: ${{ always() && hashFiles('reslim-reports/report.json') != '' }}
+  uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
   with:
     name: reslim-baseline
     path: reslim-reports/report.json
+    retention-days: 90
 
 # in a pull request (the job needs `permissions: actions: read`)
 - name: Fetch the default branch's report
@@ -158,7 +185,7 @@ compare pull requests against it.
     WORKFLOW: ${{ github.workflow }}
   run: |
     run_id="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "$WORKFLOW" --branch "$BRANCH" \
-      --status success --limit 1 --json databaseId --jq '.[0].databaseId')"
+      --event push --status success --limit 1 --json databaseId --jq '.[0].databaseId')"
     if [ -n "$run_id" ]; then
       gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name reslim-baseline --dir baseline || true
     fi
@@ -172,8 +199,14 @@ compare pull requests against it.
 ```
 
 The fetch step takes the newest successful run of the same workflow on the
-default branch. Until one has uploaded a report there is nothing to compare
-against, and `allow-missing-baseline` lets the check pass.
+default branch. `--event push` limits it to runs from pushes, because only
+those are trusted as a baseline: a fork pull request whose head branch is named
+like the default branch cannot supply the artifact. The upload step runs even
+when the reslim step fails its checks, so the baseline stays current. If the
+baseline has expired (after `retention-days`) or was never uploaded, there is
+nothing to compare against: with `allow-missing-baseline: true` the check
+passes, the step shows a warning annotation, and the job summary says the
+growth check was not run.
 
 ### Any other CI
 
@@ -239,7 +272,7 @@ action input).
   another non-regular file stops the run with exit 2.
 - **Time**: the run ends after `--timeout` seconds, 900 by default (0 means
   no limit).
-- **Platforms**: tested on Linux and macOS; Windows runs in CI as experimental.
+- **Platforms**: tested on Linux and macOS; Windows is experimental: it runs in CI but is not supported.
 
 ## Security
 

@@ -1260,8 +1260,8 @@ export async function supervise(argv, { stdout = process.stdout, stderr = proces
     }
     const result = await analysis.ended;
     if (timedOut) {
-      stderr.write(`\nreslim: stopped after ${seconds} s without a result (--timeout). `
-        + 'The image or the Dockerfile may be built to stall the analysis; nothing was checked.\n');
+      stderr.write(`\nreslim: stopped after ${seconds} s without a result (--timeout); raise --timeout for a large image, or 0 for no limit. `
+        + 'Nothing was checked. (A hostile image or Dockerfile built to stall the analysis would also end here.)\n');
       return 3;
     }
     if (filled !== null) {

@@ -540,7 +540,7 @@ test('host: a cache mount is accepted only at a cache the rules mount', async (t
 
 test('host: a cleanup removes no root, and globs only the directories the rules empty', async (t) => {
   if (!isNode) t.skip('Node only');
-  const { fixRefusal, CLEANUP_GLOB_DIRS } = await host();
+  const { fixRefusal, CLEANUP_GLOB_DIRS, DOC_ROOTS } = await host();
   // Every directory a rule empties with a glob: apt's lists, apk's caches, the rpm caches of engine/junk.js, DOC_ROOTS.
   const rules = await readText('engine/rules.js');
   const junk = await readText('engine/junk.js');
@@ -550,6 +550,7 @@ test('host: a cleanup removes no root, and globs only the directories the rules 
   assert.ok(rules.includes("'rm -rf /var/lib/apt/lists/*'") && rules.includes("'/etc/apk/cache' : '/var/cache/apk'"));
   const globbed = ['var/lib/apt/lists', 'etc/apk/cache', 'var/cache/apk', ...rpm, ...docRoots];
   assert.deepEqual([...CLEANUP_GLOB_DIRS].sort(), [...new Set(globbed)].sort());
+  assert.deepEqual([...DOC_ROOTS], docRoots, 'remove-docs removes paths below these: engine/rules.js DOC_ROOTS');
 
   const install = "apt-get update && apt-get install -y curl make libc6-dev:amd64 && tar xzf /opt/data.tar.gz -C /opt && tar xf /tmp/a.tgz && unzip \"/tmp/it's.tgz\" '/x/[a]?.tgz'";
   const original = `FROM debian:12\nRUN ${install}\n`;
@@ -566,6 +567,8 @@ test('host: a cleanup removes no root, and globs only the directories the rules 
     'find /usr/local -name __pycache__ -type d -prune -exec rm -rf {} +',
     // The packages the RUN's own apt-get install names, as engine/shell-words.js reduces them (no :arch).
     'apt-get purge -y --auto-remove make libc6-dev', 'apt-get purge -y --auto-remove curl',
+    // remove-docs: what one RUN added below a documentation directory.
+    'rm -rf /usr/share/locale/* /usr/share/doc/x /usr/share/man/man1/x.1.gz /usr/share/man/man8', "rm -rf '/usr/share/doc/a b'",
   ];
   for (const command of accepted) assert.equal(cleaned(command), null, command);
   const refused = [
@@ -573,7 +576,8 @@ test('host: a cleanup removes no root, and globs only the directories the rules 
     'rm -rf /usr', 'rm -rf /etc', 'rm -rf /root', 'rm -rf /var/lib/dpkg', 'rm -rf /bin', 'rm -rf /lib', 'rm -rf /home',
     'rm -rf /opq', 'rm -rf /var/lib/apt/lists', 'rm -rf /usr/share/doc', 'rm -rf /root/.cache', 'rm -rf /root/.npmrc',
     'rm -rf /var/lib/apt/lists/* /etc', 'rm -rf /etc/x/.npm', 'rm -rf /etc/.git', 'rm -rf /var/lib/dpkg/.cache/pip', 'rm -rf /lib/modules/.git',
-    'rm -rf /tmp/app', 'rm -rf /var/tmp/pip-1', 'rm -rf /tmp/pip-1/x', 'rm -rf /opt/.github', 'rm -rf /srv/.git/objects',
+    'rm -rf /tmp/app', 'rm -rf /var/tmp/pip-1', 'rm -rf /usr/share/docs/x', 'rm -rf /usr/share/doc/../../etc', 'rm -rf /usr/share/doc/./x',
+    'rm -rf /usr/share/man/x/*', 'rm -rf /usr/sharedoc/x', 'rm -rf /usr/share/doc/x/', 'rm -rf /usr/share/doc //', 'rm -rf /tmp/pip-1/x', 'rm -rf /opt/.github', 'rm -rf /srv/.git/objects',
     // rm -f only of an archive an unpacker of this RUN names.
     'rm -f /usr/bin/sudo', 'rm -f /opt/other.tar.gz', 'rm -f /opt/data.tar', 'rm -f /etc/passwd', 'rm -f /root/.cache/pip',
     'rm -rf /opt/data.tar.gz', 'rm -f /var/lib/apt/lists/*', 'rm -fr /root/.npm', 'rm -r /root/.npm',
@@ -633,7 +637,7 @@ test('host: the cleanup operands are those of engine/rules.js and engine/junk.js
   // Every cleanup command the rules write, up to its operands: a new one must be checked in cli/host.mjs as well.
   const written = [...new Set([...rules.matchAll(/[`'](rm -r?f [^\n(`']*|strip [^\n(`']*|find [^\n(`']*|apt-get (?:purge|clean)[^\n(`']*)/g)].map((m) => m[1]))];
   assert.deepEqual(written.sort(), ['apt-get clean', 'apt-get purge -y --auto-remove ${dpkg.join', 'find ${quote', 'rm -f ${named.sort',
-    'rm -rf ${[...roots].sort', 'rm -rf ${dirs.map', 'rm -rf ${paths.map', 'rm -rf ${roots.map', 'rm -rf /var/lib/apt/lists/*', 'strip ${paths.map'].sort());
+    'rm -rf ${removal.paths.join', 'rm -rf ${dirs.map', 'rm -rf ${paths.map', 'rm -rf ${roots.map', 'rm -rf /var/lib/apt/lists/*', 'strip ${paths.map'].sort());
 });
 
 test('host: a .dockerignore gains only the patterns a fix adds', async (t) => {

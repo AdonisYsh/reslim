@@ -425,7 +425,9 @@ export async function saveImage(engine, ref, tarPath) {
     }
   }
   if (saved.code !== 0) {
-    throw new InputError(`${engine} save ${ref} failed: ${saved.stderr.trim().split('\n').pop() || `exit ${saved.code}`}`);
+    const why = saved.stderr.trim().split('\n').pop() || `exit ${saved.code}`;
+    const next = /no such image/i.test(why) ? '; build or pull it first, or pass a `docker save` archive' : '';
+    throw new InputError(`${engine} save ${ref} failed: ${why}${next}`);
   }
 }
 

@@ -629,3 +629,17 @@ test('align: BuildKit leaves ONBUILD out of the history; the legacy builder reco
   assert.equal(b.status, 'aligned');
   assert.deepEqual(view(b, model).slice(2), [['positional', 2], ['normalized', 3], ['positional', 4]]);
 });
+
+test('align: a Dockerfile that matches none of the image\'s instructions is a mismatch, never aligned', () => {
+  const index = makeIndex([...DEBIAN_BASE, '/bin/sh -c echo user-one', '/bin/sh -c echo user-two']);
+  // The base is known (one layer) and the image has two layers of its own.
+  const none = parseDockerfile('FROM debian\n');
+  const a = align(index, none, baseRefOf(index, 1));
+  assert.equal(a.status, 'mismatch');
+  assert.ok(codes(a).includes('ALIGNMENT_MISMATCH'));
+  // No base boundary known: still nothing matched, still a mismatch.
+  assert.equal(align(index, none, null).status, 'mismatch');
+  // The whole image is the base: a bare FROM is the image, and that is aligned.
+  const bare = makeIndex([...DEBIAN_BASE]);
+  assert.equal(align(bare, parseDockerfile('FROM debian\n'), baseRefOf(bare, 1)).status, 'aligned');
+});

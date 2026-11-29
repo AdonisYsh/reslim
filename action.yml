@@ -77,7 +77,7 @@ inputs:
     required: false
     default: ${{ github.token }}
   report-dir:
-    description: Directory for report.json, report.md and report.sarif. Default is reslim under the runner's temp directory.
+    description: Directory for report.json, report.md and report.sarif, inside the workspace or the runner's temp directory. Default is reslim under the runner's temp directory.
     required: false
     default: ''
 

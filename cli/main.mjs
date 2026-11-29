@@ -152,6 +152,14 @@ export async function main(argv, io = { stdout: process.stdout, stderr: process.
   }
 }
 
+/** Whether the parsed file opens with a well-formed FROM (after ARGs only). */
+function hasFrom(model) {
+  const first = model.stages[0];
+  if (first === undefined) return false;
+  const bad = (i) => i.line < first.lineStart && i.code === 'UNKNOWN_INSTRUCTION' || i.line === first.lineStart && i.code === 'FROM_INVALID';
+  return !model.issues.some(bad);
+}
+
 /**
  * @param {Awaited<ReturnType<typeof makePlan>>} plan
  * @param {{ stdout: { write: Function, isTTY?: boolean }, stderr: { write: Function, isTTY?: boolean } }} io
@@ -166,6 +174,9 @@ export async function run(plan, io, host) {
     // Docker reads CRLF and LF alike; the engine sees LF, and --fix puts the file's own line ends back.
     const source = plan.dockerfile === null ? null : normalizeText(await readTextFile(plan.dockerfile.path, 'Dockerfile', DOCKERFILE_LIMIT, dockerfilePath));
     const dockerfile = source === null ? null : source.text;
+    // A README or a script is no Dockerfile: nothing in it can be matched to the image, so it is not a result to gate on.
+    // Docker wants FROM (or ARG) first: a line of prose that happens to start with "from" does not make one.
+    if (dockerfile !== null && !hasFrom(parseDockerfile(dockerfile))) throw new InputError(`${dockerfilePath}: not a Dockerfile (no FROM instruction)`);
     const shownDockerfile = plan.dockerfile?.shown ?? 'Dockerfile';
 
     const progress = io.stderr.isTTY && o.format === 'text';

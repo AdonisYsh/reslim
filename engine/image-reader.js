@@ -28,6 +28,11 @@
 // Entries: FileEntry.ordinal is the entry's position among the layer tar's
 // entries (PAX/GNU extension headers folded). Dropped entries (the root
 // directory, AUFS metadata) still use up a position, so ordinals can skip.
+// LayerInfo.contentBytes is the sum of h.size over every regular-file entry
+// in the layer tar, whatever its name: whiteout and AUFS rules decide what
+// is visible, never what is counted. Data held by an entry that is not a
+// FileEntry of type 'file' (a marker or dropped entry with a body) is
+// reported in the AUFS_PLINK_IGNORED / WHITEOUT_INVALID warnings' bytes.
 // An opaque marker at the image root keeps path ''.
 //
 // ElfInfo: a probe runs on every regular file whose first bytes are the ELF
@@ -40,13 +45,17 @@
 // property with HASH_FAILED / SUBTLE_CRYPTO_UNAVAILABLE entries.
 //
 // Warning codes (module 'image-reader'):
-//   HISTORY_UNRECONCILED, CAPTURE_BUDGET_EXCEEDED, AUFS_PLINK_IGNORED,
-//   SPARSE_ENTRY, LARGE_IMAGE, HASH_FAILED, SUBTLE_CRYPTO_UNAVAILABLE, and
+//   HISTORY_UNRECONCILED, CAPTURE_BUDGET_EXCEEDED, SPARSE_ENTRY, LARGE_IMAGE,
+//   HASH_FAILED, SUBTLE_CRYPTO_UNAVAILABLE, and
+//   AUFS_PLINK_IGNORED    root-level .wh..wh.aufs/.wh..wh.plnk/.wh..wh.orph entries; dropped
+//                         (details.bytes: their data, which still counts toward contentBytes)
 //   JSON_BLOB_TOO_LARGE   a manifest/index/config document exceeds jsonBlobLimit; treated as absent
 //   JSON_BLOB_INVALID     a manifest/index/config document is not valid JSON; treated as absent
 //   MANIFEST_ENTRY_INVALID  a manifest.json entry lacks Config or Layers; skipped
 //   HARDLINK_TARGET_MISSING  a hard link names a path not earlier in the same layer
-//   WHITEOUT_INVALID      an entry named exactly `.wh.`; dropped
+//   WHITEOUT_INVALID      an entry named exactly `.wh.` (dropped), or a whiteout, opaque or
+//                         root entry that carries file data; details.bytes is that data,
+//                         which counts toward contentBytes but is in no FileEntry
 //   ELF_BUDGET_EXCEEDED   elfTotalLimit reached; later ELF files are `truncated`
 // tar-reader warnings from a layer are passed on with details.layer added.
 
@@ -656,6 +665,10 @@ async function readLayer(run, plan) {
   const sparse = [];
   const missingLinks = [];
   const badWhiteouts = [];
+  const markerData = [];
+  let plinkBytes = 0;
+  let badWhiteoutBytes = 0;
+  let markerDataBytes = 0;
   let ordinal = -1;
   try {
     for await (const entry of tar) {
@@ -676,12 +689,17 @@ async function readLayer(run, plan) {
       const name = normalizePath(h.name);
       let type = entryType(h.typeflag);
       let path = name;
+      // Counted before any rule below can drop the entry or turn it into a marker,
+      // so no name keeps a regular file's bytes out of the size gate.
+      const data = type === 'file' ? h.size : 0;
+      info.contentBytes += data;
 
       const slash = name.lastIndexOf('/');
       const base = slash < 0 ? name : name.slice(slash + 1);
       if (name.includes('.wh.')) {
-        if (isAufsMeta(name, base)) {
+        if (isAufsMeta(name)) {
           plinks.push(name);
+          plinkBytes += data;
           continue;
         }
         if (base === '.wh..wh..opq') {
@@ -690,11 +708,19 @@ async function readLayer(run, plan) {
         } else if (base.startsWith('.wh.')) {
           if (base.length === 4) {
             badWhiteouts.push(name);
+            badWhiteoutBytes += data;
             continue;
           }
           type = 'whiteout';
           path = (slash < 0 ? '' : name.slice(0, slash + 1)) + base.slice(4);
         }
+      }
+      if (data > 0 && type !== 'file') {
+        markerData.push(name);
+        markerDataBytes += data;
+      } else if (data > 0 && path === '') {
+        markerData.push(h.name);
+        markerDataBytes += data;
       }
       if (path === '' && type !== 'opaque') continue;
 
@@ -725,7 +751,6 @@ async function readLayer(run, plan) {
       }
       const fileIndex = files.length;
       files.push(fe);
-      if (isFile) info.contentBytes += fe.size;
       // A sparse file's logical size is its header's to claim, far beyond the bytes
       // stored: its body is never read (no capture, no ELF probe, no hash).
       if (isFile && fe.size > 0 && h.typeflag !== 'S') await readBody(run, entry, fe, fileIndex);
@@ -750,9 +775,9 @@ async function readLayer(run, plan) {
     run.warnings.push({ ...w, details: { ...(w.details ?? {}), layer } });
   }
   if (plinks.length) {
-    run.warn(WarningCode.AUFS_PLINK_IGNORED, 'info',
-      `Layer ${layer}: ${plinks.length} AUFS metadata entries were ignored.`,
-      { layer, count: plinks.length, examples: plinks.slice(0, WARN_EXAMPLES) });
+    run.warn(WarningCode.AUFS_PLINK_IGNORED, plinkBytes > 0 ? 'warn' : 'info',
+      `Layer ${layer}: ${plinks.length} AUFS metadata entries were ignored${heldBytes(plinkBytes)}.`,
+      { layer, count: plinks.length, bytes: plinkBytes, examples: plinks.slice(0, WARN_EXAMPLES) });
   }
   if (sparse.length) {
     run.warn(WarningCode.SPARSE_ENTRY, 'info',
@@ -766,8 +791,14 @@ async function readLayer(run, plan) {
   }
   if (badWhiteouts.length) {
     run.warn('WHITEOUT_INVALID', 'warn',
-      `Layer ${layer}: ${badWhiteouts.length} entries named ".wh." with nothing after it were dropped.`,
-      { layer, count: badWhiteouts.length, examples: badWhiteouts.slice(0, WARN_EXAMPLES) });
+      `Layer ${layer}: ${badWhiteouts.length} entries named ".wh." with nothing after it were dropped${heldBytes(badWhiteoutBytes)}.`,
+      { layer, count: badWhiteouts.length, bytes: badWhiteoutBytes, examples: badWhiteouts.slice(0, WARN_EXAMPLES) });
+  }
+  if (markerData.length) {
+    run.warn('WHITEOUT_INVALID', 'warn',
+      `Layer ${layer}: ${markerData.length} whiteout, opaque or root entries carry ${markerDataBytes} bytes of file data; `
+      + 'the bytes count toward the layer\'s size but are not a file in the image.',
+      { layer, count: markerData.length, bytes: markerDataBytes, examples: markerData.slice(0, WARN_EXAMPLES) });
   }
   return info;
 }
@@ -970,9 +1001,25 @@ function entryType(flag) {
   }
 }
 
-function isAufsMeta(name, base) {
-  if (base.startsWith('.wh..wh.') && base !== '.wh..wh..opq') return true;
-  return name.split('/').slice(0, -1).some((s) => s.startsWith('.wh..wh.'));
+// Visibility follows containerd's applier (pkg/archive/tar.go, applyNaive and the
+// overlay ConvertWhiteout), which Docker's containerd image store uses: only an
+// entry's base name is tested. `.wh..wh..opq` marks its directory opaque; any other
+// base starting `.wh.` is not written and whites out base.slice(4); a bare `.wh.`
+// fails validateWhiteout (here: dropped with WHITEOUT_INVALID). containerd has no
+// AUFS rule: `.wh..wh.plnk/123` or `app/.wh..wh.x/f` is extracted as an ordinary
+// file (its parent is created), so it is a visible FileEntry here too. (Moby's
+// graphdriver UnpackLayer instead skips names starting `.wh..wh.` at the root and
+// keeps `.wh..wh.plnk/*` only as hard link sources.) The three root-level names
+// AUFS writes are reported as AUFS metadata; containerd would treat them as
+// whiteouts of `.wh.aufs`/`.wh.plnk`/`.wh.orph`, names no visible file can have
+// (they are whiteouts themselves), so dropping them gives the same filesystem.
+const AUFS_META = new Set(['.wh..wh.aufs', '.wh..wh.plnk', '.wh..wh.orph']);
+function isAufsMeta(name) {
+  return AUFS_META.has(name);
+}
+
+function heldBytes(n) {
+  return n > 0 ? ` (they hold ${n} bytes, counted in the layer's size)` : '';
 }
 
 /** No leading './' or '/', no trailing '/', no empty or '.' segments. */

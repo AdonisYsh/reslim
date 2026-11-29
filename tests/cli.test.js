@@ -589,3 +589,98 @@ test('cli: markdown appended to the job summary is rendered within the summary l
     await rm(dir, { recursive: true, force: true });
   }
 }, { timeoutMs: 60_000 });
+
+test('cli: a file that is not a Dockerfile is an input error (exit 2); a Dockerfile that matches nothing fails --max-savings', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { mkdtemp, rm, writeFile } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { main } = await import('../cli/main.mjs');
+  const dir = await mkdtemp(join(tmpdir(), 'reslim-test-'));
+  const run = async (args) => {
+    let out = '';
+    let err = '';
+    const code = await main(args, { stdout: { write: (s) => { out += s; } }, stderr: { write: (s) => { err += s; } } });
+    return { code, out, err };
+  };
+  try {
+    const image = join(dir, 'image.tar');
+    await writeFile(image, (await wastefulImage()).tar);
+    // Prose that happens to start a line with "from", a file with no instruction at all, an empty file.
+    for (const [name, text] of [
+      ['README.md', '# Title\n\nSome words.\nfrom what `docker images` shows, which differs.\n'],
+      ['script.sh', '#!/bin/sh\necho hi\n'],
+      ['empty', ''],
+      ['args-only', 'ARG X=1\nRUN true\n'],
+    ]) {
+      const file = join(dir, name);
+      await writeFile(file, text);
+      const r = await run([image, '-f', file, '--max-savings', '0']);
+      assert.equal(r.code, 2, `${name}: ${r.err}`);
+      assert.ok(r.err.includes(`${file}: not a Dockerfile (no FROM instruction)`), `${name}: ${r.err}`);
+      assert.equal(r.out, '');
+    }
+    // A real Dockerfile with a FROM but none of the image's instructions says nothing about it: mismatch, never aligned.
+    const bare = join(dir, 'Dockerfile');
+    await writeFile(bare, 'FROM testbase:1\nENV A=1\n');
+    const r = await run([image, '-f', bare, '--max-savings', '0', '--format', 'json']);
+    assert.equal(r.code, 1, r.err);
+    const report = JSON.parse(r.out);
+    assert.equal(report.alignment.status, 'mismatch');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}, { timeoutMs: 60_000 });
+
+test('cli: input errors say what to do next (directory as image, missing image, --timeout)', async (t) => {
+  if (!isNode || process.platform === 'win32') t.skip('Node on a POSIX system only');
+  const { chmod, mkdir, mkdtemp, rm, writeFile } = await import('node:fs/promises');
+  const { spawn } = await import('node:child_process');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { main } = await import('../cli/main.mjs');
+  const dir = await mkdtemp(join(tmpdir(), 'reslim-test-'));
+  const run = async (args) => {
+    let out = '';
+    let err = '';
+    const code = await main(args, { stdout: { write: (s) => { out += s; } }, stderr: { write: (s) => { err += s; } } });
+    return { code, out, err };
+  };
+  const savedPath = process.env.PATH;
+  const savedCwd = process.cwd();
+  try {
+    // A directory is not "no such file".
+    await mkdir(join(dir, 'some-dir'));
+    const d = await run([`${join(dir, 'some-dir')}/`]);
+    assert.equal(d.code, 2);
+    assert.match(d.err, /some-dir\/: is a directory, not a `docker save` archive/);
+    assert.ok(!/no such file/.test(d.err));
+    const gone = await run([join(dir, 'gone.tar')]);
+    assert.equal(gone.code, 2);
+    assert.match(gone.err, /gone\.tar: no such file/);
+
+    // An image the engine does not have.
+    const bin = join(dir, 'bin');
+    await mkdir(bin);
+    await writeFile(join(bin, 'docker'), '#!/bin/sh\n[ "$1" = --version ] && { echo "Docker version 0"; exit 0; }\necho "Error response from daemon: No such image: myapp:nope" >&2\nexit 1\n');
+    await chmod(join(bin, 'docker'), 0o755);
+    process.env.PATH = `${bin}:${savedPath}`;
+    const missing = await run(['myapp:nope']);
+    assert.equal(missing.code, 2);
+    assert.match(missing.err, /docker save myapp:nope failed: .*No such image: myapp:nope; build or pull it first, or pass a `docker save` archive/);
+    assert.equal(missing.err.trim().split('\n').length, 1);
+    process.env.PATH = savedPath;
+
+    // --timeout: an archive on stdin that never arrives.
+    const child = spawn(process.execPath, [join(savedCwd, 'bin/reslim.mjs'), '-', '--timeout', '1'], { stdio: ['pipe', 'pipe', 'pipe'] });
+    let err = '';
+    child.stderr.on('data', (c) => { err += c; });
+    const code = await new Promise((resolve) => child.on('close', resolve));
+    assert.equal(code, 3);
+    assert.match(err, /stopped after 1 s without a result \(--timeout\); raise --timeout for a large image, or 0 for no limit\. Nothing was checked\./);
+    assert.match(err, /hostile/);
+  } finally {
+    process.env.PATH = savedPath;
+    await rm(dir, { recursive: true, force: true });
+  }
+}, { timeoutMs: 60_000 });

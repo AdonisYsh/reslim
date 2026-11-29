@@ -11,7 +11,7 @@ import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { appendFile, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { isAbsolute, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { InputError } from '../cli/acquire.mjs';
 import { guardWrite } from '../cli/plan.mjs';
@@ -57,6 +57,12 @@ export function commandEnv(env) {
 const escapeData = (s) => visible(s, { newlines: true }).replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
 const annotate = (kind, message) => process.stdout.write(`::${kind} title=reslim::${escapeData(message)}\n`);
 
+/** Whether `path` is `root` or lies under it (both real paths). */
+function within(path, root) {
+  const rel = relative(root, path);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
 async function isFile(path) {
   return stat(path).then((s) => s.isFile(), () => false);
 }
@@ -73,12 +79,41 @@ async function setOutputs(values) {
   await appendFile(file, text);
 }
 
+const ERROR_CAPTURE = 64 * 1024;
+
+/**
+ * The first error line of the command's stderr: the first line that starts with `reslim:`, else the
+ * first line with text. Bounded in length.
+ */
+export function firstErrorLine(text) {
+  const lines = String(text).split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const line = lines.find((l) => l.startsWith('reslim:')) ?? lines[0] ?? '';
+  return line.length > 500 ? `${line.slice(0, 500)}...` : line;
+}
+
+/** Runs the command; its stderr is passed through and the first 64 KiB of it is kept. */
 function runCommand(args) {
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, [BIN, ...args], { stdio: 'inherit', env: commandEnv(process.env), windowsHide: true });
-    child.on('error', () => resolve(3));
-    child.on('exit', (code) => resolve(Number.isInteger(code) ? code : 3));
+    const child = spawn(process.execPath, [BIN, ...args], { stdio: ['inherit', 'inherit', 'pipe'], env: commandEnv(process.env), windowsHide: true });
+    let captured = '';
+    child.stderr.on('data', (d) => {
+      process.stderr.write(d);
+      if (captured.length < ERROR_CAPTURE) captured += d.toString('utf8').slice(0, ERROR_CAPTURE - captured.length);
+    });
+    child.on('error', () => resolve({ code: 3, error: '' }));
+    child.on('exit', (code) => resolve({ code: Number.isInteger(code) ? code : 3, error: firstErrorLine(captured) }));
   });
+}
+
+/**
+ * Whether this Node is older than the command's floor (22.22, 24.13, 25.3 or newer; the rule of
+ * bin/reslim.mjs, which a test keeps in step). Returns the message, or null when it is new enough.
+ */
+export function nodeFloorMessage(version) {
+  const [major, minor] = String(version).split('.').map(Number);
+  const FIXED = new Map([[22, 22], [24, 13], [25, 3]]);
+  if (major >= 26 || minor >= (FIXED.get(major) ?? Infinity)) return null;
+  return `the runner's Node is ${version}, and reslim needs 22.22, 24.13, 25.3 or newer`;
 }
 
 async function api(method, path, token, body) {
@@ -186,16 +221,30 @@ export async function upsertComment({ repo, number, body, key, request }) {
 
 async function main() {
   takeToken();
+  const tooOld = nodeFloorMessage(process.versions.node);
+  if (tooOld !== null) {
+    annotate('error', tooOld);
+    return 2;
+  }
   const image = input('image');
   if (!image) {
     annotate('error', 'the `image` input is required');
     return 2;
   }
   // The checkout may hold a link where the reports go: they are written, and old ones removed, where
-  // the path really leads, and not at all when that is out of the working directory.
+  // the path really leads, and not at all when that is outside the workspace and the runner's temp
+  // directory (where the default is; workflows also name it as ${{ runner.temp }}/…).
   let reportDir;
   try {
-    reportDir = await guardWrite(input('report-dir') || join(process.env.RUNNER_TEMP || process.cwd(), 'reslim'), 'report-dir');
+    const given = input('report-dir');
+    reportDir = await guardWrite(given || join(process.env.RUNNER_TEMP || process.cwd(), 'reslim'), 'report-dir');
+    const allowed = [process.env.GITHUB_WORKSPACE || process.cwd(), process.env.RUNNER_TEMP]
+      .filter((dir) => typeof dir === 'string' && dir !== '')
+      .map((dir) => { try { return realpathSync(dir); } catch { return null; } })
+      .filter((dir) => dir !== null);
+    if (given && !allowed.some((dir) => within(reportDir, dir))) {
+      throw new InputError(`report-dir ${given}: is outside the workspace and the runner's temp directory; refusing to write reports there`);
+    }
     await mkdir(reportDir, { recursive: true });
     for (const name of ['report.json', 'report.md', 'report.sarif']) await guardWrite(join(reportDir, name), 'report-dir');
   } catch (e) {
@@ -207,7 +256,7 @@ async function main() {
   // A report left by an earlier step or run must not be taken for this run's.
   for (const p of Object.values(paths)) await rm(p, { force: true });
 
-  const args = [image, '--format', 'github', '--json', paths.json, '--sarif', paths.sarif];
+  const args = ['--format', 'github', '--json', paths.json, '--sarif', paths.sarif];
   const dockerfile = input('dockerfile');
   if (dockerfile) {
     if (!(await isFile(dockerfile))) {
@@ -222,6 +271,7 @@ async function main() {
   if (flag('pull-base')) args.push('--pull-base');
   if (flag('fix')) args.push('--fix');
 
+  let baselineNote = null;
   const baseline = input('baseline');
   const maxGrowth = input('max-growth');
   if (maxGrowth && !baseline) {
@@ -233,6 +283,7 @@ async function main() {
       args.push('--baseline', baseline);
       if (maxGrowth) args.push('--max-growth', maxGrowth);
     } else if (flag('allow-missing-baseline')) {
+      baselineNote = `no baseline report found at ${baseline}; the growth check was not run`;
       annotate('warning', `baseline ${baseline} does not exist, so the size is not compared`
         + `${maxGrowth ? ' and the max-growth check did not run' : ''} (allow-missing-baseline is set)`);
     } else {
@@ -242,7 +293,8 @@ async function main() {
     }
   }
 
-  const code = await runCommand(args);
+  // The image goes last, after `--`: one that begins with a dash is not read as an option.
+  const { code, error } = await runCommand([...args, '--', image]);
 
   let report = null;
   if (code === 0 || code === 1) {
@@ -261,7 +313,7 @@ async function main() {
       return 3;
     }
     annotate('error', code === 2
-      ? 'the image could not be read or an input is wrong (see the log above); no check was evaluated'
+      ? `the image could not be read or an input is wrong${error ? `: ${error}` : ''} (see the log above); no check was evaluated`
       : 'the analysis failed (see the log above); no check was evaluated');
     return code;
   }
@@ -270,6 +322,7 @@ async function main() {
   await writeFile(paths.markdown, renderMarkdown(report, view));
   if (process.env.GITHUB_STEP_SUMMARY) {
     await appendFile(process.env.GITHUB_STEP_SUMMARY, renderMarkdown(report, { ...view, maxLength: SUMMARY_LIMIT }));
+    if (baselineNote !== null) await appendFile(process.env.GITHUB_STEP_SUMMARY, `\n> **reslim:** ${visible(baselineNote)}\n`);
   }
   await setOutputs({
     size: report.totals.contentBytes,

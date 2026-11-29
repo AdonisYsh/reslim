@@ -143,7 +143,7 @@ test('image-reader: whiteouts, opaque markers, AUFS metadata and the root entry'
     .opaque('')                                 // 3 opaque at the image root
     .whiteout('tmp')                            // 4 root-level whiteout
     .dir('.wh..wh.plnk/')                       // 5 AUFS: dropped
-    .file('.wh..wh.plnk/123.456', 'x')          // 6 AUFS: dropped
+    .file('.wh..wh.plnk/123.456', 'x')          // 6 a file under it: containerd extracts it
     .file('.wh..wh.aufs', '')                   // 7 AUFS: dropped
     .file('x/.wh.', '')                         // 8 invalid: dropped
     .dir('opt/.wh.gone/')                       // 9 whiteout of a directory, written as a dir entry
@@ -156,6 +156,7 @@ test('image-reader: whiteouts, opaque markers, AUFS metadata and the root entry'
     '0:2:opaque:var/cache',
     '0:3:opaque:',
     '0:4:whiteout:tmp',
+    '0:6:file:.wh..wh.plnk/123.456',
     '0:9:whiteout:opt/gone',
     '0:10:file:usr/bin/not.wh.file',
     '0:11:file:srv/data/f',
@@ -163,8 +164,75 @@ test('image-reader: whiteouts, opaque markers, AUFS metadata and the root entry'
   const wo = index.files[0];
   assert.deepEqual([wo.size, wo.linkTarget, wo.hash, wo.elf], [0, null, null, null]);
   assert.deepEqual(codes(index), ['AUFS_PLINK_IGNORED', 'WHITEOUT_INVALID']);
-  assert.equal(index.warnings[0].details.count, 3);
+  assert.equal(index.warnings[0].details.count, 2);
+  assert.equal(index.warnings[0].details.bytes, 0);
+  assert.equal(index.warnings[0].severity, 'info');
   assert.equal(index.warnings[0].module, 'image-reader');
+  assert.equal(index.layers[0].contentBytes, 1 + 2 + 1);
+});
+
+// The security probe's two layers: a 5 MiB file under `visible-dir` and the same file under
+// `.wh..wh.plnk`. containerd tests only base names, so both are ordinary files.
+function probeLayer(dirName) {
+  return tar((t) => t
+    .dir('app/')
+    .file('app/small.txt', 'hello\n')
+    .dir(`app/${dirName}/`)
+    .file(`app/${dirName}/payload.bin`, new Uint8Array(5 * MiB).fill(0x41)), 'ustar');
+}
+
+test('image-reader: a file under a .wh..wh. directory is counted and indexed like any other', async () => {
+  const read = async (dirName) => indexImage(bytesToSource((await buildImage({ layers: [probeLayer(dirName)] })).tar), {});
+  const control = await read('visible-dir');
+  const aufs = await read('.wh..wh.plnk');
+  assert.equal(control.layers[0].contentBytes, 5 * MiB + 6);
+  assert.equal(aufs.layers[0].contentBytes, 5 * MiB + 6);
+  assert.deepEqual(listing(aufs), ['0:0:dir:app', '0:1:file:app/small.txt', '0:2:whiteout:app/.wh.plnk', '0:3:file:app/.wh..wh.plnk/payload.bin']);
+  assert.equal(aufs.files[3].size, 5 * MiB);
+  assert.deepEqual(codes(aufs), []);
+  assert.deepEqual(codes(control), []);
+});
+
+test('image-reader: AUFS root metadata follows containerd; its data is counted', async () => {
+  const layer = tar((t) => t
+    .file('.wh..wh.aufs', 'abc')                // 0 AUFS metadata: dropped, 3 bytes counted
+    .dir('.wh..wh.plnk/')                       // 1 AUFS metadata: dropped
+    .file('.wh..wh.plnk/123.456', 'linked!')    // 2 containerd extracts it: visible
+    .dir('.wh..wh.orph/')                       // 3 AUFS metadata: dropped
+    .hardlink('usr/bin/tool', '.wh..wh.plnk/123.456') // 4 its target is in the layer
+    .dir('sub/.wh..wh.plnk/')                   // 5 not at the root: a whiteout of sub/.wh.plnk
+    .file('sub/.wh..wh.aufs', 'zz'));           // 6 not at the root: a whiteout carrying data
+  const index = await indexImage(bytesToSource((await buildImage({ layers: [layer] })).tar), {});
+  assert.deepEqual(listing(index), [
+    '0:2:file:.wh..wh.plnk/123.456',
+    '0:4:hardlink:usr/bin/tool',
+    '0:5:whiteout:sub/.wh.plnk',
+    '0:6:whiteout:sub/.wh.aufs',
+  ]);
+  assert.equal(index.layers[0].contentBytes, 3 + 7 + 2);
+  assert.deepEqual(codes(index), ['AUFS_PLINK_IGNORED', 'WHITEOUT_INVALID']);
+  const [aufs, marker] = index.warnings;
+  assert.deepEqual([aufs.severity, aufs.details.count, aufs.details.bytes, aufs.details.examples],
+    ['warn', 3, 3, ['.wh..wh.aufs', '.wh..wh.plnk', '.wh..wh.orph']]);
+  assert.deepEqual([marker.details.count, marker.details.bytes, marker.details.examples], [1, 2, ['sub/.wh..wh.aufs']]);
+});
+
+test('image-reader: data in a bare .wh., a whiteout, an opaque marker or the root entry is counted', async () => {
+  const layer = tar((t) => t
+    .file('x/.wh.', 'aaaa')                     // 0 bare: dropped, 4 bytes
+    .file('etc/.wh.hosts', 'bbbbb')             // 1 whiteout with 5 bytes
+    .file('var/.wh..wh..opq', 'cccccc')         // 2 opaque with 6 bytes
+    .file('.', 'ddddddd')                       // 3 a regular file at the root: dropped, 7 bytes
+    .file('ok', 'e'), 'ustar');                 // 4 ordinary
+  const index = await indexImage(bytesToSource((await buildImage({ layers: [layer] })).tar), {});
+  assert.deepEqual(listing(index), ['0:1:whiteout:etc/hosts', '0:2:opaque:var', '0:4:file:ok']);
+  assert.equal(index.layers[0].contentBytes, 4 + 5 + 6 + 7 + 1);
+  assert.deepEqual(index.files.map((f) => f.size), [0, 0, 1]);
+  assert.deepEqual(codes(index), ['WHITEOUT_INVALID', 'WHITEOUT_INVALID']);
+  const [bare, marker] = index.warnings;
+  assert.deepEqual([bare.details.count, bare.details.bytes, bare.details.examples], [1, 4, ['x/.wh.']]);
+  assert.deepEqual([marker.severity, marker.details.count, marker.details.bytes, marker.details.examples],
+    ['warn', 3, 18, ['etc/.wh.hosts', 'var/.wh..wh..opq', '.']]);
 });
 
 test('image-reader: entry fields, link targets, sparse files and missing hard link targets', async () => {

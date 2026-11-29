@@ -1,7 +1,8 @@
 name: release
 
-# A tag vX.Y.Z runs the whole of ci (tests, type check and every scanner) on
-# that commit; only then is the tool image published to ghcr.io with a
+# A tag vX.Y.Z runs ci's tests, type check and every scanner on that commit
+# (the image corpus is run by hand before tagging); only then is the tool
+# image published to ghcr.io with a
 # provenance attestation and an SBOM, and the GitHub Release created from the
 # changelog.
 on:

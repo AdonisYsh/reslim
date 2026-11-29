@@ -420,7 +420,9 @@ test('cli: supervised --fix --fix-level review names the real .dockerignore, nev
     assert.equal(r.code, 0, r.out);
     const note = r.out.split('\n').find((l) => /added \*\*\/\.git/.test(l));
     assert.ok(note, r.out);
-    assert.ok(note.includes(join(dir, '.dockerignore')), note);
+    // reslim names the file as it really is (on Windows the long form of an 8.3 temp path).
+    const { realpathSync } = await import('node:fs');
+    assert.ok(note.includes(join(realpathSync.native(dir), '.dockerignore')), note);
     assert.ok(!r.out.includes('/reslim-'), r.out);
     assert.match(await readFile(join(dir, '.dockerignore'), 'utf8'), /\*\*\/\.git/);
   } finally {

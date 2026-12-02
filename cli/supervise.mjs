@@ -196,15 +196,20 @@ const NO_FOLLOW = (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
  * @returns {Promise<Owner|null>}
  */
 async function readOwner(path, uid) {
+  // Windows has no O_NOFOLLOW: the link is refused by lstat, and the file opened must be the one lstat saw.
+  let seen;
   let fh;
   try {
+    seen = await lstat(path, { bigint: true });
+    if (!seen.isFile()) return null;
     fh = await open(path, fsConstants.O_RDONLY | NO_FOLLOW);
   } catch {
     return null;
   }
   try {
-    const info = await fh.stat();
-    if (!info.isFile() || info.size > 1024 || (uid !== undefined && info.uid !== uid)) return null;
+    const info = await fh.stat({ bigint: true });
+    if (info.dev !== seen.dev || info.ino !== seen.ino) return null;
+    if (!info.isFile() || info.size > 1024n || (uid !== undefined && info.uid !== BigInt(uid))) return null;
     const owner = JSON.parse(await fh.readFile('utf8'));
     const time = (t) => typeof t === 'number' && Number.isFinite(t);
     const valid = owner !== null && typeof owner === 'object' && Number.isSafeInteger(owner.pid) && owner.pid > 0

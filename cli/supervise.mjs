@@ -88,10 +88,10 @@
 
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { rmSync } from 'node:fs';
+import { lstatSync, rmSync } from 'node:fs';
 import { access, constants as fsConstants, lstat, mkdir, mkdtemp, open, opendir, readFile, readdir, readlink, realpath, rm, stat, statfs, writeFile } from 'node:fs/promises';
 import { hostname, constants as osConstants, tmpdir, totalmem } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { GUNZIP_FLOOR, GUNZIP_RATIO, SPOOL_FREE_MARGIN, stopEngines } from './acquire.mjs';
 import { WRITE_LIMITS, localHost, serve } from './host.mjs';
 import { failure, startup } from './main.mjs';
@@ -114,8 +114,25 @@ export function timeoutOf(argv) {
   return seconds;
 }
 
-/** This process's directories from `makeSandbox` that are still there, as they really are: what `removeSandboxesSync` removes. */
-const live = new Set();
+/**
+ * This process's directories from `makeSandbox` that are still there, as they really are, each with the device and inode it
+ * was made with: what `removeSandboxesSync` removes, and only while that path still names that directory.
+ * @type {Map<string, { dev: bigint, ino: bigint }>}
+ */
+const live = new Map();
+/**
+ * Whether `info` (an lstat, bigint) is the directory `id` names: not a link, not another directory put at its path.
+ * @param {import('node:fs').BigIntStats} info
+ * @param {{ dev: bigint, ino: bigint }} id
+ */
+const sameDirectory = (info, id) => info.isDirectory() && info.dev === id.dev && info.ino === id.ino;
+// Every removal here (`removeSandbox`, `removeSandboxesSync`, `sweep`) goes by path: it looks at the directory with lstat,
+// compares its device and inode with the ones it was made with or checked under, and only then removes it. What is left is
+// the moment between that look and rm, which goes by path too: there, somebody who may rename the entries of TMPDIR could put
+// something else in its place. Nobody else may in a TMPDIR only its owner may write, or in one with the sticky bit (/tmp),
+// where only an entry's owner, the directory's owner and root rename an entry; `tmpdirProblem` refuses any other TMPDIR. Not
+// looked at: who owns TMPDIR (another user's, it is theirs to rename in), and the directories above it (one writable by
+// another user without the sticky bit would let that user move TMPDIR itself).
 
 /** The file in a directory from `makeSandbox` that says whose it is: `sweep` removes only a directory that has one. */
 export const OWNER_FILE = 'owner.json';
@@ -142,23 +159,50 @@ export async function makeSandbox(parent = tmpdir(), { until = null } = {}) {
   let base = made;
   try {
     base = await realpath(made);
+    const info = await lstat(base, { bigint: true });
+    if (!info.isDirectory()) throw new Error(`${base}: not the directory just made`);
     // This process's before it says so: a sweep in this process never takes it for an abandoned one.
-    live.add(base);
+    live.set(base, { dev: info.dev, ino: info.ino });
     const owner = { pid: process.pid, host: hostname(), pidns: await ownNamespace(), started: Date.now(), until };
     await writeFile(join(base, OWNER_FILE), JSON.stringify(owner), { flag: 'wx', mode: 0o600 });
     const box = join(base, randomBytes(16).toString('hex'));
     await mkdir(join(box, 'work'), { recursive: true });
     return { base, box, workdir: join(box, 'work') };
   } catch (e) {
+    // Removed only once it is known as made (`live`): a directory that could not even be looked at is left, not removed by path.
     await removeSandbox(base);
-    if (base !== made) await rm(made, { recursive: true, force: true }).catch(() => {});
     throw e;
   }
 }
 
-/** Removes a directory from `makeSandbox` (its `base`) and everything in it. */
+/**
+ * Whether `base`, a directory from `makeSandbox`, is still there as it was made (the same device and inode, not a link): what
+ * the analysis is started on, and its wrapper binds, is that directory and not another put at its path.
+ * @param {string} base
+ */
+export async function sandboxIntact(base) {
+  const id = live.get(base);
+  if (id === undefined) return false;
+  try {
+    return sameDirectory(await lstat(base, { bigint: true }), id);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Removes a directory from `makeSandbox` (its `base`) and everything in it, while that path still names the directory it made
+ * (`sameDirectory`); anything else there is left alone.
+ * @param {string} base
+ */
 export async function removeSandbox(base) {
-  await rm(base, { recursive: true, force: true }).catch(() => {});
+  const id = live.get(base);
+  if (id === undefined) return;
+  try {
+    if (sameDirectory(await lstat(base, { bigint: true }), id)) await rm(base, { recursive: true, force: true });
+  } catch {
+    // Gone already, or what is left of it is the next run's to sweep.
+  }
   live.delete(base);
 }
 
@@ -167,9 +211,10 @@ export async function removeSandbox(base) {
  * process on an internal error without waiting for anything else.
  */
 export function removeSandboxesSync() {
-  for (const base of live) {
+  for (const [base, id] of live) {
     try {
-      rmSync(base, { recursive: true, force: true, maxRetries: 2 });
+      const info = lstatSync(base, { bigint: true, throwIfNoEntry: false });
+      if (info !== undefined && sameDirectory(info, id)) rmSync(base, { recursive: true, force: true, maxRetries: 2 });
       live.delete(base);
     } catch {
       // What cannot be removed now is the next run's to sweep.
@@ -224,31 +269,71 @@ async function readOwner(path, uid) {
 }
 
 /**
- * Whether the run that made `base` (its OWNER_FILE `owner`) is over and left it: its time limit (or its making, without one)
- * more than SWEEP_AFTER_MS ago, or its process gone.
+ * How much later than OWNER_FILE's `started` the process with its PID may have started and still be the run that wrote it:
+ * the boot time /proc gives is in whole seconds, the two clocks are read at different moments, and a wall-clock correction
+ * between them (NTP) must not make a live run look like a reused PID: a minute, as a live run losing its directory fails it.
+ */
+export const REUSE_SLACK_MS = 60_000;
+
+/**
+ * When the process `pid` started (ms since the epoch), from /proc/<pid>/stat (its starttime, in clock ticks since boot) and
+ * /proc/stat (btime, the boot time); null where that cannot be read (not Linux, no /proc). A clock tick is taken as 10 ms:
+ * USER_HZ, what /proc counts in, is 100 on every architecture Node runs Linux on (sysconf would take a child process).
+ * @param {number} pid
+ * @returns {Promise<number|null>}
+ */
+export async function processStart(pid) {
+  if (process.platform !== 'linux') return null;
+  try {
+    const [stat, system] = await Promise.all([readFile(`/proc/${pid}/stat`, 'utf8'), readFile('/proc/stat', 'utf8')]);
+    // The command's name, in parentheses, may hold spaces and parentheses itself: the fields are counted from the last ')'.
+    const close = stat.lastIndexOf(')');
+    if (close < 0) return null;
+    // After it: field 3 (state) on; starttime is field 22.
+    const ticks = Number(stat.slice(close + 2).split(' ')[19]);
+    const boot = Number(/^btime (\d+)$/m.exec(system)?.[1]);
+    return Number.isSafeInteger(ticks) && ticks >= 0 && Number.isSafeInteger(boot) && boot > 0 ? boot * 1000 + ticks * 10 : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether the run that made `base` (its OWNER_FILE `owner`) is over and left it. A run of this host and PID namespace: its
+ * process has ended, or its PID is now another process's, one that started after the run did (Linux: `processStart`); a run
+ * still going is kept however old (`--timeout 0` has no end). Any other (another machine's or container's sharing the
+ * directory, or, on Linux, one whose PID namespace is not known, where its PID may name another process): its time limit
+ * (its making, without one) ended more than SWEEP_AFTER_MS ago.
  * @param {Owner} owner
  * @param {string} base
  * @param {number} now
  */
 async function abandoned(owner, base, now) {
-  if (now > (owner.until ?? owner.started) + SWEEP_AFTER_MS) return true;
-  // Another machine's or container's, sharing the directory: its PID says nothing here, only its age counts.
-  if (owner.host !== hostname() || owner.pidns !== await ownNamespace()) return false;
+  const ns = await ownNamespace();
+  // Without PID namespaces (not Linux) the host says it all; on Linux a namespace not known to both is not the same one.
+  const local = owner.host === hostname() && owner.pidns === ns && (ns !== null || process.platform !== 'linux');
+  if (!local) return now > (owner.until ?? owner.started) + SWEEP_AFTER_MS;
   // This process's PID: one of its own directories, or one that an earlier process with the same PID left (in a container).
   if (owner.pid === process.pid) return !live.has(base);
   try {
     process.kill(owner.pid, 0);
-    return false;
   } catch (e) {
-    return e?.code === 'ESRCH';
+    // EPERM: alive, another user's.
+    if (e?.code === 'ESRCH') return true;
   }
+  // Alive: the run itself, unless that process started after the run wrote its owner file (its PID used again). Where its
+  // start cannot be read, it is taken for the run.
+  const start = await processStart(owner.pid);
+  return start !== null && start > owner.started + REUSE_SLACK_MS;
 }
 
 /**
  * Removes from `parent` the directories a run killed outright (SIGKILL, an internal error) left: those named as `makeSandbox`
  * names them, directories (not links) of this user's with nothing in them but what a run puts there, whose OWNER_FILE, a file
- * of this user's, names a process of this host and PID namespace that has ended, or whose run's time limit (its making,
- * without one) ended more than SWEEP_AFTER_MS ago. Nothing else is touched, and no link followed.
+ * of this user's, names a process of this host and PID namespace that has ended or, for another host's or PID namespace's
+ * run, a time limit (its making, without one) that ended more than SWEEP_AFTER_MS ago (`abandoned`). Nothing else is
+ * touched, and no link followed: a directory is removed only while it is still the one (device and inode) that all of this
+ * was checked in.
  * @param {string} [parent]
  * @param {number} [now]
  * @returns {Promise<string[]>} what was removed
@@ -267,11 +352,13 @@ export async function sweep(parent = tmpdir(), now = Date.now()) {
     if (!SANDBOX_NAME.test(name)) continue;
     const at = join(parent, name);
     try {
-      const info = await lstat(at);
-      if (!info.isDirectory() || (uid !== undefined && info.uid !== uid)) continue;
+      const info = await lstat(at, { bigint: true });
+      if (!info.isDirectory() || (uid !== undefined && info.uid !== BigInt(uid))) continue;
       const owner = await readOwner(join(at, OWNER_FILE), uid);
       if (owner === null || !await abandoned(owner, await realpath(at), now)) continue;
       if (!(await readdir(at)).every(SANDBOX_ENTRY)) continue;
+      // Still the directory its owner file and its entries were read in (what is left: `sameDirectory`).
+      if (!sameDirectory(await lstat(at, { bigint: true }), info)) continue;
       // An analysis process left without its supervisor may still be writing in there: a few tries.
       await rm(at, { recursive: true, force: true, maxRetries: 2 });
       removed.push(at);
@@ -280,6 +367,45 @@ export async function sweep(parent = tmpdir(), now = Date.now()) {
     }
   }
   return removed;
+}
+
+/**
+ * Whether a directory of `mode` lets users other than its owner rename or remove what is put in it: writable by its group or
+ * by everyone, without the sticky bit (with it, as /tmp has, only an entry's owner, the directory's owner and root may).
+ * @param {number} mode
+ */
+export function sharedTmpdir(mode) {
+  return (mode & 0o022) !== 0 && (mode & 0o1000) === 0;
+}
+
+/**
+ * Why `dir` (TMPDIR) is no place for this run's directories, as a sentence for the user; null when it is one. It must be an
+ * absolute path to a directory, have no `*` in its real path (Node's permission model reads one as a wildcard), and, on a
+ * system with users (not Windows), not let other users rename entries in it (`sharedTmpdir`): what a run removes there it
+ * removes by path (`sameDirectory`). Checked before the system is probed and before `sweep`: both work in TMPDIR.
+ * @param {string} [dir]
+ * @returns {Promise<string|null>}
+ */
+export async function tmpdirProblem(dir = tmpdir()) {
+  const cannot = (why) => `cannot create a temporary directory in ${dir} (${why}); set TMPDIR to a writable directory.`;
+  if (!isAbsolute(dir)) return cannot('not an absolute path');
+  let real;
+  let info;
+  try {
+    real = await realpath(dir);
+    info = await stat(real);
+  } catch (e) {
+    return cannot(e?.code ?? e?.message);
+  }
+  if (!info.isDirectory()) return cannot('ENOTDIR');
+  if (real.includes('*')) {
+    return `the temporary directory ${real} has a "*" in its path, which Node's permission model reads as a wildcard; `
+      + 'set TMPDIR to a directory whose path has none.';
+  }
+  if (process.platform === 'win32' || !sharedTmpdir(info.mode)) return null;
+  return `the temporary directory ${real} can be written by other users (mode ${(info.mode & 0o7777).toString(8).padStart(4, '0')}) `
+    + 'and has no sticky bit: they could swap what this run removes there for something of yours. '
+    + 'Set TMPDIR to a private directory (yours, mode 700), or one with the sticky bit such as /tmp.';
 }
 
 /**
@@ -564,6 +690,8 @@ export async function probeIsolation({ bwrap = SYSTEM_BIN.map((d) => `${d}/bwrap
    * @param {Set<string>} names  what may be at the root of its file system besides the temporary directory
    */
   const sees = async ({ command, args }, names) => {
+    // What it binds is the directory made for it.
+    if (!await sandboxIntact(base)) return false;
     const { code, out } = await probe(command, [...args, NODE, '--input-type=module', '-e', PROBE, base, workdir], PROBE_MS, {}, signal);
     let seen;
     try {
@@ -722,6 +850,7 @@ export async function probeLinks({ options = permission, parent = tmpdir(), ms =
     await writeFile(outside, '');
     const args = [...options([read, work], [work]), '--input-type=module', '-e', LINK_PROBE({ read, work, outside })];
     const { code, out } = await probe(NODE, args, ms, {}, signal);
+    if (!await sandboxIntact(base)) return { made: null, why: `its temporary directory ${base} was replaced` };
     const left = await readdir(work).catch(() => null);
     if (left === null) return { made: null, why: 'cannot read back its work directory' };
     // A link made counts whatever else became of the probe; that nothing is there, only once it is known to have tried.
@@ -1355,6 +1484,12 @@ export async function supervise(argv, { stdout = process.stdout, stderr = proces
   const io = { stdout, stderr };
   const started = await startup(argv, io);
   if (started.code !== undefined) return started.code;
+  // Before the probes and the sweep, which work in TMPDIR: a TMPDIR they cannot use safely is the user's to fix.
+  const unsafe = await tmpdirProblem();
+  if (unsafe !== null) {
+    stderr.write(safeLog(`reslim: ${unsafe}\n`));
+    return 2;
+  }
 
   const seconds = timeoutOf(argv);
   const limits = { ...DISK_LIMITS, ...disk };
@@ -1483,6 +1618,11 @@ export async function supervise(argv, { stdout = process.stdout, stderr = proces
     if (terminals.length > 0) env.RESLIM_TTY = terminals.join(',');
     // Stopped while the run was being set up: nothing is started.
     if (halt.signal.aborted) return stopped();
+    // What the analysis is confined to, and its wrapper binds, is the directory made for it, not another put at its path.
+    if (!await sandboxIntact(sandbox.base)) {
+      stderr.write(safeLog(`\nreslim: the run's temporary directory ${sandbox.base} was replaced while the run was set up. Nothing was checked.\n`));
+      return 3;
+    }
     analysis = startAnalysis([...confined, join(staged.tool, 'cli', 'child.mjs')], {
       // Standard input only when the archive comes from it: a terminal or a socket there is not the analysis's to use.
       stdio: [staged.image.kind === 'stdin' ? stdin : 'ignore', 'pipe', 'pipe'], env, cwd: sandbox.workdir, host: watched, onRefused: stopEngines,

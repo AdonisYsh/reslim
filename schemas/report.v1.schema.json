@@ -432,9 +432,9 @@
       "description": "The summary of the recommendations that count toward the total.",
       "required": ["safeBytes", "safeShare", "reviewExactBytes", "reviewRange", "structuralCount", "tier1Bytes", "tier2ExactBytes", "tier2Range", "tier3Count", "text"],
       "properties": {
-        "safeBytes": { "$ref": "#/$defs/bytes", "description": "Exact savings of tier 1 recommendations." },
+        "safeBytes": { "$ref": "#/$defs/bytes", "description": "Savings of tier 1 recommendations in file bytes (the 512-byte tar header of each removed entry is not counted)." },
         "safeShare": { "type": "number", "minimum": 0, "description": "safeBytes as a percentage of totals.contentBytes, two decimals." },
-        "reviewExactBytes": { "$ref": "#/$defs/bytes", "description": "Exact savings of tier 2 recommendations." },
+        "reviewExactBytes": { "$ref": "#/$defs/bytes", "description": "Savings of tier 2 recommendations whose bytes are exact, in file bytes (tar headers not counted)." },
         "reviewRange": { "$ref": "#/$defs/range", "description": "Summed range predictions of tier 2 recommendations." },
         "structuralCount": { "$ref": "#/$defs/bytes", "description": "Number of tier 3 recommendations." },
         "tier1Bytes": { "$ref": "#/$defs/bytes", "deprecated": true, "description": "Deprecated: use safeBytes. Same value." },

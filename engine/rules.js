@@ -11,12 +11,19 @@
 //     filesystem and the run-time behaviour as they are, minus the claimed
 //     bytes". A tier-1 rule whose rewrite cannot be produced or
 //     verified here is reported in tier 2, with the reason in `evidence`.
-//   - clean-apt-same-run and clean-apk-cache give no rewrite when a later RUN
-//     installs packages without refreshing the index itself (it would fail).
+//   - clean-apt-same-run, clean-apk-cache and clean-rpm-cache treat a later RUN
+//     as reading the index when it runs any program of that package manager's
+//     family that reads it (apt-cache, apt-mark, apk info, repoquery, …), runs
+//     one inside a word (`sh -c '…'`), or names the index directory: they
+//     merge it with the RUN that downloads the index, and give no rewrite when
+//     it cannot be merged or sits in another stage built from this one (or a
+//     COPY --from takes the index out of it).
 //   - cache-mount is tier 2 when the image's own CMD/ENTRYPOINT runs the tool
-//     that owns the cache, and uses `rm -rf` instead of a mount when the cache
-//     is not root-owned (a cache mount is created root-owned) or the build
-//     tool is not visible in the RUN.
+//     that owns the cache, when a later step runs that tool or names the cache
+//     directory (laterCacheReader), and for `rm -rf` of a cache that holds the
+//     build's own outputs (OUTPUT_CACHES). It uses `rm -rf` instead of a mount
+//     when the cache is not root-owned (a cache mount is created root-owned) or
+//     the build tool is not visible in the RUN.
 //   - merge-create-delete merges only RUNs that leave no shell state behind
 //     (`cd`, `export`, bare assignments, …) for the commands that follow.
 //   - copy-chown rewrites only when the chown layer holds nothing but copies
@@ -41,7 +48,8 @@
 import { lineageInstructions, recordedShell, textMismatch } from './align.js';
 import { matchStrategy } from './command-text.js';
 import { editableRun, rewriteOf } from './dockerfile-edit.js';
-import { APT_PROGRAMS, hasOpt, installCommand, parseArgs, pipArgs, runSegments, tokenize } from './shell-words.js';
+import { toolchainDpkgName } from './junk.js';
+import { APT_PROGRAMS, analyzeSegment, hasOpt, installCommand, parseArgs, pipArgs, runSegments, tokenize } from './shell-words.js';
 
 export const RULE_ORDER = ['merge-create-delete', 'clean-apt-same-run', 'clean-apk-cache', 'clean-rpm-cache', 'pip-no-cache-dir',
   'cache-mount', 'copy-chown', 'chown-before-run', 'dockerignore-git', 'no-install-recommends', 'remove-docs',
@@ -95,6 +103,93 @@ const CACHE_RUNTIME_TOOLS = {
   'npm-cache': ['npm', 'npx', 'yarn', 'pnpm', 'pnpx', 'corepack'],
   'build-cache': ['go', 'cargo', 'mvn', 'gradle', 'gradlew', 'composer'],
 };
+// The tools that read a cache directory during a build, by the cache's marker: a later RUN that runs
+// one of them to resolve or fetch packages may need what an earlier RUN left in it (go builds from
+// the module cache, `cargo build --offline` from the registry, mvn resolves what `mvn install` put
+// in ~/.m2). Which of their sub-commands count: CACHE_FETCHES. node never reads ~/.npm; a compiler
+// behind ccache writes the same output with or without a hit, so only ccache itself (its -s
+// statistics) reads that cache.
+const CACHE_READERS = [
+  [['.npm', '.cache/yarn', '.yarn/cache', '.pnpm-store', '.local/share/pnpm/store', '.cache/pnpm'],
+    ['npm', 'npx', 'corepack', 'yarn', 'pnpm', 'pnpx']],
+  [['go/pkg/mod/cache/download', '.cache/go-build'], ['go']],
+  [['.cargo/registry', '.cargo/git'], ['cargo']],
+  [['.m2/repository'], ['mvn', 'mvnw', 'gradle', 'gradlew', 'sbt', 'lein', 'ant']],
+  [['.gradle/caches', '.gradle/wrapper/dists'], ['gradle', 'gradlew']],
+  [['.composer/cache', '.cache/composer'], ['composer']],
+  [['.cache/ccache', '.ccache'], ['ccache']],
+];
+// The tools of CACHE_READERS by the junk category of a cache of no known marker (tmp/npm-*, tmp/go-build*).
+const CATEGORY_READERS = {
+  'npm-cache': CACHE_READERS[0][1],
+  'build-cache': [...new Set(CACHE_READERS.slice(1).flatMap(([, names]) => names))],
+};
+
+/** The first operand of a command (its sub-command), parsed with `spec`: a Word, or null. */
+function subcommandOf(an, spec = {}, skip = null) {
+  const operands = parseArgs(an.args, spec).operands.filter((o) => skip === null || !skip.test(o.word.text));
+  return operands[0]?.word ?? null;
+}
+// A sub-command named by a variable or a substitution may be any of them.
+const unknownWord = (w) => /[$`]/.test(w.text);
+/** Reads when the sub-command is one of `names`; a bare command (`bare`) as given. */
+const subIn = (names, spec, bare = false) => (an) => {
+  const w = subcommandOf(an, spec);
+  if (w === null) return bare;
+  return unknownWord(w) || names.includes(w.text);
+};
+/** Reads for every sub-command but `names`; a bare command (`bare`) as given. */
+const subNotIn = (names, spec, bare = false, skip = null) => (an) => {
+  const w = subcommandOf(an, spec, skip);
+  if (w === null) return bare;
+  return unknownWord(w) || !names.includes(w.text);
+};
+const MVN_IDLE = (an) => {
+  // Goals and phases are the words that are not options (an option's value counts too: reading wins).
+  const goals = an.args.map((w) => w.text).filter((t) => !t.startsWith('-'));
+  return goals.length > 0 && goals.every((g) => g === 'clean' || g.startsWith('help:'));
+};
+const GRADLE_IDLE = new Set(['--version', '-v', '--help', '-h', '-?']);
+// Per tool, the commands that resolve or fetch packages, and so read the tool's cache. A tool not
+// listed here reads it whatever it runs (npx and pnpx fetch what they run, sbt, lein and ant resolve
+// on every start). `npm run build`, `npm test`, `yarn build` and `pnpm exec` run scripts and read nothing.
+//   go: every command that loads packages reads the module graph from go/pkg/mod/cache/download (the
+//   .mod files), vet, list and fmt as much as build; only version, env, help and telemetry do not.
+//   cargo: every command reads Cargo.lock's dependencies (metadata, fmt and tree too) but new, init,
+//   help, version, login and logout. mvn: every phase but clean and help:*. gradle: every task, and a
+//   bare `gradle` too (configuring the build resolves its plugins); only --version and --help do not.
+const NPM_VALUED = { short: 'w', long: ['prefix', 'registry', 'cache', 'userconfig', 'loglevel', 'workspace', 'tag', 'location', 'omit', 'include'] };
+const NPM_FETCH = ['install', 'i', 'in', 'ins', 'inst', 'insta', 'instal', 'isnt', 'isnta', 'isntal', 'isntall', 'add', 'ci', 'clean-install',
+  'ic', 'install-clean', 'isntall-clean', 'install-test', 'it', 'install-ci-test', 'cit', 'update', 'up', 'upgrade', 'udpate', 'exec', 'x',
+  'init', 'create', 'innit', 'cache', 'pack', 'dedupe', 'ddp', 'find-dupes'];
+// Word lists as one string where they hold the word import: the source scan of tests/sandbox.test.js takes a quoted name after it for an import.
+const CACHE_FETCHES = {
+  npm: subIn(NPM_FETCH, NPM_VALUED),
+  yarn: subIn('install add up upgrade upgrade-interactive dlx create global import cache why info'.split(' '),
+    { long: ['cwd', 'cache-folder', 'modules-folder', 'registry', 'network-timeout', 'mutex'] }, true),
+  pnpm: subIn('install i add update up upgrade fetch dlx create import store install-test it'.split(' '),
+    { short: 'CF', long: ['dir', 'filter', 'store-dir', 'registry', 'reporter', 'workspace-dir'] }),
+  composer: subIn(['install', 'i', 'update', 'u', 'upgrade', 'require', 'r', 'create-project', 'reinstall', 'global', 'remove', 'rm', 'clear-cache'],
+    { short: 'd', long: ['working-dir'] }),
+  go: subNotIn(['version', 'env', 'help', 'telemetry'], { goStyle: true, long: ['C'] }),
+  cargo: subNotIn(['new', 'init', 'help', 'version', 'login', 'logout'],
+    { short: 'pjFZ', long: ['manifest-path', 'config', 'color', 'target-dir', 'package', 'jobs', 'features', 'bin', 'target', 'profile'] }, false, /^\+/),
+  corepack: subNotIn(['enable', 'disable']),
+  mvn: (an) => !MVN_IDLE(an) && an.args.some((w) => !w.text.startsWith('-')),
+  mvnw: (an) => !MVN_IDLE(an) && an.args.some((w) => !w.text.startsWith('-')),
+  gradle: (an) => an.args.length === 0 || !an.args.every((w) => GRADLE_IDLE.has(w.text)),
+  gradlew: (an) => an.args.length === 0 || !an.args.every((w) => GRADLE_IDLE.has(w.text)),
+};
+// Caches that hold what the build itself produced, not only what it downloaded: `mvn install` puts
+// the project's own artifacts in ~/.m2/repository, and Gradle keeps transformed jars, generated
+// classes and its local build cache under ~/.gradle/caches. Removed with `rm -rf`, nothing brings
+// them back; a step this file does not show (a script, the next build's `mvn -o`) may expect them.
+// The other caches are downloads only (registry and git checkouts of cargo, go's module download
+// cache, npm, yarn, pnpm, composer, the wrapper distributions) or are rebuilt from the sources
+// on demand (go's build cache, ccache): rm -rf of those stays a safe rewrite.
+const OUTPUT_CACHES = ['.m2/repository', '.gradle/caches'];
+// Marker prefixes too general to say which cache a command means.
+const GENERIC_CACHE_WORDS = new Set(['.cache', '.local', '.local/share', 'go', 'go/pkg']);
 const DOC_ROOTS = ['usr/local/share/locale', 'usr/local/share/doc', 'usr/local/share/info', 'usr/local/share/man',
   'usr/share/doc-base', 'usr/share/gtk-doc', 'usr/share/lintian', 'usr/share/locale', 'usr/share/help', 'usr/share/info',
   'usr/share/i18n', 'usr/share/doc', 'usr/share/man', 'usr/local/man'];
@@ -215,13 +310,15 @@ function indexReaders(env, ins, reads) {
  * @returns {{ ops: object[]|null, why: string|null, last: object, extra: object[] }}
  *   `extra`: waste the merge removes besides (files one of the merged steps wrote and another replaced or deleted)
  */
-function indexCleanup(env, ins, readers, commands, what) {
+function indexCleanup(env, ins, readers, commands, what, outside = null) {
   const cleanup = (at) => commands.map((command) => ({ op: 'append', ins: at.index, command }));
+  const last = readers.length === 0 ? ins : readers[readers.length - 1];
+  // A step of another stage reads it too, and no merge reaches it (outsideReader).
+  if (outside !== null) return { ops: null, why: `${outside}, so ${what} cannot be removed in this RUN`, last, extra: [] };
   if (readers.length === 0) return { ops: cleanup(ins), why: null, last: ins, extra: [] };
-  const last = readers[readers.length - 1];
   const merged = mergeOps(env, ins, last);
   if (!merged.ops) {
-    return { ops: null, why: `the RUN on ${lines(readers[0])} installs from ${what} this RUN downloads, and the two cannot be merged: ${merged.why}`, last, extra: [] };
+    return { ops: null, why: `the RUN on ${lines(readers[0])} reads ${what} this RUN downloads, and the two cannot be merged: ${merged.why}`, last, extra: [] };
   }
   const from = env.pos.get(ins.index);
   const to = env.pos.get(last.index);
@@ -230,6 +327,185 @@ function indexCleanup(env, ins, readers, commands, what) {
     && inside(w.storedInstruction) && inside(w.hidingInstruction));
   return { ops: [...merged.ops, ...cleanup(last)], why: null, last, extra };
 }
+
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/**
+ * A test for a command line that may run one of `programs`: as its program, or as a word inside it
+ * (`xargs apt-get …`, `sh -c 'apt-cache policy x'`, `/usr/bin/mvn`). `pattern` is a regex source for
+ * names besides the listed ones.
+ */
+function programWords(programs, pattern = null) {
+  const names = [...programs.map(escapeRe), ...(pattern === null ? [] : [pattern])].join('|');
+  return new RegExp(`(?:^|[\\s;&|(\`'"/=])(?:${names})(?=$|[\\s;&|)\`'"])`);
+}
+
+/** A test for a command line that names one of these paths (relative to /, or a trailing part of one). */
+function pathWords(paths) {
+  return new RegExp(`(?:^|[\\s;&|(\`'"/=~])(?:${paths.map(escapeRe).join('|')})(?=$|[/\\s;&|)\`'"*])`);
+}
+
+/** The text of an analyzed command, its redirections included. */
+const commandText = (an) => [...an.words, ...an.redirects.map((r) => r.word)].map((w) => w.text).join(' ');
+
+/** The heredoc bodies of an instruction: text no analyzed command of it may show (`RUN python3 <<EOF`). */
+const heredocText = (ins) => (ins.heredocs ?? []).map((h) => h.body).join('\n');
+
+/** The stage a `--from` / `from=` value names, or null (an image, a build context, a variable). */
+function stageNamed(model, ref) {
+  const name = String(ref).toLowerCase();
+  return model.stages.find((s) => s.name !== null && s.name.toLowerCase() === name)
+    ?? (/^\d+$/.test(name) ? model.stages[Number(name)] ?? null : null);
+}
+
+/** What a COPY/ADD --from or a RUN --mount from= takes out of another stage: [{ from, source }]. */
+function stageTakes(ins) {
+  const out = [];
+  if ((ins.keyword === 'COPY' || ins.keyword === 'ADD') && typeof ins.flags?.from === 'string') {
+    let words = null;
+    if (ins.args.trim().startsWith('[')) {
+      try {
+        const argv = JSON.parse(ins.args);
+        if (Array.isArray(argv)) words = argv.map(String);
+      } catch {
+        words = null;
+      }
+    }
+    if (words === null) words = ins.args.trim().split(/\s+/);
+    // Unparsed: everything the stage holds may be taken.
+    const sources = words.length > 1 ? words.slice(0, -1) : ['/'];
+    for (const source of sources) out.push({ from: ins.flags.from, source });
+  }
+  if (ins.keyword === 'RUN' && typeof ins.flags?.mount === 'string') {
+    for (const spec of ins.flags.mount.split('\n')) {
+      const kv = Object.fromEntries(spec.split(',').map((p) => {
+        const at = p.indexOf('=');
+        return at < 0 ? [p.trim(), ''] : [p.slice(0, at).trim(), p.slice(at + 1).trim()];
+      }));
+      if (kv.from === undefined) continue;
+      out.push({ from: kv.from, source: kv.source ?? kv.src ?? '/' });
+    }
+  }
+  return out;
+}
+
+/** True when a path taken from a stage may hold one of `dirs` (paths relative to /), or lie inside one. */
+function takesFrom(source, dirs) {
+  if (/[$*?[\]{}]/.test(source)) return true;
+  const p = source.replace(/^(?:\.?\/)+/, '').replace(/\/+$/, '');
+  return dirs.some((d) => p === '' || p === '.' || d === p || d.startsWith(`${p}/`) || p.startsWith(`${d}/`));
+}
+
+/**
+ * A step outside the final image's own lineage that still reads what `ins` leaves in `dirs`, or null.
+ * The RUNs of the other stages built FROM the stage of `ins` (directly or through another) start from
+ * the filesystem it leaves; `reads(run)` says what such a RUN does with it, as for indexReaders. A
+ * COPY --from or RUN --mount from= of one of those stages (or of the stage of `ins`) takes it out
+ * whole. None of them can be merged with `ins`: a cleanup in `ins` changes what they see.
+ * Every stage counts, whether or not the final image needs it: `docker build --target` builds it.
+ * @returns {string|null} why, for the evidence
+ */
+function outsideReader(env, ins, dirs, reads) {
+  const { model } = env;
+  if (model === null) return null;
+  const own = new Set(env.lineage.map((i) => i.stage));
+  const descendants = new Set();
+  for (const stage of model.stages) {
+    const chain = lineageInstructions(model, stage);
+    const at = chain.findIndex((i) => i.index === ins.index);
+    if (at < 0) continue;
+    descendants.add(stage.index);
+    if (own.has(stage.index)) continue;
+    for (const other of chain.slice(at + 1)) {
+      if (other.keyword !== 'RUN') continue;
+      const what = reads(other);
+      if (what === 'refreshes') break;
+      // A RUN of the final lineage is read as a lineage step (indexReaders); here only the other stages'.
+      if (what === 'needs' && !own.has(other.stage)) {
+        return `the RUN on ${lines(other)}, in the stage ${stage.name ?? stage.index} built from this one, reads it`;
+      }
+    }
+  }
+  for (const other of model.instructions) {
+    for (const { from, source } of stageTakes(other)) {
+      const stage = stageNamed(model, from);
+      if (stage !== null && descendants.has(stage.index) && takesFrom(source, dirs)) {
+        return `the ${other.keyword} on ${lines(other)} takes ${source} from the stage ${stage.name ?? stage.index}, which holds it`;
+      }
+    }
+  }
+  return null;
+}
+
+// What reads a package manager's index (package lists, repository metadata). Prefer counting a
+// program that does not over missing one that does: a reader left out gets a different answer.
+//   apt: every apt-* program reads /var/lib/apt/lists (apt-cache policy/show/search, apt-mark,
+//   apt-file, apt-show-versions, …), and so do aptitude, add-apt-repository, unattended-upgrades,
+//   gdebi and mk-build-deps; apt-key, apt-config, apt-ftparchive, apt-extracttemplates and
+//   apt-sortpkgs read only configuration or the files they are given. dpkg and dpkg-query read
+//   /var/lib/dpkg, never the lists.
+const APT_INDEX_WORDS = programWords(['apt', 'aptitude', 'add-apt-repository', 'unattended-upgrade', 'unattended-upgrades', 'gdebi', 'mk-build-deps', 'synaptic'],
+  'apt-(?!(?:key|config|ftparchive|extracttemplates|sortpkgs)(?=$|[\\s;&|)`\'"]))[\\w.+-]+');
+const APT_INDEX_PATHS = pathWords(['var/lib/apt/lists', 'var/cache/apt']);
+//   apk: every applet reads /var/cache/apk (add, info, search, policy, list, fetch, dot, version, …)
+//   except these, which read only the installed database or the files given.
+const APK_INDEX_FREE = new Set(['del', 'audit', 'verify', 'manifest']);
+const APK_WORDS = programWords(['apk']);
+const APK_INDEX_PATHS = pathWords(['var/cache/apk']);
+//   rpm: dnf, yum, microdnf, zypper and the dnf/yum utilities read the metadata cache; rpm itself
+//   reads only its database and the files given.
+const RPM_INDEX_PROGRAMS = ['dnf', 'dnf5', 'dnf-3', 'yum', 'microdnf', 'zypper', 'tdnf', 'repoquery', 'yumdownloader', 'yum-builddep',
+  'yum-config-manager', 'dnf-builddep', 'debuginfo-install', 'package-cleanup'];
+const RPM_INDEX_WORDS = programWords(RPM_INDEX_PROGRAMS);
+const RPM_INDEX_PATHS = pathWords(['var/cache/dnf', 'var/cache/yum', 'var/cache/libdnf5', 'var/cache/zypp', 'var/cache/PackageKit']);
+
+/**
+ * What a RUN does with a package index, command by command, as indexReaders takes it:
+ * `own(an)` decides a command of the manager itself ('refreshes', 'needs', 'none' to read on,
+ * or undefined when it is not one); any other command that may run the manager (`words`) or
+ * names the index (`paths`, other than to remove it) needs it; so does a heredoc body naming either.
+ */
+function indexUse(env, run, own, words, paths) {
+  for (const an of env.commands(run)) {
+    const decided = own(an);
+    if (decided === 'refreshes' || decided === 'needs') return decided;
+    if (decided === 'none') continue;
+    const text = commandText(an);
+    // A program named by a variable may be the manager.
+    if (an.programName === null && an.program !== null && /\$/.test(an.program.text)) return 'needs';
+    if (words.test(text)) return 'needs';
+    if (an.programName !== 'rm' && paths.test(text)) return 'needs';
+  }
+  const body = heredocText(run);
+  return body !== '' && (words.test(body) || paths.test(body)) ? 'needs' : null;
+}
+
+const aptIndexUse = (env, run) => indexUse(env, run, (an) => {
+  if (an.programName === null || !APT_PROGRAMS.has(an.programName)) return undefined;
+  const sub = parseArgs(an.args).operands[0]?.word.text;
+  // Known residual: an `apt-get update` that cannot reach a repository (an offline build, a mirror
+  // down) warns, keeps the lists it had and exits 0, so the RUNs after it read the old lists after
+  // all. Taken as a refresh, the lists are removed before it: such a build then fails to install.
+  // Counting it as a reader instead would merge every later update into the first RUN; not done.
+  if (sub === 'update') return 'refreshes';
+  // `clean` only empties /var/cache/apt/archives; every other sub-command (remove and autoremove
+  // too) builds apt's cache from the lists.
+  return sub === 'clean' ? 'none' : 'needs';
+}, APT_INDEX_WORDS, APT_INDEX_PATHS);
+
+const apkIndexUse = (env, run) => indexUse(env, run, (an) => {
+  if (an.programName !== 'apk') return undefined;
+  const parsed = parseArgs(an.args);
+  const sub = parsed.operands[0]?.word.text;
+  if (sub === 'update') return 'refreshes';
+  if (sub !== undefined && APK_INDEX_FREE.has(sub)) return 'none';
+  // --no-cache reads no index from the cache and writes none: the RUNs after it still read the old one.
+  if (hasOpt(parsed, 'no-cache')) return 'none';
+  return hasOpt(parsed, 'update-cache', 'U') ? 'refreshes' : 'needs';
+}, APK_WORDS, APK_INDEX_PATHS);
+
+const rpmIndexUse = (env, run) => indexUse(env, run, (an) => (an.programName !== null && RPM_INDEX_PROGRAMS.includes(an.programName) ? 'needs' : undefined),
+  RPM_INDEX_WORDS, RPM_INDEX_PATHS);
 
 // The logs a package manager writes into the RUN that runs it, by manager. A layer's `logs` finding is
 // taken out only when every file in it is one of these: its bytes are one number, claimed whole.
@@ -298,6 +574,67 @@ function runtimeUses(env, tools) {
   const words = [...(env.index.config?.entrypoint ?? []), ...(env.index.config?.cmd ?? [])]
     .flatMap((w) => String(w).split(/[\s;&|]+/)).map((w) => w.split('/').pop());
   return words.find((w) => tools.includes(w)) ?? null;
+}
+
+/**
+ * A later step that may read the cache directories `roots` a RUN leaves (paths relative to /), or
+ * null: a later RUN of the lineage, or of another stage built from this one, that runs a tool of
+ * the cache (CACHE_READERS; by category for a root of no known marker) or names the directory
+ * other than to remove it, or a COPY --from / RUN --mount from= that takes it out of the stage.
+ * @returns {string|null} what reads it, for the breakage note
+ */
+function laterCacheReader(env, ins, roots, categories) {
+  const tools = new Set();
+  const needles = new Set();
+  for (const root of roots) {
+    const marker = CACHE_MARKERS.find((m) => `/${root}`.endsWith(`/${m}`)) ?? null;
+    if (marker === null) {
+      needles.add(root);
+      for (const c of categories) for (const t of CATEGORY_READERS[c] ?? []) tools.add(t);
+      continue;
+    }
+    const segs = marker.split('/');
+    for (let i = 1; i <= segs.length; i++) {
+      const prefix = segs.slice(0, i).join('/');
+      if (!GENERIC_CACHE_WORDS.has(prefix)) needles.add(prefix);
+    }
+    for (const [markers, names] of CACHE_READERS) if (markers.includes(marker)) for (const t of names) tools.add(t);
+  }
+  const words = programWords([...tools]);
+  const paths = pathWords([...needles]);
+  const segmentReads = (an, depth) => {
+    // A program named by a variable may be the tool.
+    if (an.programName === null) return an.program !== null && /[$`]/.test(an.program.text);
+    const text = commandText(an);
+    if (an.programName !== 'rm' && paths.test(text)) return true;
+    if (tools.has(an.programName)) return (CACHE_FETCHES[an.programName] ?? (() => true))(an);
+    // `sh -c '…'`: the commands of the string, each as its own.
+    const c = SHELLS.has(an.programName) ? an.args.findIndex((w) => /^-[a-z]*c[a-z]*$/.test(w.text)) : -1;
+    if (c >= 0 && an.args[c + 1] && depth < 4) {
+      try {
+        return tokenize(an.args[c + 1].text).some((seg) => segmentReads(analyzeSegment(seg), depth + 1));
+      } catch {
+        return true;
+      }
+    }
+    // The tool as a word of another command (xargs, find -exec, a wrapper this file does not
+    // know): its sub-command is not known, so it reads.
+    return words.test(text);
+  };
+  const reads = (run) => {
+    // A heredoc that is the RUN's script is already among its commands; one fed to another
+    // program (`python3 <<EOF`) is only text.
+    const script = /^\s*<<-?\s*["']?[\w-]+["']?\s*$/.test(run.args ?? '');
+    const body = script ? '' : heredocText(run);
+    const hit = env.commands(run).some((an) => segmentReads(an, 0)) || (body !== '' && (words.test(body) || paths.test(body)));
+    return hit ? 'needs' : null;
+  };
+  const at = env.pos.get(ins.index);
+  if (at !== undefined) {
+    const run = env.lineage.slice(at + 1).find((other) => other.keyword === 'RUN' && reads(other) === 'needs');
+    if (run) return `the RUN on ${lines(run)} resolves packages with the tool or names the directory, and reads what is in it`;
+  }
+  return outsideReader(env, ins, roots, reads);
 }
 
 const noState = (env, ins) => env.commands(ins).every((an) => an.programName !== null && !STATEFUL.has(an.programName)
@@ -459,21 +796,15 @@ function cleanApt(env) {
     const listBytes = sum(found.filter((j) => j.category === 'apt-lists').map((j) => j.bytes));
     const cacheBytes = sum(found.filter((j) => j.category === 'apt-cache').map((j) => j.bytes));
     const index = listBytes + cacheBytes > 0;
-    const readers = !index ? [] : indexReaders(env, ins, (other) => {
-      for (const an of env.commands(other)) {
-        if (an.programName === null || !APT_PROGRAMS.has(an.programName)) continue;
-        if (parseArgs(an.args).operands[0]?.word.text === 'update') return 'refreshes';
-        if (installCommand(an) !== null) return 'needs';
-      }
-      return null;
-    });
+    const readers = !index ? [] : indexReaders(env, ins, (other) => aptIndexUse(env, other));
     const logs = packageLogs(env, layer, 'apt', readers.length > 0 ? readers[readers.length - 1] : ins);
     if (!index && logs === null) continue;
     const commands = [];
     if (cacheBytes > 0) commands.push('apt-get clean');
     if (listBytes > 0) commands.push('rm -rf /var/lib/apt/lists/*');
     if (logs !== null) commands.push(logs.command);
-    const fix = indexCleanup(env, ins, readers, commands, 'the package lists');
+    const fix = indexCleanup(env, ins, readers, commands, 'the package lists',
+      index ? outsideReader(env, ins, ['var/lib/apt/lists', 'var/cache/apt'], (other) => aptIndexUse(env, other)) : null);
     const span = env.lineage.slice(env.pos.get(ins.index), env.pos.get(fix.last.index) + 1);
     out.push({
       rule: 'clean-apt-same-run',
@@ -483,7 +814,7 @@ function cleanApt(env) {
         ? `Remove the apt logs in the RUN that writes them (${lines(ins)})`
         : readers.length === 0
           ? `Remove the apt package lists in the RUN that downloads them (${lines(ins)})`
-          : `Run apt-get update and the installs that use it as one RUN, and remove the package lists at its end (lines ${ins.lineStart}–${fix.last.lineEnd})`,
+          : `Run apt-get update and the steps that read the lists as one RUN, and remove the package lists at its end (lines ${ins.lineStart}–${fix.last.lineEnd})`,
       // The files are in this layer whoever ran apt (a wrapper script, `playwright install --with-deps`).
       instructions: fix.ops !== null && readers.length > 0 ? span.map((i) => i.index) : [ins.index],
       layers: [layer],
@@ -496,8 +827,8 @@ function cleanApt(env) {
         ...(listBytes > 0 ? [`${fmt(listBytes)} of package lists under /var/lib/apt/lists are stored in this layer.`] : []),
         ...(cacheBytes > 0 ? [`${fmt(cacheBytes)} of downloaded packages under /var/cache/apt are stored in this layer.`] : []),
         ...(!index ? [] : [readers.length === 0
-          ? 'The lists are only read by apt-get install; a later install must run apt-get update first.'
-          : `The RUN on ${lines(readers[0])} installs from these lists, so they can only be removed once it has run: in the same RUN. `
+          ? 'Nothing later in this Dockerfile reads the lists; a later install must run apt-get update first.'
+          : `The RUN on ${lines(readers[0])} reads these lists, so they can only be removed once it has run: in the same RUN. `
             + 'It also stops a cached apt-get update layer from serving an install weeks later.']),
         ...(logs ? logs.evidence : []),
         ...(index && env.alignment.builder === 'buildkit'
@@ -516,21 +847,13 @@ function cleanApk(env) {
     const found = env.junkIn(layer, ['apk-cache']);
     const dirs = ['/var/cache/apk']; // engine/junk.js: apk-cache is var/cache/apk only (etc/** is never junk)
     const index = sum(found.map((j) => j.bytes)) > 0;
-    const readers = !index ? [] : indexReaders(env, ins, (other) => {
-      for (const an of env.commands(other)) {
-        if (an.programName !== 'apk') continue;
-        const parsed = parseArgs(an.args);
-        if (parsed.operands[0]?.word.text === 'update') return 'refreshes';
-        const ic = installCommand(an);
-        if (ic !== null) return hasOpt(ic.parsed, 'no-cache', 'update-cache', 'U') ? 'refreshes' : 'needs';
-      }
-      return null;
-    });
+    const readers = !index ? [] : indexReaders(env, ins, (other) => apkIndexUse(env, other));
     const logs = packageLogs(env, layer, 'apk', readers.length > 0 ? readers[readers.length - 1] : ins);
     if (!index && logs === null) continue;
     const commands = index ? [`rm -rf ${dirs.map((d) => `${d}/*`).join(' ')}`] : [];
     if (logs !== null) commands.push(logs.command);
-    const fix = indexCleanup(env, ins, readers, commands, 'the index');
+    const fix = indexCleanup(env, ins, readers, commands, 'the index',
+      index ? outsideReader(env, ins, ['var/cache/apk'], (other) => apkIndexUse(env, other)) : null);
     const merged = fix.ops !== null && readers.length > 0;
     out.push({
       rule: 'clean-apk-cache',
@@ -540,7 +863,7 @@ function cleanApk(env) {
         ? `Remove the apk log in the RUN that writes it (${lines(ins)})`
         : readers.length === 0
           ? `Remove the apk index cache in the RUN that downloads it (${lines(ins)})`
-          : `Run apk update and the installs that use it as one RUN, and remove the index at its end (lines ${ins.lineStart}–${fix.last.lineEnd})`,
+          : `Run apk update and the steps that read the index as one RUN, and remove the index at its end (lines ${ins.lineStart}–${fix.last.lineEnd})`,
       instructions: merged ? env.lineage.slice(env.pos.get(ins.index), env.pos.get(fix.last.index) + 1).map((i) => i.index) : [ins.index],
       layers: [layer],
       claims: [...found.map((j) => claim('junk', j)), ...(logs ? [logs.claim] : []), ...fix.extra.map((w) => claim('waste', w))],
@@ -553,7 +876,7 @@ function cleanApk(env) {
           `${fmt(sum(found.map((j) => j.bytes)))} of apk index files under ${dirs.join(' and ')} are stored in this layer.`,
           readers.length === 0
             ? 'apk add --no-cache avoids writing the index at all; apk update writes it.'
-            : `The RUN on ${lines(readers[0])} installs from this index, so it can only be removed once that has run: in the same RUN.`]),
+            : `The RUN on ${lines(readers[0])} reads this index, so it can only be removed once that has run: in the same RUN.`]),
         ...(logs ? logs.evidence : []),
       ],
       ops: fix.ops,
@@ -667,6 +990,15 @@ function cacheMount(env) {
         : [{ op: 'append', ins: ins.index, command: `rm -rf ${roots.map((r) => quote(`/${r}`)).join(' ')}` }];
     }
     const used = runtimeUses(env, [...new Set(found.flatMap((j) => CACHE_RUNTIME_TOOLS[j.category] ?? []))]);
+    // A later step that runs the tool, or names the directory, may read what this RUN left in it:
+    // removed (or kept in a mount, which the later step does not see) it fails or does other work.
+    const later = roots === null ? null : laterCacheReader(env, ins, roots, found.map((j) => j.category));
+    const outputs = roots === null || mountable ? [] : roots.filter((r) => OUTPUT_CACHES.some((m) => `/${r}`.endsWith(`/${m}`)));
+    const breakage = [
+      ...(used ? [`The image starts with \`${used}\`, which reads this cache at run time: without it the first start downloads or compiles again.`] : []),
+      ...(later ? [`${later[0].toUpperCase()}${later.slice(1)}: without what this RUN left there it downloads or builds again, or fails (offline, or for what only this build produced).`] : []),
+      ...(outputs.length > 0 ? [`${outputs.map((r) => `/${r}`).join(', ')} also hold${outputs.length === 1 ? 's' : ''} what the build itself put there (\`mvn install\` artifacts, Gradle's transformed jars and build cache), which no download brings back.`] : []),
+    ];
     // The rewrite takes the whole directories out of the layer: besides the cache files,
     // whatever else this layer left in them (a tool's log files) goes too. A file another
     // finding holds is counted by claiming that finding, so no other rule counts it again;
@@ -705,7 +1037,7 @@ function cacheMount(env) {
       && w.files.every((f) => roots.some((r) => env.index.files[f].path.startsWith(`${r}/`))));
     out.push({
       rule: 'cache-mount',
-      tier: used ? 2 : 1,
+      tier: breakage.length > 0 ? 2 : 1,
       title: mountable
         ? `Keep the build tool's cache in a BuildKit cache mount instead of the layer (${lines(ins)})`
         : `Remove the build tool's cache in the RUN that fills it (${lines(ins)})`,
@@ -715,7 +1047,7 @@ function cacheMount(env) {
       predict: (claims) => ({ kind: 'exact', bytes: sum(claims.map((c) => c.bytes)) + beside }),
       cache: mountable ? 'improves' : 'none',
       cacheReason: null,
-      breakage: used ? `The image starts with \`${used}\`, which reads this cache at run time: without it the first start downloads or compiles again.` : null,
+      breakage: breakage.length > 0 ? breakage.join(' ') : null,
       evidence: [
         `${fmt(sum(found.map((j) => j.bytes)) + beside)} of cache files${roots ? ` under ${roots.map((r) => `/${r}`).join(', ')}` : ''} are stored in this layer.`,
         ...also.map((j) => `${fmt(j.bytes)} of ${j.category} in the same directories goes with them.`),
@@ -1510,12 +1842,13 @@ function cleanRpm(env) {
     // A later RUN that calls the package manager downloads the metadata again into its own
     // layer: the cache is gone for good only when they run as one RUN that ends by removing it.
     const index = sum(found.map((j) => j.bytes)) > 0;
-    const readers = !index ? [] : indexReaders(env, ins, (other) => (env.hasProgram(other, RPM_PROGRAMS) ? 'needs' : null));
+    const readers = !index ? [] : indexReaders(env, ins, (other) => rpmIndexUse(env, other));
     const logs = packageLogs(env, layer, 'rpm', readers.length > 0 ? readers[readers.length - 1] : ins);
     if (!index && logs === null) continue;
     const commands = index ? [`rm -rf ${dirs.map((d) => `${d}/*`).join(' ')}`] : [];
     if (logs !== null) commands.push(logs.command);
-    const fix = indexCleanup(env, ins, readers, commands, 'the metadata');
+    const fix = indexCleanup(env, ins, readers, commands, 'the metadata',
+      index ? outsideReader(env, ins, dirs.map((d) => d.slice(1)), (other) => rpmIndexUse(env, other)) : null);
     const merged = fix.ops !== null && readers.length > 0;
     out.push({
       rule: 'clean-rpm-cache',
@@ -1538,7 +1871,7 @@ function cleanRpm(env) {
           `${fmt(sum(found.map((j) => j.bytes)))} of repository metadata and downloaded packages under ${dirs.join(', ')} are stored in this layer.`,
           readers.length === 0
             ? `${program ?? 'The package manager'} downloads the metadata again when it next needs it.`
-            : `The RUN on ${lines(readers[0])} calls ${program ?? 'the package manager'} again, which would download the metadata a second time into its own layer.`]),
+            : `The RUN on ${lines(readers[0])} reads the metadata: removed before it, ${program ?? 'the package manager'} would download it a second time into its own layer, and could answer differently.`]),
         ...(logs ? logs.evidence : []),
       ],
       ops: fix.ops,
@@ -1650,8 +1983,12 @@ function removeCompilers(env) {
     if (buildsAtRunTime(env)) continue;
     const extra = env.junkIn(layer, ['headers', 'static-libs']);
     const installed = new Set(tool.map((j) => byId.get(j.packageId)).filter(Boolean).map((p) => `${p.manager}:${p.name}`));
+    // Only the toolchain packages by name (junk.js toolchainDpkgName): a package junk.js counts for
+    // holding a file under a toolchain directory (usr/lib/gcc, …) may be anything else as well.
     const named = [...new Set(env.commands(ins).map((an) => installCommand(an)).filter((ic) => ic !== null)
       .flatMap((ic) => ic.named.filter((n) => installed.has(`${ic.manager}:${n}`)).map((n) => `${ic.manager}:${n}`)))];
+    // The claim holds the bytes of every one of them: purging only some would remove less than it says.
+    const other = named.filter((n) => n.startsWith('dpkg:') && !toolchainDpkgName(n.slice(5)));
     const dpkg = named.filter((n) => n.startsWith('dpkg:')).map((n) => n.slice(5));
     out.push({
       rule: 'remove-compilers',
@@ -1670,9 +2007,11 @@ function removeCompilers(env) {
       cacheReason: null,
       breakage: 'Anything that compiles later fails: a later RUN, pip building C extensions, node-gyp, a JIT. --auto-remove also removes libraries only the toolchain depended on.',
       evidence: [`${tool.length} toolchain packages or directories (${fmt(sum(tool.map((j) => j.bytes)))}) installed by this RUN are in the final image.`],
-      ops: dpkg.length > 0 && dpkg.length === named.length
+      ops: dpkg.length > 0 && dpkg.length === named.length && other.length === 0
         ? [{ op: 'append', ins: ins.index, command: `apt-get purge -y --auto-remove ${dpkg.join(' ')}` }] : null,
-      why: null,
+      why: other.length > 0
+        ? `${other.map((n) => n.slice(5)).join(', ')} ${other.length === 1 ? 'is' : 'are'} counted for a file under a toolchain directory but ${other.length === 1 ? 'is' : 'are'} no compiler package by name: a purge of the rest removes less than claimed, and of all of them may remove more than a toolchain`
+        : null,
     });
   }
   return out;

@@ -112,6 +112,47 @@ test('hardening: a sparse file claiming a petabyte is counted but never read', a
   assert.ok(ms < 10000, `took ${ms} ms`);
 });
 
+test('hardening: byte totals past 2^53 - 1 are refused, not rounded', async () => {
+  const max = Number.MAX_SAFE_INTEGER;
+  const data = enc.encode('x');
+  // Four sparse files of 2^53 - 1 bytes each: every size is safe, their sum is not.
+  const four = new TarBuilder().raw(sparseEntry('a', max, data)).raw(sparseEntry('b', max, data))
+    .raw(sparseEntry('c', max, data)).raw(sparseEntry('d', max, data)).bytes();
+  const err = await indexImage(bytesToSource((await buildImage({ layers: [four] })).tar), {}).then(() => null, (e) => e);
+  assert.deepEqual([err?.code, err?.details.limit, err?.details.layer], ['IMAGE_TOO_LARGE', max, 0]);
+  assert.match(err.message, /add up to more than 9007199254740991 bytes/);
+  // Spread over two layers: the image-wide sum is refused too.
+  const one = (name) => new TarBuilder().raw(sparseEntry(name, max, data)).bytes();
+  const split = await indexImage(bytesToSource((await buildImage({ layers: [one('a'), one('b')] })).tar), {}).then(() => null, (e) => e);
+  assert.deepEqual([split?.code, split?.details.layer], ['IMAGE_TOO_LARGE', 1]);
+  // Exactly 2^53 - 1 is still exact, and kept.
+  const exact = new TarBuilder().raw(sparseEntry('a', max - 1, data)).file('b', 'y').bytes();
+  const index = await indexImage(bytesToSource((await buildImage({ layers: [exact] })).tar), {});
+  assert.equal(index.layers[0].contentBytes, max);
+  // docker history sizes never reach the image reader: the report's own sums refuse them.
+  const row = (size) => JSON.stringify({ CreatedBy: 'RUN /bin/sh -c x # buildkit', Comment: 'buildkit.dockerfile.v0', ID: '<missing>', Size: String(size) });
+  const result = await analyze({ historyJson: `${row(max)}\n${row(max)}\n` });
+  assert.throws(() => buildReport(result), { code: 'IMAGE_TOO_LARGE' });
+  if (!isNode) return;
+  // In the CLI it is exit 2, like every other refused input.
+  const { mkdtemp, rm, writeFile } = await import('node:fs/promises');
+  const { spawnSync } = await import('node:child_process');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const dir = await mkdtemp(join(tmpdir(), 'reslim-sum-'));
+  try {
+    const path = join(dir, 'four.tar');
+    await writeFile(path, (await buildImage({ layers: [four] })).tar);
+    const r = spawnSync(process.execPath, [fileURLToPath(new URL('../bin/reslim.mjs', import.meta.url)), path, '--format', 'json', '--no-hash'],
+      { encoding: 'utf8', timeout: 60_000, env: { PATH: process.env.PATH ?? '' } });
+    assert.equal(r.status, 2, r.stdout + r.stderr);
+    assert.match(r.stderr, /IMAGE_TOO_LARGE: .*9007199254740991 bytes/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}, { timeoutMs: 120_000 });
+
 /** GNU base-256 of a signed integer into `len` bytes of `b`: two's complement, high bit set. */
 function putSigned256(b, off, len, value) {
   let v = BigInt(value) < 0n ? (1n << BigInt(8 * len)) + BigInt(value) : BigInt(value);

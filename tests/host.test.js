@@ -565,7 +565,7 @@ test('host: a cleanup removes no root, and globs only the directories the rules 
   const never = pathMatcher([...NEVER_JUNK]);
   for (const d of CLEANUP_GLOB_DIRS) assert.ok(!never(`${d}/f`), d);
 
-  const install = "apt-get update && apt-get install -y curl make libc6-dev:amd64 && tar xzf /opt/data.tar.gz -C /opt && tar xf /tmp/a.tgz && unzip \"/tmp/it's.tgz\" '/x/[a]?.tgz'";
+  const install = "apt-get update && apt-get install -y curl make libc6-dev:amd64 && git clone https://example.com/r.git /srv/app && tar xzf /opt/data.tar.gz -C /opt && tar xf /tmp/a.tgz && unzip \"/tmp/it's.tgz\" '/x/[a]?.tgz'";
   const original = `FROM debian:12\nRUN ${install}\n`;
   const cleaned = (command) => fixRefusal(original, `FROM debian:12\nRUN ${install} \\\n && ${command}\n`);
   const accepted = [
@@ -579,7 +579,7 @@ test('host: a cleanup removes no root, and globs only the directories the rules 
     "find '/usr/local/lib/python3.12' -name __pycache__ -type d -prune -exec rm -rf {} +",
     'find /usr/local -name __pycache__ -type d -prune -exec rm -rf {} +',
     // The packages the RUN's own apt-get install names, as engine/shell-words.js reduces them (no :arch).
-    'apt-get purge -y --auto-remove make libc6-dev', 'apt-get purge -y --auto-remove curl',
+    'apt-get purge -y --auto-remove make libc6-dev', 'apt-get purge -y --auto-remove libc6-dev',
     // remove-docs: what one RUN added below a documentation directory.
     'rm -rf /usr/share/locale/* /usr/share/doc/x /usr/share/man/man1/x.1.gz /usr/share/man/man8', "rm -rf '/usr/share/doc/a b'",
     `rm -rf ${Array.from({ length: DOC_OPERANDS }, (_, k) => `/usr/share/doc/p${k}`).join(' ')}`, 'rm -rf /usr/share/doc/x /usr/share/doc/x-y/z',
@@ -604,11 +604,13 @@ test('host: a cleanup removes no root, and globs only the directories the rules 
     'rm -f /usr/bin/sudo', 'rm -f /opt/other.tar.gz', 'rm -f /opt/data.tar', 'rm -f /etc/passwd', 'rm -f /root/.cache/pip',
     'rm -rf /opt/data.tar.gz', 'rm -f /var/lib/apt/lists/*', 'rm -fr /root/.npm', 'rm -r /root/.npm',
     // strip only of files: no system directory, nothing junk.js never looks at.
-    'strip /usr', 'strip /usr/bin', 'strip /lib', 'strip /etc/x', 'strip /lib/modules/6/x.ko', 'strip /usr/lib/locale/x',
+    'strip /usr', 'strip /bin/sh', 'strip /usr/bin/sq /usr/bin/sq', 'strip /usr/bin', 'strip /lib', 'strip /etc/x', 'strip /lib/modules/6/x.ko', 'strip /usr/lib/locale/x',
     'find /etc/python -name __pycache__ -type d -prune -exec rm -rf {} +',
     // purge only what this RUN installs.
     'apt-get purge -y --auto-remove bash', 'apt-get purge -y --auto-remove libc6', 'apt-get purge -y --auto-remove make make',
     'apt-get purge -y --auto-remove libc6-dev:amd64', 'apt-get purge -y --auto-remove make bash',
+    // purge only the compiler toolchain (engine/junk.js TOOLCHAIN_DPKG): curl is installed by the RUN but no build tool.
+    'apt-get purge -y --auto-remove curl', 'apt-get purge -y --auto-remove make curl',
     'rm -rf /', 'rm -rf /*', 'rm -rf /x/*', 'rm -rf /usr/*', 'rm -rf /usr/share/*', 'rm -rf /var/lib/apt/*', 'rm -rf /tmp/*',
     'rm -rf //', 'rm -rf /.', 'rm -rf /..', 'rm -rf /x/..', 'rm -rf /x/../..', 'rm -rf /x//y', 'rm -rf /x/', "rm -rf '/'", "rm -rf '/'*",
     'rm -rf /var/lib/apt/lists/*/x', 'rm -rf /var/lib/apt/lists/**', 'rm -rf /var/lib/apt/lists*', 'rm -rf /var/lib/apt/lists/a*',
@@ -631,7 +633,8 @@ function listAfter(source, prefix) {
 
 test('host: the cleanup operands are those of engine/rules.js and engine/junk.js', async (t) => {
   if (!isNode) t.skip('Node only');
-  const { NEVER_JUNK, TMP_CACHES, VCS_DIRS, IGNORE_LINES, ARCHIVE_SUFFIXES, UNPACKERS, PACKAGE_LOGS } = await host();
+  const { NEVER_JUNK, TMP_CACHES, VCS_DIRS, IGNORE_LINES, ARCHIVE_SUFFIXES, UNPACKERS, PACKAGE_LOGS, TOOLCHAIN_PACKAGES, VCS_OPERANDS,
+    STRIP_OPERANDS } = await host();
   const rules = await readText('engine/rules.js');
   const junk = await readText('engine/junk.js');
   assert.deepEqual([...NEVER_JUNK], listAfter(junk, 'const NEVER = pathMatcher('));
@@ -654,6 +657,19 @@ test('host: the cleanup operands are those of engine/rules.js and engine/junk.js
   assert.deepEqual([...IGNORE_LINES], VCS_DIRS.map((k) => `**/${k}`));
   assert.ok(rules.includes('const dpkg = named.filter((n) => n.startsWith(\'dpkg:\')).map((n) => n.slice(5));')
     && rules.includes('.flatMap((ic) => ic.named.filter('), 'remove-compilers purges what the RUN installs');
+  // ... of the packages junk.js takes for the toolchain: by name, or holding a file below TOOLCHAIN_PATHS
+  // (a new path there may bring packages of other names: add them to TOOLCHAIN_PATH_OWNERS).
+  assert.ok(rules.includes("const tool = env.junkIn(layer, ['compiler-toolchain']);"));
+  const toolchainDpkg = /const TOOLCHAIN_DPKG = nameMatcher\(\[([\s\S]*?)\]\);/.exec(junk)[1];
+  assert.deepEqual([...TOOLCHAIN_PACKAGES], [...toolchainDpkg.matchAll(/'([^']*)'/g)].map((m) => m[1]), 'engine/junk.js TOOLCHAIN_DPKG');
+  assert.deepEqual(listAfter(junk, 'const TOOLCHAIN_PATHS = pathMatcher('), ['usr/local/go/**', 'usr/local/rustup/**', 'usr/local/cargo/**',
+    'usr/lib/gcc/**', 'usr/libexec/gcc/**', 'usr/lib/go-*/**'], 'engine/junk.js TOOLCHAIN_PATHS: check TOOLCHAIN_PATH_OWNERS');
+  // dockerignore-git removes metadata only in a RUN that clones, at most VCS_OPERANDS directories.
+  assert.ok(rules.includes("target.keyword === 'RUN' && env.commands(target).some((an) => an.programName === 'git' && an.args.some((w) => w.text === 'clone'))"));
+  assert.ok(rules.includes(`dirs.length > 0 && dirs.length <= ${VCS_OPERANDS} ?`), 'engine/rules.js dockerignoreGit');
+  // strip-binaries writes `strip` only in a RUN with no go build, for at most STRIP_OPERANDS files.
+  assert.ok(rules.includes(`goBuild.length === 0 && paths.length <= ${STRIP_OPERANDS} &&`), 'engine/rules.js stripBinaries');
+  assert.ok(rules.includes("env.commands(ins).filter((an) => an.programName === 'go' && an.args[0]?.text === 'build')"));
   assert.deepEqual(Object.fromEntries(Object.entries(PACKAGE_LOGS).map(([k, re]) => [k, String(re)])),
     Object.fromEntries([.../const PACKAGE_LOGS = \{([^}]*)\}/.exec(rules)[1].matchAll(/(\w+): (\/.*\/),/g)].map((m) => [m[1], m[2]])));
   assert.ok(rules.includes('command: `rm -rf ${paths.map((p) => quote(`/${p}`)).join(\' \')}`'), 'the logs are removed by name');
@@ -661,6 +677,39 @@ test('host: the cleanup operands are those of engine/rules.js and engine/junk.js
   const written = [...new Set([...rules.matchAll(/[`'](rm -r?f [^\n(`']*|strip [^\n(`']*|find [^\n(`']*|apt-get (?:purge|clean)[^\n(`']*)/g)].map((m) => m[1]))];
   assert.deepEqual(written.sort(), ['apt-get clean', 'apt-get purge -y --auto-remove ${dpkg.join', 'find ${quote', 'rm -f ${named.sort',
     'rm -rf ${removal.paths.join', 'rm -rf ${dirs.map', 'rm -rf ${paths.map', 'rm -rf ${roots.map', 'rm -rf /var/lib/apt/lists/*', 'strip ${paths.map'].sort());
+});
+
+test('host: a cleanup that needs a command of its RUN is refused in a RUN without it', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { fixRefusal, STRIP_OPERANDS, VCS_OPERANDS } = await host();
+  const fix = (run, command) => fixRefusal(`FROM debian:12\nRUN ${run}\n`, `FROM debian:12\nRUN ${run} \\\n && ${command}\n`);
+  // dockerignore-git removes metadata in a RUN only after a clone there.
+  assert.ok(fix('make build', 'rm -rf /app/.git') !== null, 'no clone');
+  assert.ok(fix('git init /app && make build', 'rm -rf /app/.git') !== null, 'git, but no clone');
+  assert.ok(fix('echo git clone', 'rm -rf /app/.git') !== null, 'clone only as a word of another program');
+  assert.ok(fix('make build', 'rm -rf /root/.npm /app/.git') !== null, 'hidden among caches');
+  assert.equal(fix('git clone --depth 1 https://example.com/r.git /app && make -C /app', 'rm -rf /app/.git'), null);
+  assert.equal(fix('cd /src && git -c advice.detachedHead=false clone https://example.com/r.git && make', 'rm -rf /src/r/.git /opt/x/.svn'), null);
+  const dirs = (n) => `rm -rf ${Array.from({ length: n }, (_, k) => `/s${k}/.git`).join(' ')}`;
+  assert.equal(fix('git clone https://example.com/r.git', dirs(VCS_OPERANDS)), null);
+  assert.ok(fix('git clone https://example.com/r.git', dirs(VCS_OPERANDS + 1)) !== null, 'more than the rule removes');
+  assert.ok(fix('git clone https://example.com/r.git', 'rm -rf /s/.git /s/.git') !== null, 'twice');
+  // strip-binaries: no strip in a RUN that runs go build, at most STRIP_OPERANDS files, none twice, and no shell, loader or libc.
+  assert.equal(fix('make build', 'strip /app/bin/server'), null);
+  assert.ok(fix('go build -o /app/server .', 'strip /app/server') !== null, 'go build gets -ldflags instead');
+  assert.ok(fix('make build', `strip ${Array.from({ length: STRIP_OPERANDS + 1 }, (_, k) => `/app/b${k}`).join(' ')}`) !== null);
+  assert.equal(fix('make build', `strip ${Array.from({ length: STRIP_OPERANDS }, (_, k) => `/app/b${k}`).join(' ')}`), null);
+  assert.ok(fix('make build', 'strip /app/b /app/b') !== null, 'twice');
+  for (const path of ['/bin/sh', '/usr/bin/bash', '/bin/dash', '/bin/busybox', '/usr/local/bin/zsh', '/lib64/ld-linux-x86-64.so.2',
+    '/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2', '/lib/ld-musl-x86_64.so.1', '/usr/lib/x86_64-linux-gnu/libc.so.6', '/lib/libc.musl-x86_64.so.1']) {
+    assert.ok(fix('make build', `strip /app/server ${path}`) !== null, path);
+  }
+  assert.equal(fix('make build', 'strip /usr/local/bin/shc /app/bashful /app/libcrypto.so.3'), null);
+  // remove-compilers purges only toolchain packages the RUN installs.
+  assert.ok(fix('apt-get install -y nginx', 'apt-get purge -y --auto-remove nginx') !== null, 'nginx is no build tool');
+  assert.equal(fix('apt-get install -y build-essential gcc-12 libssl-dev nginx', 'apt-get purge -y --auto-remove build-essential gcc-12 libssl-dev'), null);
+  assert.equal(fix('apt-get install -y gccgo-12 gnat-12', 'apt-get purge -y --auto-remove gccgo-12 gnat-12'), null);
+  assert.ok(fix('apt-get install -y build-essential nginx', 'apt-get purge -y --auto-remove build-essential nginx') !== null);
 });
 
 test('host: a .dockerignore gains only the patterns a fix adds', async (t) => {

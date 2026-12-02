@@ -8,9 +8,13 @@
 // `stream`. A consumer MUST fully read or cancel entry.body before asking for
 // the next entry; a body left unread is skipped when the next entry is requested.
 //
-// Formats: POSIX ustar (with name prefix), old GNU, v7. PAX 'x' and 'g'
-// records: path, linkpath, size, uid, gid, mtime are applied; every other
-// record is returned in header.pax (a record with an empty value unsets it).
+// Formats: POSIX ustar (with name prefix), old GNU, v7. PAX 'x' records:
+// path, linkpath, size, uid, gid, mtime are applied; every other record is
+// returned in header.pax (a record with an empty value unsets it). A PAX
+// global ('g') header is metadata: as in Go's archive/tar, which Docker and
+// containerd read layers with, its records apply to no entry. It is skipped
+// with its body (bounded like any extension record), and so is any 'x'/'L'/'K'
+// extension pending before it, which Go drops too.
 // GNU 'L'/'K' long name and long link. Numeric fields in octal or GNU base-256.
 // Precedence for the name: PAX path > GNU long name > header (prefix + name).
 //
@@ -30,8 +34,8 @@
 //   NOT_A_TAR      a header block fails its checksum or is malformed (a numeric
 //                  field beyond 2^53, a negative size, a sparse map or logical size
 //                  that is negative, unsafe or inconsistent), or too large to hold:
-//                  an extension record, an old GNU sparse extension chain or a PAX 1.0
-//                  sparse map over 8 MiB, PAX global records over 256 or 8 MiB;
+//                  an extension record (a PAX global header too), an old GNU sparse
+//                  extension chain or a PAX 1.0 sparse map over 8 MiB;
 //                  details.offset (0 → the stream is not a tar at all)
 //   TRUNCATED_TAR  the stream ends inside a header, an extension record or an
 //                  entry's data; details.offset = where it ended,
@@ -51,8 +55,7 @@ const MODULE = 'tar-reader';
 const BLOCK = 512;
 const CHUNK_MAX = 1 << 20;          // largest body chunk handed out
 const EXT_BODY_MAX = 8 << 20;       // largest PAX / GNU long-name record accepted; also the bound
-                                    // of a sparse map and of the PAX global records together
-const GLOBAL_PAX_MAX = 256;         // PAX global records in force at once
+                                    // of a sparse map
 const PAX_WARN_MAX = 20;            // TAR_PAX_INVALID warnings listed; the rest are counted in one
 const EMPTY = new Uint8Array(0);
 const HEADER_ONLY = new Set(['1', '2', '3', '4', '5', '6']);
@@ -153,8 +156,6 @@ class ByteSource {
 // ----------------------------------------------------------------- entries
 
 async function* iterate(src, warnings) {
-  const globalPax = new Map();
-  let globalBytes = 0;
   let completed = false;
   try {
     let ext = newExt();
@@ -181,17 +182,12 @@ async function* iterate(src, warnings) {
         if (flag === 'x') {
           ext.pax = parsePax(body, headerOffset, warnings);
         } else if (flag === 'g') {
-          for (const [k, v] of parsePax(body, headerOffset, warnings)) {
-            globalBytes -= globalPax.has(k) ? k.length + globalPax.get(k).length : 0;
-            if (v === '') globalPax.delete(k); else globalPax.set(k, v);
-            globalBytes += v === '' ? 0 : k.length + v.length;
-          }
-          // Every later entry copies the global records: their number and size are bounded.
-          if (globalPax.size > GLOBAL_PAX_MAX || globalBytes > EXT_BODY_MAX) {
-            throw new EngineError(ErrorCode.NOT_A_TAR,
-              `The PAX global headers up to offset ${headerOffset} hold more than ${GLOBAL_PAX_MAX} records or ${EXT_BODY_MAX} bytes.`,
-              { offset: headerOffset });
-          }
+          // Go's archive/tar returns a global header as an entry of its own and applies its
+          // records to no other entry; Docker and containerd then ignore it. Its records are
+          // parsed only so that a malformed one is reported; nothing of it is kept. An
+          // extension pending before it is dropped, as Go drops it.
+          parsePax(body, headerOffset, warnings);
+          ext = newExt();
           continue;
         } else if (flag === 'L') {
           ext.longName = decodeString(body, 0, body.length);
@@ -207,7 +203,7 @@ async function* iterate(src, warnings) {
         continue;
       }
 
-      const { header, dataSize, sparse } = await buildHeader(src, h, ext, globalPax, block, headerOffset, warnings);
+      const { header, dataSize, sparse } = await buildHeader(src, h, ext, block, headerOffset, warnings);
       ext = newExt();
       const body = new EntryBody(src, header.size, dataSize, sparse, headerOffset);
       yield {
@@ -265,8 +261,8 @@ async function skipData(src, size, headerOffset) {
   if ((await src.skip(want)) < size) throw truncated(src, headerOffset, 'the stream ends inside an entry');
 }
 
-async function buildHeader(src, h, ext, globalPax, block, headerOffset, warnings) {
-  const pax = new Map(globalPax);
+async function buildHeader(src, h, ext, block, headerOffset, warnings) {
+  const pax = new Map();
   const sparseOffsets = [];
   const sparseSizes = [];
   if (ext.pax) {

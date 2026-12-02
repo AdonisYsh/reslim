@@ -83,9 +83,14 @@ Operational consequence: an input on a different filesystem from `TMPDIR` is
 copied, not linked, so it takes its size again in disk space. The copy stops
 between 4 MiB chunks when `--timeout`, SIGINT or SIGTERM arrives. A run killed
 outright (SIGKILL) leaves its directory; each later run removes the
-`TMPDIR/reslim-XXXXXX` directories of the same user whose `owner.json` names a
-process of this host that has ended, or whose time limit ended more than 24
-hours ago, and nothing else.
+`TMPDIR/reslim-XXXXXX` directories of the same user, and nothing else. A
+directory whose run has ended (`owner.json` names a process that is gone, on
+the same host and in the same PID namespace) is removed. On Linux a live PID
+counts as the run only if that process started no later than a minute after
+the run began (from /proc); otherwise the PID was reused and the directory is
+removed. One from another host or container, or whose owner cannot be checked,
+is removed only 24 hours after its time limit, or after its start when it has
+none.
 
 The analysis asks the supervisor for the two things it cannot do itself: run
 the container engine on an image reference (checked against the reference
@@ -104,11 +109,18 @@ that is a valid image reference is never read as a file: a file named
 **Archives.** An archive whose `manifest.json` and `index.json` describe the
 same image with different layers is refused, as is one whose layer count does
 not match its config. File names are capped at 4096 characters and in total,
-and the member names of the outer archive at 32 Mi characters. A tar header
+and the member names of the outer archive at 32 Mi (33,554,432) characters. A tar header
 with a number beyond 2^53, a negative or unsafe size, an inconsistent sparse
-map, a sparse map or old-GNU extension chain over 8 MiB, or PAX global records
-over 256 or 8 MiB is refused (`NOT_A_TAR`): a size that was taken as negative
-could lower the size a `--max-size` check sees. A whiteout that names nothing,
+map, or an extension record, sparse map or old-GNU extension chain over 8 MiB
+is refused (`NOT_A_TAR`): a size that was taken as negative could lower the
+size a `--max-size` check sees. A PAX global header changes no entry's name,
+size or owner, as in Go's archive/tar that Docker and containerd read layers
+with, so it cannot make reslim read a layer differently from them. Byte totals
+past 2^53 − 1, where a JavaScript number stops being exact, are refused
+(`IMAGE_TOO_LARGE`) rather than rounded. Memory grows with the number of
+entries, about 750 bytes each at peak: more than 2,000,000 entries (about
+1.5 GB) or more than 100,000 outer-archive members is refused
+(`IMAGE_TOO_LARGE`). A whiteout that names nothing,
 `.` or `..` is refused (`WHITEOUT_NAME_INVALID`), as containerd refuses it.
 Bytes carried by whiteout, opaque, root and AUFS entries count toward the size
 gate. A gzip'd archive may unpack to 1 GiB plus 100 times its size. The run

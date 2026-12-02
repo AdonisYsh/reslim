@@ -154,7 +154,7 @@ test('junk: unstripped executables and libraries are partial debug-symbols; obje
   const stripped = [section('', 0, 0, 0), section('.text', 1, 6, 100), section('.shstrtab', 3, 0, 30)];
   const { show } = classify({
     layers: 1,
-    files: [[0, 'usr/bin/app', 'file', 2000], [0, 'usr/lib/libx.so', 'file', 300], [0, 'usr/lib/obj.o', 'file', 2000],
+    files: [[0, 'usr/local/bin/app', 'file', 2000], [0, 'opt/x/lib/libx.so', 'file', 300], [0, 'opt/x/lib/obj.o', 'file', 2000],
       [0, 'usr/bin/stripped', 'file', 200], [0, 'usr/bin/cut', 'file', 2000], [0, 'usr/bin/nameless', 'file', 300]],
     elf: {
       0: elfWith(2, UNSTRIPPED), 1: elfWith(3, debugOnly), 2: elfWith(1, UNSTRIPPED), 3: elfWith(3, stripped),
@@ -162,8 +162,23 @@ test('junk: unstripped executables and libraries are partial debug-symbols; obje
     },
   });
   assert.deepEqual(show.map((r) => r.slice(1)), [
-    ['debug-symbols', 0, null, true, 800 - (40 + 6 * 64) + 0, 1000 + 200, ['usr/bin/app', 'usr/lib/libx.so']],
+    ['debug-symbols', 0, null, true, 800 - (40 + 6 * 64) + 0, 1000 + 200, ['usr/local/bin/app', 'opt/x/lib/libx.so']],
   ]);
+});
+
+test('junk: an unstripped binary under the system directories is junk only when the RUN built it there', () => {
+  const run = 'gcc -o /usr/bin/app app.c';
+  const { show } = classify({
+    layers: 2,
+    files: [[0, 'bin/sh', 'file', 10], [1, 'usr/bin/app', 'file', 2000], [1, 'usr/bin/sq', 'file', 2000],
+      [1, 'usr/lib/x86_64-linux-gnu/libasan.so.8', 'file', 2000], [1, 'lib64/libz.so', 'file', 2000], [1, 'sbin/tool', 'file', 2000],
+      [1, 'usr/libexec/helper', 'file', 2000], [1, 'usr/local/bin/mine', 'file', 2000]],
+    elf: Object.fromEntries([1, 2, 3, 4, 5, 6, 7].map((i) => [i, elfWith(2, UNSTRIPPED)])),
+    instructions: [[0, 'FROM', 1, 'debian', null], [1, 'RUN', 2, run, [run]]],
+    pairs: [[1, 1]],
+  });
+  // No certain package owner for the others (no package database in the layer): a package's file all the same.
+  assert.deepEqual(show.map((r) => [r[1], r[7]]), [['debug-symbols', ['usr/bin/app', 'usr/local/bin/mine']]]);
 });
 
 test('junk: a visible hard link joins its target\'s finding at 0 bytes', () => {

@@ -42,7 +42,7 @@
  *                                                         per section, plus 64 bytes and its length per distinct
  *                                                         section name; beyond → later ELF files `truncated`
  * @property {number} jsonBlobLimit       default 4 MiB    manifest/config/index JSON blobs
- * @property {number} maxEntries          default 5,000,000  file entries across all layers; beyond → IMAGE_TOO_LARGE
+ * @property {number} maxEntries          default 2,000,000  file entries across all layers; beyond → IMAGE_TOO_LARGE
  * @property {number} maxLayers           default 1000     layers; beyond → IMAGE_TOO_LARGE
  * @property {boolean} hash               default true     ignored by the reader; engine/pipeline.js skips hashing pass 2 when false
  * @property {number} yieldEveryMs        default 50       await a macrotask at least this often

@@ -80,6 +80,11 @@ export const assert = {
       throw new AssertionError(`${message ? `${message}: ` : ''}${show(actual)} does not match ${pattern}`);
     }
   },
+  doesNotMatch(actual, pattern, message) {
+    if (typeof actual !== 'string' || pattern.test(actual)) {
+      throw new AssertionError(`${message ? `${message}: ` : ''}${show(actual)} matches ${pattern}`);
+    }
+  },
   fail(message = 'failed') {
     throw new AssertionError(message);
   },

@@ -25,7 +25,7 @@ import { constants as fsConstants } from 'node:fs';
 import { lstat, open } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parseDockerfile } from '../engine/dockerfile.js';
-import { pathMatcher } from '../engine/path-glob.js';
+import { nameMatcher, pathMatcher } from '../engine/path-glob.js';
 import { installCommand, runSegments } from '../engine/shell-words.js';
 import { InputError, findEngine, inspectBase, isImageReference, readTextFile, saveImage, writeFileAtomic } from './acquire.mjs';
 
@@ -305,20 +305,26 @@ const keepsInserted = (next, prev) => INSERTED.every(({ each, flag }) => {
 
 // The commands a fix may add at the end of a RUN, each only with the operands its rule writes
 // (engine/rules.js): `apt-get clean`; `rm -rf` of a cache, an emptied package or doc directory or
-// version-control metadata; `rm -f` of an archive the same RUN unpacks; `strip` of binaries;
-// `find <dir> … __pycache__ …`; `apt-get purge` of packages the same RUN installs. Every path is an
-// absolute, literal path: no expansion, no quoting beyond single quotes, so nothing in it can be a
-// command (`literalPaths`). Each check gets the words after the command and the RUN of the
+// the version-control metadata of a RUN that clones; `rm -f` of an archive the same RUN unpacks;
+// `strip` of binaries; `find <dir> … __pycache__ …`; `apt-get purge` of the compiler toolchain
+// packages the same RUN installs. Every path is an absolute, literal path: no expansion, no quoting
+// beyond single quotes, so nothing in it can be a command (`literalPaths`). Each check gets the words after the command and the RUN of the
 // Dockerfile the command was added to.
 const PATHS = String.raw`((?:[ \t]+(?:[\w@%+=:,./*-]|'[^']*'|\\')+)+)`;
 const CLEANUPS = [
   [String.raw`apt-get[ \t]+clean()`, () => true],
-  [String.raw`rm[ \t]+-rf${PATHS}`, (text) => {
+  [String.raw`rm[ \t]+-rf${PATHS}`, (text, o) => {
     const ps = literalPaths(text);
-    return ps !== null && ps.every(removableDir) && docOperands(ps);
+    if (ps === null) return false;
+    const clone = clones(o);
+    return ps.every((p) => removableDir(p, clone)) && docOperands(ps) && vcsOperands(ps);
   }],
   [String.raw`rm[ \t]+-f${PATHS}`, (text, o) => literalPaths(text)?.every((p) => !p.star && isArchive(p.path) && unpacked(o).has(p.path)) ?? false],
-  [String.raw`strip${PATHS}`, (text) => literalPaths(text)?.every(strippable) ?? false],
+  [String.raw`strip${PATHS}`, (text, o) => {
+    const ps = literalPaths(text);
+    if (ps === null || ps.length > STRIP_OPERANDS || new Set(ps.map((p) => p.path)).size !== ps.length || goBuilds(o)) return false;
+    return ps.every((p) => strippable(p) && !NEVER_STRIPPED.test(p.names[p.names.length - 1]));
+  }],
   [String.raw`find${PATHS}[ \t]+-name[ \t]+__pycache__[ \t]+-type[ \t]+d[ \t]+-prune[ \t]+-exec[ \t]+rm[ \t]+-rf[ \t]+\{\}[ \t]+\+`,
     (text) => {
       const ps = literalPaths(text);
@@ -327,7 +333,7 @@ const CLEANUPS = [
   [String.raw`apt-get[ \t]+purge[ \t]+-y[ \t]+--auto-remove((?:[ \t]+[a-z0-9][a-z0-9+.:~-]*)+)`, (text, o) => {
     const names = words(text);
     const installed = aptInstalled(o);
-    return new Set(names).size === names.length && names.every((n) => installed.has(n));
+    return new Set(names).size === names.length && names.every((n) => installed.has(n) && toolchainPackage(n));
   }],
 ].map(([s, check]) => [new RegExp(`^${s}$`), check]);
 
@@ -390,15 +396,40 @@ const atMarker = (names) => {
 /**
  * One `rm -rf` operand a rule writes: a glob of CLEANUP_GLOB_DIRS, a path below a DOC_ROOTS
  * directory (what one RUN added there), a cache, version-control metadata (a directory named
- * exactly one of VCS_DIRS), or a package manager's log. Nothing junk.js never takes for junk.
+ * exactly one of VCS_DIRS) when the RUN clones (`clone`), or a package manager's log. Nothing
+ * junk.js never takes for junk.
+ *
+ * Below the documentation directories the rule removes only what the RUN's own layer added there
+ * (engine/rules.js docRemoval), which only the image shows: the supervisor cannot tell
+ * `/usr/share/doc/<a package of the base image>` from one the RUN installed. The shape stays held
+ * (below a root, at most DOC_OPERANDS, none inside another); which ones is the residual. The same
+ * goes for metadata: the rule removes what the clone's layer holds, wherever the clone put it, so
+ * the path is not tied to the clone's destination; a RUN with no clone has none removed.
  */
-function removableDir(p) {
+function removableDir(p, clone) {
   const dir = p.star ? p.names.slice(0, -1) : p.names;
   if (neverJunkUnder(dir)) return false;
   if (p.star) return CLEANUP_GLOB_DIRS.includes(dir.join('/'));
   const path = p.names.join('/');
   if (docRootOf(p) !== undefined) return true;
-  return atMarker(p.names) || tmpCacheRemoved(path) || VCS_DIRS.includes(p.names[p.names.length - 1]) || isPackageLog(p.names);
+  return atMarker(p.names) || tmpCacheRemoved(path) || (clone && isVcsDir(p)) || isPackageLog(p.names);
+}
+
+const isVcsDir = (p) => !p.star && VCS_DIRS.includes(p.names[p.names.length - 1]);
+
+/** The analyzed commands of the RUN `o`, as engine/rules.js `env.commands` reads them. */
+const commandsOf = (o) => runSegments(o).flatMap((s) => s.pipeline);
+/** True when the RUN `o` runs `git … clone`: dockerignore-git removes metadata in a RUN only then (engine/rules.js dockerignoreGit). */
+const clones = (o) => commandsOf(o).some((an) => an.programName === 'git' && an.args.some((w) => w.text === 'clone'));
+/** True when the RUN `o` runs `go build`: strip-binaries then adds -ldflags or nothing, never a `strip` (engine/rules.js stripBinaries). */
+const goBuilds = (o) => commandsOf(o).some((an) => an.programName === 'go' && an.args[0]?.text === 'build');
+
+/** The most metadata directories one dockerignore-git `rm -rf` removes (engine/rules.js dockerignoreGit). */
+export const VCS_OPERANDS = 5;
+/** At most VCS_OPERANDS metadata operands outside the documentation directories, none twice. */
+function vcsOperands(ps) {
+  const vcs = ps.filter((p) => isVcsDir(p) && docRootOf(p) === undefined).map((p) => p.path);
+  return vcs.length <= VCS_OPERANDS && new Set(vcs).size === vcs.length;
 }
 
 /** The DOC_ROOTS entry the operand `p` takes out (`/<root>/*`) or takes from (a path below it), or undefined. */
@@ -422,6 +453,37 @@ function docOperands(ps) {
 
 /** One `strip` operand: a file, so no glob, no system directory, nothing junk.js never looks at. */
 const strippable = (p) => !p.star && !neverJunk(p.names.join('/')) && !(p.names.length <= 2 && p.names.every((n) => SYSTEM_DIRS.has(n)));
+
+// strip-binaries strips at most this many files in one `strip`, none twice, and never in a RUN
+// that runs `go build` (engine/rules.js stripBinaries): each an unstripped ELF file the RUN's own
+// layer stores, which only the image shows. No shell, busybox, dynamic loader or C library is
+// taken, anywhere: no RUN builds one of its own, and a distribution's are stripped already.
+// Residual: any other binary, wherever it is, may be named. The directories the base image's
+// programs are in cannot be refused: the rule strips a package's binary there whenever the
+// attribution is not certain who installed it (fixture a-fixed: /usr/bin/sq, the gcc sanitizer
+// libraries in /usr/lib). `strip` keeps every section a program is loaded from, so what it
+// changes of how a binary runs is its symbol table and whatever is appended past its sections.
+export const STRIP_OPERANDS = 10;
+const NEVER_STRIPPED = /^(?:sh|ash|bash|rbash|dash|ksh|mksh|lksh|zsh|csh|tcsh|yash|posh|fish|busybox|ld-.*\.so(?:\.[\w.]*)?|ld64\.so.*|ld\.so.*|libc\.so.*|libc\.musl-.*|libc-[\d.]+\.so)$/;
+
+// The packages engine/junk.js takes for a compiler toolchain (its TOOLCHAIN_DPKG list):
+// remove-compilers purges only those of them the RUN's apt-get install names (engine/rules.js
+// removeCompilers). A change there must be made here as well. TOOLCHAIN_PATH_OWNERS are the Debian
+// packages that hold files in junk.js TOOLCHAIN_PATHS (usr/lib/gcc, usr/libexec/gcc) under a
+// name the list lacks: the other gcc front ends.
+// Residual: the rule purges a package only when this RUN's layer has its toolchain files and the
+// image's command runs no build (buildsAtRunTime), which only the image shows; and a package of
+// another name holding files there has its purge refused, which the rule does not know of.
+export const TOOLCHAIN_PACKAGES = Object.freeze(['gcc', 'gcc-[0-9]*', 'g++', 'g++-[0-9]*', 'cpp', 'cpp-[0-9]*', 'gcc-*-linux-gnu*',
+  'g++-*-linux-gnu*', 'cpp-*-linux-gnu*', 'gfortran*', 'binutils', 'binutils-*', 'libbinutils', 'libctf0',
+  'libctf-nobfd0', 'libgprofng0', 'libsframe1', 'make', 'make-guile', 'dpkg-dev', 'libdpkg-perl', 'build-essential',
+  'libc6-dev', 'libc-dev-bin', 'linux-libc-dev', 'libgcc-*-dev', 'libstdc++-*-dev', 'libasan*', 'libtsan*',
+  'libubsan*', 'liblsan*', 'libhwasan*', 'libisl*', 'libmpc*', 'libmpfr*', 'libcc1-*', 'patch', 'fakeroot',
+  'libfakeroot', 'rpcsvc-proto', 'autoconf', 'automake', 'autotools-dev', 'libtool', 'cmake', 'cmake-data',
+  'ninja-build', 'meson', 'pkg-config', 'pkgconf', 'pkgconf-bin', 'libpkgconf3', 'clang', 'clang-*', 'llvm', 'llvm-*',
+  'lld', 'lld-*', 'rustc', 'cargo', 'golang', 'golang-*', 'bison', 'flex', 'm4', '*-dev']);
+export const TOOLCHAIN_PATH_OWNERS = Object.freeze(['gccgo-*', 'gobjc-*', 'gobjc++-*', 'gnat-*', 'gdc-*', 'gm2-*']);
+const toolchainPackage = nameMatcher([...TOOLCHAIN_PACKAGES, ...TOOLCHAIN_PATH_OWNERS]);
 
 /** The words the unpacking commands of the RUN `o` name: the archives a fix may remove. */
 function unpacked(o) {

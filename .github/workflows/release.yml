@@ -67,6 +67,8 @@ jobs:
           # the image output, which replaces --push.
           source_date_epoch="$(git log -1 --format=%ct "$GITHUB_SHA")"
           [[ "$source_date_epoch" =~ ^[0-9]+$ ]] || { echo "::error::no commit time for $GITHUB_SHA"; exit 1; }
+          # linux/arm64 builds on this amd64 runner with no QEMU: the Dockerfile only copies files (no RUN),
+          # and a test keeps it so.
           docker buildx create --use
           docker buildx build --platform linux/amd64,linux/arm64 --provenance mode=max --sbom true \
             --build-arg "SOURCE_DATE_EPOCH=$source_date_epoch" \

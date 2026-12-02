@@ -198,7 +198,7 @@ Each `owners[]` entry: `kind` (`"package"` or `"path-heuristic"`), `name`
 | `instructions` | integer array | Dockerfile instruction indices targeted; empty when `lineAttribution` is false. |
 | `lines` | array | `{ start, end }` Dockerfile lines of `instructions`. |
 | `layers` | integer array | Layers involved. |
-| `prediction` | object | The saving. `{ kind: "exact", bytes }`, `{ kind: "range", min, max, basis }` or `{ kind: "none", reason }`. |
+| `prediction` | object | The saving. `{ kind: "exact", bytes }` (file bytes; the 512-byte tar header of each entry is not counted), `{ kind: "range", min, max, basis }` or `{ kind: "none", reason }`. |
 | `claims` | array | The findings the prediction is built from: `{ source: "waste" \| "junk", id, bytes }`. |
 | `countsTowardTotal` | boolean | `false` when another recommendation covers the same bytes. |
 | `supersededBy` | string or null | Id of that recommendation. |
@@ -219,9 +219,9 @@ for Dockerfile rewrites. A `.dockerignore` rewrite has `lineStart` and
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `safeBytes` | bytes | Exact savings of tier 1 recommendations that count toward the total. |
+| `safeBytes` | bytes | Exact savings of tier 1 recommendations that count toward the total. Exact means file bytes: the 512-byte tar header of each entry is not counted. |
 | `safeShare` | number | `safeBytes` as a percentage of `totals.contentBytes`, two decimals. |
-| `reviewExactBytes` | bytes | Exact savings of tier 2 recommendations. |
+| `reviewExactBytes` | bytes | Exact savings of tier 2 recommendations (file bytes, as `safeBytes`). |
 | `reviewRange` | `{ min, max }` | Summed range predictions of tier 2 recommendations (bytes). |
 | `structuralCount` | integer | Number of tier 3 recommendations. |
 | `text` | string | A sentence for people. |

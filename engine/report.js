@@ -27,13 +27,31 @@
 // written into a command in some other shape is not recognised: it is in the
 // image's history for anyone who has the image, and the fix is a build secret.
 
+import { EngineError, ErrorCode } from './errors.js';
 import { RULE_ORDER, fmt, runRules } from './rules.js';
 
 export const REPORT_SCHEMA_VERSION = 1;
 const PATH_CAP = 20;
 const OWNER_CAP = 8;
 const TEXT_CAP = 2000;
-const sum = (xs) => xs.reduce((s, x) => s + x, 0);
+
+/**
+ * Every byte total of the report. The image reader already refuses an image whose bytes add up
+ * past 2^53 - 1; this holds for any other index too (docker history sizes): a total past it
+ * would be inexact, so the run stops with IMAGE_TOO_LARGE instead.
+ */
+function sum(xs) {
+  let s = 0;
+  for (const x of xs) {
+    if (x > Number.MAX_SAFE_INTEGER - s) {
+      throw new EngineError(ErrorCode.IMAGE_TOO_LARGE,
+        `The image's sizes add up to more than ${Number.MAX_SAFE_INTEGER} bytes, past which they are not exact.`,
+        { limit: Number.MAX_SAFE_INTEGER });
+    }
+    s += x;
+  }
+  return s;
+}
 
 function filesOf(index, files) {
   return { count: files.length, paths: files.slice(0, PATH_CAP).map((i) => `/${index.files[i].path}`) };
@@ -166,8 +184,8 @@ function headline(recommendations, totals, unverified) {
   const reviewRange = { min: sum(ranges.map((r) => r.prediction.min)), max: sum(ranges.map((r) => r.prediction.max)) };
   const structuralCount = recommendations.filter((r) => r.tier === 3).length;
   const share = totals.contentBytes > 0 ? (100 * safeBytes) / totals.contentBytes : 0;
-  const reviewMin = reviewExactBytes + reviewRange.min;
-  const reviewMax = reviewExactBytes + reviewRange.max;
+  const reviewMin = sum([reviewExactBytes, reviewRange.min]);
+  const reviewMax = sum([reviewExactBytes, reviewRange.max]);
   const parts = [];
   if (safeBytes > 0) parts.push(`${fmt(safeBytes)} (${share.toFixed(1)}%) can be removed with no change in behaviour.`);
   else if (unverified !== null) {
@@ -306,7 +324,7 @@ export function buildReport(result, options = {}) {
   for (const p of pkgs) {
     managers[p.manager] ??= { count: 0, bytes: 0 };
     managers[p.manager].count++;
-    managers[p.manager].bytes += p.measuredBytes;
+    managers[p.manager].bytes = sum([managers[p.manager].bytes, p.measuredBytes]);
   }
 
   const sourceLines = model ? model.text.split('\n') : [];

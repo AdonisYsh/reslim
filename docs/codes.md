@@ -16,7 +16,7 @@ release (see [Compatibility](json.md#compatibility)).
 
 | Code | When |
 | --- | --- |
-| `NOT_A_TAR` | A tar header is malformed: the checksum fails, a numeric field is beyond ±2^53, a size is negative or unsafe, a sparse map or sparse logical size is negative, unsafe or inconsistent. Also when a record is too large to hold: a sparse map or an old GNU sparse extension chain over 8 MiB, PAX global records over 256 or over 8 MiB together. `details.offset` is where; 0 means the stream is not a tar at all. |
+| `NOT_A_TAR` | A tar header is malformed: the checksum fails, a numeric field is beyond ±2^53, a size is negative or unsafe, a sparse map or sparse logical size is negative, unsafe or inconsistent. Also when a record is too large to hold: a PAX or GNU long-name extension record (a PAX global header too), a sparse map or an old GNU sparse extension chain over 8 MiB. `details.offset` is where; 0 means the stream is not a tar at all. |
 | `TRUNCATED_TAR` | The archive ends inside a header, an extension record or an entry's data. |
 | `NO_MANIFEST` | The archive holds no image (no `manifest.json` or `index.json` entry whose config and layers are all present). |
 | `MULTI_IMAGE_TAR` | The archive holds more than one image. Save one image per archive. |
@@ -26,7 +26,7 @@ release (see [Compatibility](json.md#compatibility)).
 | `HISTORY_JSON_INVALID` | The `docker history` listing given as input is not usable. |
 | `BASE_INSPECT_INVALID` | The base image inspect (`--base`) is not the `docker image inspect` output of an image. When the base was found from the Dockerfile's `FROM`, the run goes on without it. |
 | `NO_INPUT` | Neither an image archive nor a history listing was given to the engine. |
-| `IMAGE_TOO_LARGE` | A bound was passed: more than 5,000,000 file entries over all layers, more than 1000 layers, more than 100,000 members in the outer archive, outer member names adding up to more than 32 Mi characters, a file name over 4096 characters, or file names adding up to more than 256 Mi characters. `details.limit` is the bound. |
+| `IMAGE_TOO_LARGE` | A bound was passed: more than 2,000,000 file entries over all layers (a run takes about 750 bytes of memory per entry, so this keeps it within 2 GB), more than 1000 layers, more than 100,000 members in the outer archive (each member counts, also when a name repeats), outer member names adding up to more than 32 Mi (33,554,432) characters, a file name over 4096 characters, or file names adding up to more than 256 Mi characters. Also a byte total past 2^53 − 1 (9,007,199,254,740,991), where a number stops being exact: the regular files' sizes over the image, the layer tars, the layer blobs, or any total of the report. `details.limit` is the bound. |
 | `WHITEOUT_NAME_INVALID` | A whiteout whose name targets nothing, `.` or `..` (`.wh.`, `.wh..`, `.wh...`). containerd refuses to apply such a layer, so no image built from the archive runs. `details`: `offset`, `name`, `layer`, `blob`. |
 
 Errors that come from the command line, the input files or the sandbox (an
@@ -46,7 +46,7 @@ sometimes `details`.
 | --- | --- |
 | `TAR_TRAILING_DATA` | Non-zero bytes follow the end-of-archive marker. |
 | `TAR_NO_END_MARKER` | The stream ended without the two zero blocks. |
-| `TAR_PAX_INVALID` | A malformed PAX record; the rest of that PAX header is ignored. The first 20 are listed, then one more warning with `details.unlisted` (how many were not). |
+| `TAR_PAX_INVALID` | A malformed PAX record; the rest of that PAX header is ignored. A PAX global header is read only for this check: as in Go's archive/tar, which Docker and containerd use, its records change no entry. The first 20 are listed, then one more warning with `details.unlisted` (how many were not). |
 | `WHITEOUT_INVALID` | Whiteout, opaque or root entries that carry file data (`details.count`, `details.bytes`, `details.examples`). The bytes count toward the layer's size (`markerBytes`) but are no file in the image. |
 | `AUFS_PLINK_IGNORED` | Root-level `.wh..wh.aufs`, `.wh..wh.plnk` or `.wh..wh.orph` entries were dropped; their data still counts (`markerBytes`). |
 | `SPARSE_ENTRY` | Sparse files are counted at their logical size. |
@@ -63,7 +63,7 @@ sometimes `details`.
 
 | Code | Meaning |
 | --- | --- |
-| `PACKAGE_DB_UNPARSEABLE` | A package database could not be read. |
+| `PACKAGE_DB_UNPARSEABLE` | A package database could not be read. `details.reason` says why: `SYNTAX`, `BAD_VALUE`, `BAD_SHAPE`, `BAD_JSON`, `BAD_PATH`, `MISSING_FIELD`, `UNKNOWN_FIELD`, `DUPLICATE`, `NO_FINAL_NEWLINE` (the last line is not terminated, so the file was cut short), `NOT_TEXT`, `NOT_BYTES`, `TRUNCATED` (the copy kept was cut at its size limit), `GZIP` and `UNKNOWN_FORMAT`. |
 | `PACKAGE_FILES_UNKNOWN` | No file list was captured for a package, so its files are not attributed to it. |
 | `OWNERSHIP_CONFLICT` | A path is listed by more than one package. |
 | `APT_LOG_GZIP`, `APT_LOG_GZIP_FAILED`, `APT_LOG_GZIP_TOO_LARGE`, `APT_LOG_GZIP_BUDGET_EXCEEDED` | A gzip-compressed apt log was left compressed (it was not read at all, could not be decompressed, was over its size limit, or the total budget was used). |
@@ -73,8 +73,10 @@ sometimes `details`.
 | Code | Meaning |
 | --- | --- |
 | `HISTORY_UNRECONCILED` | The image history does not match its layers, so no Dockerfile line can be tied to a layer. |
+| `HISTORY_TRUNCATED` | Some commands in the `docker history` listing are cut short (`details.entries`), so they cannot be matched to Dockerfile lines by text. Use `docker history --no-trunc`. |
 | `HISTORY_SIZES_APPROXIMATE` | Layer sizes come from `docker history`, which rounds to 4 KiB blocks. |
 | `ALIGNMENT_MISMATCH`, `ALIGNMENT_PARTIAL` | The Dockerfile does not match the image history (no line-level findings), or only partly (lines edited after the build; those lines are left alone). |
+| `NO_DOCKERFILE` | No Dockerfile was given. This is no entry of `warnings[]`: it is the reason `--max-savings` and the headline give when the image hides bytes a rule could have acted on, so a saving may exist that reslim could not verify. |
 | `NO_FINAL_STAGE` | The Dockerfile has no `FROM`. |
 | `LAYER_EXPECTATION_MISMATCH` | An instruction was expected to produce (or not produce) a layer and the history says otherwise; the history is kept. |
 | `SHELL_SPLIT_UNCERTAIN` | A `RUN` uses a construct that is not split into commands; it is treated as one unit and no fix edits it. |

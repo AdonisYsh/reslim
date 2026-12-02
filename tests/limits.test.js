@@ -159,4 +159,29 @@ test('docs: docs/codes.md lists every error and warning code of the engine', asy
   const codes = await readFile(new URL('../docs/codes.md', import.meta.url), 'utf8');
   assert.deepEqual([...Object.values(ErrorCode), ...Object.values(WarningCode)].filter((c) => !codes.includes(`\`${c}\``)), [],
     'a code in engine/errors.js that docs/codes.md does not list');
+  // Codes written as literals where they are emitted (a warning made on the spot, a package-database reason, the
+  // savings check's NO_DOCKERFILE) have no entry in errors.js: every UPPER_SNAKE string literal of the engine is a
+  // code. rules.js holds environment variable names, and elf-sections.js reasons no report carries.
+  const { readdir } = await import('node:fs/promises');
+  const files = [];
+  for (const dir of ['../engine/', '../engine/pkgdb/']) {
+    for (const f of await readdir(new URL(dir, import.meta.url))) {
+      if (f.endsWith('.js') && !['rules.js', 'elf-sections.js'].includes(f)) files.push(new URL(dir + f, import.meta.url));
+    }
+  }
+  const emitted = new Set();
+  for (const file of files) {
+    for (const m of (await readFile(file, 'utf8')).matchAll(/'([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)'/g)) emitted.add(m[1]);
+  }
+  assert.ok(emitted.size >= 60 && emitted.has('HISTORY_TRUNCATED') && emitted.has('NO_DOCKERFILE'), `the engine's code literals were read: ${emitted.size}`);
+  assert.deepEqual([...emitted].filter((c) => !codes.includes(`\`${c}\``)), [],
+    'a code the engine emits that docs/codes.md does not list');
+});
+
+test('Dockerfile: the image runs no command, so linux/arm64 builds on an amd64 runner with no emulation', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { readFile } = await import('node:fs/promises');
+  const text = await readFile(new URL('../Dockerfile', import.meta.url), 'utf8');
+  assert.deepEqual(text.split('\n').filter((line) => /^\s*RUN\b/i.test(line)), [],
+    'a RUN needs QEMU for linux/arm64 in release.yml; copy files with COPY --from instead');
 });

@@ -1059,3 +1059,81 @@ test('cli: a layer is inflated as it is read, never read whole ahead of the infl
     for (;;) if ((await r.read()).done) break;
   });
 });
+
+test('cli: SIGINT and SIGTERM while the command is still loading end with 130 and 143, not by the signal', async (t) => {
+  if (!isNode || process.platform === 'win32') t.skip('Node on a POSIX system only');
+  const { spawn } = await import('node:child_process');
+  const { mkdtemp, rm, writeFile } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const bin = fileURLToPath(new URL('../bin/reslim.mjs', import.meta.url));
+  const archive = fileURLToPath(new URL('../fixtures/real/run.tar', import.meta.url));
+  const dir = await mkdtemp(join(tmpdir(), 'reslim-test-'));
+  try {
+    // Node's own start-up (before any script) takes a signal by its default: nothing in bin/reslim.mjs can hold that. This
+    // preload says so when bin/reslim.mjs is about to import cli/supervise.mjs (it installs its error handlers just before),
+    // and the signals go out at fixed delays after that: while that is imported, and then while it starts.
+    const ready = join(dir, 'ready.mjs');
+    await writeFile(ready, "let said = false;\nprocess.on('newListener', (name) => { if (name === 'unhandledRejection' && !said) { said = true; process.stderr.write('\\u0001'); } });\n");
+    const run = (signal, delay) => new Promise((resolve) => {
+      const child = spawn(process.execPath, ['--import', ready, bin, archive], {
+        cwd: dir, stdio: ['ignore', 'pipe', 'pipe'], env: { PATH: process.env.PATH ?? '', TMPDIR: dir },
+      });
+      let err = '';
+      let sent = false;
+      let timer = null;
+      child.stdout.resume();
+      child.stderr.on('data', (d) => {
+        err += d;
+        if (!sent && err.includes('\u0001')) {
+          sent = true;
+          timer = setTimeout(() => child.kill(signal), delay);
+        }
+      });
+      // A run that was over before the signal was sent says nothing about it.
+      child.on('close', (code, by) => { clearTimeout(timer); resolve({ code, by, err, sent, late: timer !== null && code !== 130 && code !== 143 }); });
+    });
+    let checked = 0;
+    for (const [signal, want] of [['SIGINT', 130], ['SIGTERM', 143]]) {
+      for (const delay of [0, 5, 20, 50, 100]) {
+        const r = await run(signal, delay);
+        assert.ok(r.sent, `${signal} +${delay} ms: the command never started: ${r.err}`);
+        assert.equal(r.by, null, `${signal} +${delay} ms: killed by ${r.by}`);
+        if (r.late && delay > 0) continue;
+        assert.equal(r.code, want, `${signal} +${delay} ms: ${r.err}`);
+        checked++;
+      }
+    }
+    assert.ok(checked >= 6, `only ${checked} of 10 runs were stopped by their signal`);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}, { timeoutMs: 120_000 });
+
+test('cli: the work directory of the in-process main() is one sweep() never takes for its own', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { mkdir, mkdtemp, rm, stat, writeFile } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { makeWorkdir } = await import('../cli/acquire.mjs');
+  const { sweep } = await import('../cli/supervise.mjs');
+  const parent = await mkdtemp(join(tmpdir(), 'reslim-test-'));
+  const saved = process.env.TMPDIR;
+  try {
+    process.env.TMPDIR = parent;
+    const work = await makeWorkdir();
+    assert.equal(work.dir.startsWith(join(parent, 'reslim-main-')), true, work.dir);
+    // Not a name sweep() goes by, so that even an owner file for a dead process in it does not get it removed.
+    await mkdir(join(work.dir, 'work'));
+    await writeFile(join(work.dir, 'owner.json'), JSON.stringify({ pid: 2 ** 22 + 1, host: 'x', pidns: null, started: 0, until: 1 }));
+    assert.deepEqual(await sweep(parent, Date.now() + 10 ** 9), []);
+    assert.ok((await stat(work.dir)).isDirectory());
+    await work.cleanup();
+    await assert.rejects(() => stat(work.dir), /ENOENT/);
+  } finally {
+    if (saved === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = saved;
+    await rm(parent, { recursive: true, force: true });
+  }
+});

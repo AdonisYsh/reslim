@@ -348,9 +348,14 @@ export async function findEngine(preferred) {
   return null;
 }
 
-/** A directory for spooled archives, for a run without the supervisor (which makes and removes its own). */
+/**
+ * A directory for spooled archives, for a run without the supervisor (which makes and removes its own, with an owner file
+ * that cli/supervise.mjs sweep() goes by). Only the in-process main() of cli/main.mjs uses this one, and removes it in its
+ * finally and on SIGINT or SIGTERM. It has no owner file and a name sweep() does not match (`reslim-` and six characters),
+ * so that sweep() never mistakes it for one of its own.
+ */
 export async function makeWorkdir() {
-  const dir = await mkdtemp(join(tmpdir(), 'reslim-'));
+  const dir = await mkdtemp(join(tmpdir(), 'reslim-main-'));
   return { dir, cleanup: () => rm(dir, { recursive: true, force: true }) };
 }
 

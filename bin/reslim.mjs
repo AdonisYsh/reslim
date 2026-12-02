@@ -3,6 +3,18 @@
 // Its exit code is 0, 1, 2 or 3, and 1 only ever means "a check failed": whatever
 // goes wrong in this process ends as 3, never as Node's own 1.
 
+// A SIGINT or SIGTERM from the first line on ends the run with 130 or 143 (128 + the signal, as a shell reports it), never by
+// the signal itself: the 80 ms or so that loading cli/supervise.mjs below takes is a window in which Node's default would kill
+// the process. Nothing exists to clean up yet. Once supervise() has installed its own handlers (they stop the analysis, remove
+// its temporary directory and end with the same codes) these step aside: they stay installed, so that there is no moment with
+// neither, and do nothing while another listener is there.
+for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143]]) {
+  process.on(signal, () => {
+    if (process.listenerCount(signal) > 1) return;
+    process.exit(code);
+  });
+}
+
 // 22.22, 24.13 and 25.3, January 2026's security releases (CVE-2025-55130): an older permission model lets the analysis
 // make a symbolic link to a directory it may read, and climb out of its grants through it (Node 23 never had the fix).
 // cli/supervise.mjs's probeLinks is what holds; this says so first. They have module.registerHooks for the analysis

@@ -268,7 +268,9 @@ test('rules: a cache mount also saves the cache files a later step deletes but t
     ['RUN /bin/sh -c npm ci && npm cache clean --force', (b) => b.whiteout('root/.npm/_cacache/content-v2').file('node_modules/x/i.js', 'x')],
   ]);
   const mount = recommendations.find((r) => r.rule === 'cache-mount' && r.instructions.length === 1);
-  assert.equal(mount.level, 'safe');
+  // The later `npm ci` may read what the first RUN cached: a review item, with the same rewrite and number.
+  assert.equal(mount.level, 'review');
+  assert.match(mount.breakage, /The RUN on line 4 resolves packages with the tool/);
   assert.deepEqual(mount.prediction, { kind: 'exact', bytes: 3_020_000 });
   assert.ok(mount.evidence.some((e) => /more is deleted by line 4/.test(e)));
   // The merge that would save the same bytes cannot be automated (a COPY sits between): it counts nothing twice.
@@ -382,4 +384,133 @@ test('rules: poetry gets --without dev, and no rewrite when the Dockerfile pins 
   const r = old.one('remove-dev-deps');
   assert.equal(r.rewrite, null);
   assert.ok(r.evidence.includes('No automatic rewrite: the Dockerfile pins a Poetry older than 1.2, which has no --without.'), r.evidence.join(' / '));
+});
+
+test('rules: a later RUN that reads the apt lists with any apt program, or by path, is merged with the update; dpkg is not a reader', async () => {
+  const install = ['RUN /bin/sh -c apt-get update && apt-get install -y hello', (b) => b.file(LISTS, 'L'.repeat(5000)).file('usr/bin/hello', 'h')];
+  const df = (later) => `FROM base:1\nRUN apt-get update && apt-get install -y hello\nRUN ${later}\n`;
+  const after = async (later) => (await advise(df(later), [install, [`RUN /bin/sh -c ${later}`, (b) => b.file('policy.txt', 'p')]])).one('clean-apt-same-run');
+  // audit a4: `apt-cache policy` answers from the lists (priority 500 with them, 100 without).
+  for (const later of ['apt-cache policy hello > /policy.txt', 'apt-mark hold hello > /policy.txt', 'sh -c \'apt-cache show hello\' > /policy.txt',
+    'cat /var/lib/apt/lists/*Packages > /policy.txt', 'aptitude search hello > /policy.txt', '$APT show hello > /policy.txt']) {
+    const r = await after(later);
+    assert.equal(r.level, 'safe', later);
+    assert.equal(r.rewrite.replacement, `RUN apt-get update && apt-get install -y hello \\\n && ${later} \\\n && rm -rf /var/lib/apt/lists/*`, later);
+    assert.ok(r.evidence.some((e) => /^The RUN on line 3 reads these lists/.test(e)), r.evidence.join(' / '));
+  }
+  // dpkg reads /var/lib/dpkg, apt-config only configuration, rm reads nothing: the cleanup stays in the first RUN.
+  for (const later of ['dpkg-query -W > /policy.txt', 'apt-config dump > /policy.txt', 'echo deb file:/r ./ > /etc/apt/sources.list.d/l.list']) {
+    assert.equal((await after(later)).rewrite.replacement, 'RUN apt-get update && apt-get install -y hello \\\n && rm -rf /var/lib/apt/lists/*', later);
+  }
+  // Not mergeable (a COPY between): reported, not rewritten.
+  const apart = await advise('FROM base:1\nRUN apt-get update && apt-get install -y hello\nCOPY a /a\nRUN apt-cache policy hello > /policy.txt\n',
+    [install, ['COPY a /a', (b) => b.file('a', 'a')], ['RUN /bin/sh -c apt-cache policy hello > /policy.txt', (b) => b.file('policy.txt', 'p')]]);
+  const held = apart.one('clean-apt-same-run');
+  assert.deepEqual([held.level, held.rewrite], ['review', null]);
+});
+
+test('rules: a stage built FROM the one that downloads the index, or a COPY --from of it, keeps the index cleanup a review item', async () => {
+  const install = ['RUN /bin/sh -c apt-get update && apt-get install -y hello', (b) => b.file(LISTS, 'L'.repeat(5000)).file('usr/bin/hello', 'h')];
+  const head = 'FROM base:1 AS base\nRUN apt-get update && apt-get install -y hello\n';
+  const side = await advise(`${head}FROM base AS test\nRUN apt-get install -y git\nFROM base\n`, [install]);
+  const r = side.one('clean-apt-same-run');
+  assert.deepEqual([r.level, r.rewrite], ['review', null]);
+  assert.ok(r.evidence.some((e) => /the RUN on line 4, in the stage test built from this one, reads it, so the package lists cannot be removed/.test(e)), r.evidence.join(' / '));
+  // A side stage that refreshes the lists first needs nothing from this one.
+  const fresh = await advise(`${head}FROM base AS test\nRUN apt-get update && apt-get install -y git\nFROM base\n`, [install]);
+  assert.equal(fresh.one('clean-apt-same-run').level, 'safe');
+  const copied = await advise(`${head}FROM alpine:3 AS other\nCOPY --from=base /var/lib/apt /lists\nFROM base\n`, [install]);
+  const c = copied.one('clean-apt-same-run');
+  assert.deepEqual([c.level, c.rewrite], ['review', null]);
+  assert.ok(c.evidence.some((e) => /the COPY on line 4 takes \/var\/lib\/apt from the stage base/.test(e)), c.evidence.join(' / '));
+  const elsewhere = await advise(`${head}FROM alpine:3 AS other\nCOPY --from=base /usr/bin/hello /hello\nFROM base\n`, [install]);
+  assert.equal(elsewhere.one('clean-apt-same-run').level, 'safe');
+});
+
+test('rules: apk and rpm readers: apk policy and repoquery are merged; apk add --no-cache does not refresh the index for the RUNs after it', async () => {
+  const index = (b) => b.file('var/cache/apk/APKINDEX.1.tar.gz', 'I'.repeat(3000));
+  const policy = await advise('FROM base:1\nRUN apk update\nRUN apk policy curl > /p\n',
+    [['RUN /bin/sh -c apk update', index], ['RUN /bin/sh -c apk policy curl > /p', (b) => b.file('p', 'p')]]);
+  assert.equal(policy.one('clean-apk-cache').rewrite.replacement, 'RUN apk update \\\n && apk policy curl > /p \\\n && rm -rf /var/cache/apk/*');
+  const nocache = await advise('FROM base:1\nRUN apk update\nRUN apk add --no-cache tini\nRUN apk add curl\n', [['RUN /bin/sh -c apk update', index],
+    ['RUN /bin/sh -c apk add --no-cache tini', (b) => b.file('sbin/tini', 't')], ['RUN /bin/sh -c apk add curl', (b) => b.file('usr/bin/curl', 'c')]]);
+  assert.equal(nocache.one('clean-apk-cache').rewrite.replacement,
+    'RUN apk update \\\n && apk add --no-cache tini \\\n && apk add curl \\\n && rm -rf /var/cache/apk/*');
+  // apk del reads only the installed database.
+  const del = await advise('FROM base:1\nRUN apk update\nRUN apk del curl\n',
+    [['RUN /bin/sh -c apk update', index], ['RUN /bin/sh -c apk del curl', (b) => b.file('etc/apk/world', 'x')]]);
+  assert.equal(del.one('clean-apk-cache').rewrite.replacement, 'RUN apk update \\\n && rm -rf /var/cache/apk/*');
+
+  const rpm = await advise('FROM base:1\nRUN dnf -y makecache\nRUN repoquery gcc > /q\n', [
+    ['RUN /bin/sh -c dnf -y makecache', (b) => b.file('var/cache/libdnf5/fedora/repodata/primary.xml.zck', 'M'.repeat(6000))],
+    ['RUN /bin/sh -c repoquery gcc > /q', (b) => b.file('q', 'q')]]);
+  assert.equal(rpm.one('clean-rpm-cache').rewrite.replacement, 'RUN dnf -y makecache \\\n && repoquery gcc > /q \\\n && rm -rf /var/cache/libdnf5/*');
+});
+
+test('rules: a cache a later step reads, or one holding the build\'s own outputs, is a review item', async () => {
+  // audit m6: an artifact `mvn install` put in ~/.m2/repository, resolved by the next RUN.
+  const m2 = (b) => b.file('root/.m2/repository/com/acme/common/1.0/common-1.0.bin', 'A'.repeat(200_000)).file('installed.txt', 'i');
+  const installed = 'mkdir -p /root/.m2/repository/com/acme/common/1.0 && head -c 200000 /dev/urandom > /root/.m2/repository/com/acme/common/1.0/common-1.0.bin';
+  const resolve = 'cp /root/.m2/repository/com/acme/common/1.0/common-1.0.bin /app.bin';
+  const m6 = await advise(`FROM base:1\nRUN ${installed}\nRUN ${resolve}\n`,
+    [[`RUN /bin/sh -c ${installed}`, m2], [`RUN /bin/sh -c ${resolve}`, (b) => b.file('app.bin', 'A'.repeat(200_000))]]);
+  const r = m6.one('cache-mount');
+  assert.equal(r.level, 'review');
+  assert.equal(r.autoFix, false);
+  assert.match(r.breakage, /The RUN on line 3 resolves packages with the tool or names the directory/);
+  assert.match(r.breakage, /\/root\/\.m2\/repository also holds what the build itself put there/);
+  // Alone, rm -rf of ~/.m2/repository is still a review item: it may hold what only this build made.
+  const alone = await advise(`FROM base:1\nRUN ${installed}\n`, [[`RUN /bin/sh -c ${installed}`, m2]]);
+  const a = alone.one('cache-mount');
+  assert.equal(a.level, 'review');
+  assert.ok(!/line 3/.test(a.breakage), a.breakage);
+  // A cache mount keeps the files for the next build on this builder: with mvn in view and nothing reading it later, safe.
+  const mounted = await advise('FROM base:1\nRUN mvn -B install\n', [['RUN /bin/sh -c mvn -B install', m2]]);
+  assert.equal(mounted.one('cache-mount').level, 'safe');
+  const reread = await advise('FROM base:1\nRUN mvn -B install\nRUN mvn -o -B package\n',
+    [['RUN /bin/sh -c mvn -B install', m2], ['RUN /bin/sh -c mvn -o -B package', (b) => b.file('app.jar', 'j')]]);
+  assert.equal(reread.one('cache-mount').level, 'review');
+
+  const npm = (b) => b.file('root/.npm/_cacache/content-v2/sha512/aa/x', 'C'.repeat(200_000)).file('app/index.js', 'x');
+  const later = async (run) => (await advise(`FROM base:1\nRUN npm ci\nRUN ${run}\n`,
+    [['RUN /bin/sh -c npm ci', npm], [`RUN /bin/sh -c ${run}`, (b) => b.file('app/dist.js', 'd')]])).one('cache-mount').level;
+  // Running scripts reads nothing of the download cache; resolving packages does.
+  for (const run of ['npm run build', 'npm test', 'node build.js', 'npm --prefix /app run build', 'sh -c \'npm run build && node x.js\'', 'yarn build']) {
+    assert.equal(await later(run), 'safe', run);
+  }
+  for (const run of ['npm install', 'npm i left-pad', 'npx tsc', 'npm --prefix /app ci', 'sh -c \'npm run build && npm install\'', 'xargs npm < list',
+    'npm $CMD', '$NPM run build', 'yarn', 'pnpm add x', 'ls /root/.npm/_cacache > /x']) {
+    assert.equal(await later(run), 'review', run);
+  }
+  // Removing it again later, or a step of another tool, reads nothing of it.
+  const other = await advise('FROM base:1\nRUN npm ci\nRUN echo ok > /ok\n', [['RUN /bin/sh -c npm ci', npm], ['RUN /bin/sh -c echo ok > /ok', (b) => b.file('ok', 'o')]]);
+  assert.equal(other.one('cache-mount').level, 'safe');
+  // Another stage takes it out of this one.
+  const taken = await advise('FROM base:1 AS build\nRUN npm ci\nFROM base:1 AS copy\nCOPY --from=build /root /r\nFROM build\n', [['RUN /bin/sh -c npm ci', npm]]);
+  const t = taken.one('cache-mount');
+  assert.equal(t.level, 'review');
+  assert.match(t.breakage, /The COPY on line 4 takes \/root from the stage build/);
+});
+
+test('rules: remove-compilers purges toolchain packages by name, and nothing when another package it counts is not one', async () => {
+  const status = (names) => names.map((n) => `Package: ${n}\nStatus: install ok installed\nVersion: 1\nArchitecture: amd64\n\n`).join('');
+  const files = {
+    'gcc-12': ['usr/bin/gcc-12', 'G'],
+    'gccgo-12': ['usr/lib/gcc/x86_64-linux-gnu/12/go1', 'O'],
+    'libgcc-plugin': ['usr/lib/gcc/x86_64-linux-gnu/12/plugin/p.so', 'P'],
+  };
+  const purge = async (names) => {
+    const run = `apt-get install -y ${names.join(' ')}`;
+    const { one } = await advise(`FROM base:1\nRUN ${run}\nCMD ["/app"]\n`, [[`RUN /bin/sh -c ${run}`, (b) => {
+      b.file('var/lib/dpkg/status', status(names));
+      for (const n of names) b.file(`var/lib/dpkg/info/${n}.list`, `/${files[n][0]}\n`).file(files[n][0], files[n][1].repeat(50_000));
+    }], ['CMD ["/app"]', null]]);
+    return one('remove-compilers');
+  };
+  // gccgo-12 is a gcc front end: a toolchain package by name.
+  assert.match((await purge(['gcc-12', 'gccgo-12'])).rewrite?.replacement ?? '', / && apt-get purge -y --auto-remove gcc-12 gccgo-12$/);
+  // libgcc-plugin is counted for its file under usr/lib/gcc, and its bytes are claimed: a purge without it removes less.
+  const r = await purge(['gcc-12', 'gccgo-12', 'libgcc-plugin']);
+  assert.equal(r.rewrite, null);
+  assert.ok(r.evidence.some((e) => /libgcc-plugin is counted for a file under a toolchain directory but is no compiler package by name/.test(e)), r.evidence.join(' / '));
 });

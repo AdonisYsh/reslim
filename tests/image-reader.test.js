@@ -803,3 +803,18 @@ test('image-reader: the outer tar\'s member names are bounded in total', async (
   assert.equal(err?.code, 'IMAGE_TOO_LARGE');
   assert.match(err.message, /member names/);
 }, { timeoutMs: 60_000 });
+
+test('image-reader: the outer tar\'s members are counted, not their distinct names', async () => {
+  // A name written again replaces its earlier entry, but each member is still a header to read.
+  const block = headerBlock({ name: 'same', size: 0 });
+  const members = (n) => {
+    const bytes = new Uint8Array((n + 2) * 512);
+    for (let i = 0; i < n; i++) bytes.set(block, i * 512);
+    return bytesToSource(bytes, { chunkSize: 1024 });
+  };
+  const over = await indexImage(members(100_001), {}).then(() => null, (e) => e);
+  assert.deepEqual([over?.code, over?.details.limit], ['IMAGE_TOO_LARGE', 100_000]);
+  assert.match(over.message, /more than 100000 archive members/);
+  const at = await indexImage(members(100_000), {}).then(() => null, (e) => e);
+  assert.equal(at?.code, 'NO_MANIFEST', '100,000 members are within the bound');
+}, { timeoutMs: 120_000 });

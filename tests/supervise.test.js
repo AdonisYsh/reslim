@@ -239,10 +239,18 @@ test('sweep: only a directory of a run that has ended, as a run lays it out, wit
   const { mkdir, readFile, readdir, symlink, writeFile } = await import('node:fs/promises');
   const { spawnSync } = await import('node:child_process');
   const { join } = await import('node:path');
-  const { OWNER_FILE, SWEEP_AFTER_MS, makeSandbox, sweep } = await import('../cli/supervise.mjs');
+  const { OWNER_FILE, REUSE_SLACK_MS, SWEEP_AFTER_MS, makeSandbox, processStart, sweep } = await import('../cli/supervise.mjs');
   const box = await tempDir();
   const elsewhere = await tempDir();
   try {
+    // When a process started, from /proc: this one a moment ago (it has run these tests since), one that is gone not at all.
+    const self = await processStart(process.pid);
+    if (process.platform !== 'linux') assert.equal(self, null);
+    else if (self !== null) {
+      const ms = Date.now() - self;
+      assert.ok(ms > -REUSE_SLACK_MS && ms < process.uptime() * 1000 + REUSE_SLACK_MS, `started ${ms} ms ago, up ${process.uptime()} s`);
+    }
+    assert.equal(await processStart(spawnSync(process.execPath, ['-e', '']).pid), null);
     const mine = await makeSandbox(box.dir);
     const owner = JSON.parse(await readFile(join(mine.base, OWNER_FILE), 'utf8'));
     assert.equal(owner.pid, process.pid);
@@ -259,21 +267,46 @@ test('sweep: only a directory of a run that has ended, as a run lays it out, wit
       return at;
     };
     const now = Date.now();
-    const gone = [
+    const old = now - SWEEP_AFTER_MS - 1000;
+    // On Linux without /proc this process's PID namespace is not known: a PID then says nothing, only the age counts.
+    const known = owner.pidns !== null || process.platform !== 'linux';
+    const byPid = [
       await lay('reslim-dead01', { pid: ended }, ['outside', `.root-${'0'.repeat(16)}`]),
       // This process's PID, and not one of its directories: an earlier process's with the same PID.
       await lay('reslim-reuse1', {}),
-      // Its time limit ended long ago: whatever has its PID now is not that run.
-      await lay('reslim-stale1', { pid: process.ppid, until: now - SWEEP_AFTER_MS - 1000 }),
-      await lay('reslim-stale2', { pid: process.ppid, host: 'elsewhere', started: now - SWEEP_AFTER_MS - 1000 }),
+    ];
+    // A live process that started after the run said it began is not that run: its PID was used again (Linux, from /proc).
+    const parentStart = known ? await processStart(process.ppid) : null;
+    if (process.platform === 'linux' && known) assert.ok(parentStart !== null, 'this Linux has /proc');
+    const reused = parentStart === null ? [] : [
+      await lay('reslim-reuse2', { pid: process.ppid, started: parentStart - 600_000, until: null }),
+      await lay('reslim-reuse3', { pid: process.ppid, started: parentStart - REUSE_SLACK_MS - 2000, until: now + 60_000 }),
+    ];
+    const gone = [
+      ...(known ? byPid : []),
+      ...reused,
+      await lay('reslim-dead02', { pid: ended, until: old }),
+      // Another host's or container's (or one whose namespace is not known) whose time limit ended long ago: its PID says nothing.
+      await lay('reslim-stale2', { pid: process.ppid, host: 'elsewhere', started: old }),
+      await lay('reslim-stale3', { pid: process.ppid, pidns: 'pid:[1]', until: old }),
+      ...(process.platform === 'linux' && owner.pidns !== null ? [await lay('reslim-stale4', { pid: process.ppid, pidns: null, started: old })] : []),
     ];
     const kept = [
       mine.base,
+      ...(known ? [] : byPid),
       await lay('reslim-alive1', { pid: process.ppid }),
       await lay('reslim-alive2', { pid: process.ppid, until: now - 1000 }),
+      // A run of this host still going is kept however old: --timeout 0 (no `until`; the later sweep below), or one past its
+      // time limit; its process started before it said it began, or within REUSE_SLACK_MS after (whole seconds in /proc).
+      ...(known ? [await lay('reslim-alive3', { pid: process.ppid, until: null }),
+        await lay('reslim-alive4', { pid: process.ppid, until: old })] : []),
+      ...(parentStart === null ? [] : [await lay('reslim-alive5', { pid: process.ppid, started: parentStart + 3_600_000, until: null }),
+        await lay('reslim-alive6', { pid: process.ppid, started: parentStart - REUSE_SLACK_MS + 2000, until: null })]),
       // Another host's or container's: its PID means nothing here.
       await lay('reslim-other1', { pid: ended, host: 'elsewhere' }),
       await lay('reslim-other2', { pid: ended, pidns: 'pid:[1]' }),
+      // On Linux, a namespace not known is not this one.
+      ...(process.platform === 'linux' && owner.pidns !== null ? [await lay('reslim-other3', { pid: ended, pidns: null })] : []),
       await lay('reslim-noown1', null),
       await lay('reslim-badow1', '{"pid": 1'),
       await lay('reslim-badow2', { pid: -1 }),
@@ -297,8 +330,12 @@ test('sweep: only a directory of a run that has ended, as a run lays it out, wit
     assert.deepEqual((await sweep(box.dir, now)).sort(), gone.sort());
     assert.deepEqual((await readdir(box.dir)).sort(), kept.map((p) => p.slice(box.dir.length + 1)).sort());
     assert.deepEqual(await readdir(target), [OWNER_FILE]);
-    // Its own directory goes too, once its time is long over.
-    assert.ok((await sweep(box.dir, now + SWEEP_AFTER_MS + 60_000)).includes(mine.base));
+    // Its own directory stays however late it is: this run is still going.
+    const later = await sweep(box.dir, now + SWEEP_AFTER_MS + 60_000);
+    if (known) {
+      for (const at of [mine.base, box.path('reslim-alive1'), box.path('reslim-alive3')]) assert.ok(!later.includes(at), `${at}: ${later.join(', ')}`);
+    }
+    else assert.ok(later.includes(mine.base));
     assert.deepEqual(await sweep(box.path('missing')), []);
   } finally {
     await box.remove();
@@ -405,3 +442,100 @@ test('sweep: removeSandboxesSync removes what makeSandbox made and was not remov
     await box.remove();
   }
 });
+
+test('sweep: a directory put where one from makeSandbox was is neither removed nor used (removeSandbox, removeSandboxesSync, sandboxIntact)', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { mkdir, readdir, rename, writeFile } = await import('node:fs/promises');
+  const { join } = await import('node:path');
+  const { makeSandbox, removeSandbox, removeSandboxesSync, sandboxIntact } = await import('../cli/supervise.mjs');
+  const box = await tempDir();
+  try {
+    assert.equal(await sandboxIntact(box.dir), false, 'not one of makeSandbox\'s');
+    await writeFile(box.path('mine'), 'keep\n');
+    await removeSandbox(box.dir);
+    assert.deepEqual(await readdir(box.dir), ['mine'], 'what makeSandbox did not make is not removed');
+    for (const remove of [removeSandbox, async () => removeSandboxesSync()]) {
+      const made = await makeSandbox(box.dir);
+      assert.equal(await sandboxIntact(made.base), true);
+      // Moved away, and another directory put at its path, with something of the user's in it.
+      const moved = box.path(`moved-${remove.name || 'sync'}`);
+      await rename(made.base, moved);
+      await mkdir(made.base);
+      await writeFile(join(made.base, 'precious'), 'keep\n');
+      assert.equal(await sandboxIntact(made.base), false);
+      await remove(made.base);
+      assert.deepEqual(await readdir(made.base), ['precious'], 'the directory put in its place is left');
+      assert.ok((await readdir(moved)).includes('owner.json'), 'and the moved one is not followed');
+      // Once let go of, it is not this process's any more: not removed later either.
+      removeSandboxesSync();
+      assert.deepEqual(await readdir(made.base), ['precious']);
+    }
+  } finally {
+    await box.remove();
+  }
+});
+
+test('supervise: a TMPDIR that is not safe to remove from, or whose path has a "*", is refused (exit 2) before anything is probed or swept', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { chmod, mkdir, readFile, writeFile } = await import('node:fs/promises');
+  const { spawnSync } = await import('node:child_process');
+  const { join } = await import('node:path');
+  const { OWNER_FILE, UNWRAPPED, makeSandbox, removeSandbox, sharedTmpdir, supervise, tmpdirProblem } = await import('../cli/supervise.mjs');
+  // Who else may rename what is put in a directory: anybody it lets write, without the sticky bit.
+  for (const mode of [0o40700, 0o40755, 0o41777, 0o41770, 0o41702]) assert.equal(sharedTmpdir(mode), false, mode.toString(8));
+  for (const mode of [0o40777, 0o40770, 0o40702, 0o40720]) assert.equal(sharedTmpdir(mode), true, mode.toString(8));
+  const box = await tempDir();
+  try {
+    await writeFile(box.path('image.tar'), 'x');
+    assert.equal(await tmpdirProblem(box.dir), null);
+    // A directory laid out as a run's that ended: a sweep there would remove it.
+    const sample = await makeSandbox(box.dir);
+    const owner = JSON.parse(await readFile(join(sample.base, OWNER_FILE), 'utf8'));
+    await removeSandbox(sample.base);
+    const ended = spawnSync(process.execPath, ['-e', '']).pid;
+    const deadIn = async (dir) => {
+      await mkdir(join(dir, 'reslim-dead01'));
+      await writeFile(join(dir, 'reslim-dead01', OWNER_FILE), JSON.stringify({ ...owner, pid: ended }));
+      return join(dir, 'reslim-dead01', OWNER_FILE);
+    };
+    /** A run with TMPDIR `tmp` (the link probe this Node's own: it is not to be reached), its exit code and what it printed. */
+    const run = async (tmp) => {
+      const stderr = sink();
+      const code = await withTmpdir(tmp, () => supervise([box.path('image.tar')], { stdout: sink(), stderr, wrapper: UNWRAPPED }));
+      return { code, err: stderr.text };
+    };
+    const exists = async (path) => readFile(path).then(() => true, () => false);
+    if (process.platform !== 'win32') {
+      // Node's permission model reads a "*" as a wildcard: said as it is, not as a probe that failed.
+      const starred = box.path('a*b');
+      await mkdir(starred);
+      const left = await deadIn(starred);
+      const r = await run(starred);
+      assert.equal(r.code, 2, r.err);
+      assert.match(r.err, /^reslim: the temporary directory .*a\*b has a "\*" in its path, which Node's permission model reads as a wildcard; set TMPDIR to a directory whose path has none\.\n$/);
+      assert.ok(await exists(left), 'nothing swept there');
+      // Writable by others without the sticky bit: refused; with it (as /tmp is), used.
+      for (const [mode, refused] of [[0o777, true], [0o770, true], [0o702, true], [0o1777, false], [0o1770, false], [0o700, false]]) {
+        const dir = box.path(`m${mode.toString(8)}`);
+        await mkdir(dir);
+        const dead = await deadIn(dir);
+        await chmod(dir, mode);
+        const got = await run(dir);
+        if (refused) {
+          assert.equal(got.code, 2, `${mode.toString(8)}: ${got.err}`);
+          assert.match(got.err, new RegExp(`^reslim: the temporary directory .*m${mode.toString(8)} can be written by other users \\(mode 0${mode.toString(8)}\\) `
+            + 'and has no sticky bit: they could swap what this run removes there for something of yours\\. Set TMPDIR to a private directory '
+            + '\\(yours, mode 700\\), or one with the sticky bit such as /tmp\\.\\n$'));
+          assert.ok(await exists(dead), `${mode.toString(8)}: nothing swept there`);
+        } else {
+          assert.ok(!/temporary directory/.test(got.err), `${mode.toString(8)}: ${got.err}`);
+          // (A PID says nothing on Linux without /proc: only its age counts there.)
+          if (owner.pidns !== null || process.platform !== 'linux') assert.ok(!await exists(dead), `${mode.toString(8)}: swept`);
+        }
+        await chmod(dir, 0o700);
+      }
+    }
+  } finally {
+    await box.remove();
+  }
+}, { timeoutMs: 60_000 });

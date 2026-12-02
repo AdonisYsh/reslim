@@ -96,7 +96,7 @@ test('tar-reader: ustar prefix field joins long names', async () => {
   assert.equal(entries[0].header.name, name);
 });
 
-test('tar-reader: PAX path, linkpath, mtime, uid/gid, other records, global headers', async () => {
+test('tar-reader: PAX path, linkpath, mtime, uid/gid, other records; global headers apply to nothing', async () => {
   const long = `${'p/'.repeat(20)}${'q'.repeat(120)}`;
   const target = `${'t/'.repeat(80)}target`;
   const tb = new TarBuilder({ format: 'pax' });
@@ -113,10 +113,10 @@ test('tar-reader: PAX path, linkpath, mtime, uid/gid, other records, global head
   assert.equal(a.header.mtime, 1700000000.25);
   assert.equal(a.header.uid, 4294967296);
   assert.equal(a.header.gid, 70000);
-  assert.deepEqual(a.header.pax, { comment: 'global note', 'SCHILY.xattr.user.a': 'g', uname: 'someone' });
+  assert.deepEqual(a.header.pax, { uname: 'someone' }, 'no global record reaches an entry');
   assert.equal(b.header.linkname, target);
-  assert.deepEqual(b.header.pax, { comment: 'global note', 'SCHILY.xattr.user.a': 'g' });
-  assert.deepEqual(c.header.pax, {}, 'empty values unset global records');
+  assert.deepEqual(b.header.pax, {});
+  assert.deepEqual(c.header.pax, {});
   assert.equal(a.offset, 1024 + 1024, 'offset is the entry header after the PAX blocks');
   assert.deepEqual(warnings, []);
 });
@@ -599,20 +599,43 @@ test('tar-reader: a PAX 1.0 sparse map with a huge count, or longer than 8 MiB, 
   assert.deepEqual(entries[0].body, expectedSparse(30000, map, data));
 });
 
-test('tar-reader: PAX global records are bounded; invalid PAX values are listed up to 20', async () => {
-  const globalHeader = (records) => {
+test('tar-reader: PAX global headers are metadata, as in Go; invalid PAX values are listed up to 20', async () => {
+  const globalHeader = (records, name = 'pax_global_header') => {
     const body = paxBody(records);
-    return concatBytes([headerBlock({ name: 'pax_global_header', typeflag: 'g', size: body.length }), padded(body)]);
+    return concatBytes([headerBlock({ name, typeflag: 'g', size: body.length }), padded(body)]);
   };
-  const records = (n, from = 0) => Object.fromEntries(Array.from({ length: n }, (_, i) => [`k${from + i}`, 'v']));
   const end = new Uint8Array(1024);
-  const file = new TarBuilder().file('f', 'F').bytes({ endBlocks: 0 });
-  // 256 records in force, also when spread over several headers, and a removed record frees its place.
-  const ok = await readAll(concatBytes([globalHeader(records(200)), globalHeader({ ...records(56, 200), k0: '' }), globalHeader({ k0: 'back' }), file, end]));
-  assert.equal(Object.keys(ok.entries[0].header.pax).length, 256);
-  const err = await assert.rejects(readAll(concatBytes([globalHeader(records(200)), globalHeader(records(57, 200)), file, end])),
-    { code: 'NOT_A_TAR', message: /global/ });
-  assert.equal(err.details.offset, Math.ceil(paxBody(records(200)).length / 512) * 512 + 512);
+  const file = (name, data) => new TarBuilder().file(name, data, { uid: 7, gid: 8, mtime: 1000 }).bytes({ endBlocks: 0 });
+
+  // A size, path, linkpath, uid, gid or mtime record in a global header changes no later entry:
+  // Docker reads these files as stored, so they are read as stored here (a global size used to
+  // shift the reader off its blocks, a global path to rename every file).
+  const forged = await readAll(concatBytes([
+    globalHeader({ size: '5', path: 'zz', linkpath: 'evil', uid: '0', gid: '0', mtime: '1', 'GNU.sparse.realsize': '99' }),
+    file('a', 'AAAAAAAAAAAA'), file('b', 'B'), end]));
+  assert.deepEqual(forged.entries.map((e) => [e.header.name, e.header.size, text(e.body), e.header.uid, e.header.gid, e.header.mtime, e.header.typeflag]),
+    [['a', 12, 'AAAAAAAAAAAA', 7, 8, 1000, '0'], ['b', 1, 'B', 7, 8, 1000, '0']]);
+  assert.deepEqual(forged.entries.map((e) => e.header.pax), [{}, {}]);
+  assert.deepEqual(forged.warnings, []);
+
+  // `git archive` writes one global header with the commit id first: still a plain tar.
+  const git = await readAll(concatBytes([globalHeader({ comment: 'f'.repeat(40) }), file('README', 'hi'), end]));
+  assert.deepEqual(git.entries.map((e) => [e.header.name, text(e.body), e.header.pax]), [['README', 'hi', {}]]);
+
+  // An extension pending before a global header is dropped with it, as Go drops it.
+  const pending = new TarBuilder({ format: 'pax' }).paxHeader('x', { path: 'renamed' }).bytes({ endBlocks: 0 });
+  const dropped = await readAll(concatBytes([pending, globalHeader({ comment: 'c' }), file('kept', 'k'), end]));
+  assert.deepEqual(dropped.entries.map((e) => e.header.name), ['kept']);
+
+  // Nothing is retained, so any number of global headers and records costs nothing past each
+  // header's own body, which is bounded like every extension record.
+  const records = (n, from = 0) => Object.fromEntries(Array.from({ length: n }, (_, i) => [`k${from + i}`, 'v']));
+  const many = await readAll(concatBytes([...Array.from({ length: 20 }, (_, i) => globalHeader(records(300, i * 300))), file('f', 'F'), end]));
+  assert.deepEqual(many.entries.map((e) => [e.header.name, e.header.pax]), [['f', {}]]);
+  const big = concatBytes([headerBlock({ name: 'pax_global_header', typeflag: 'g', size: (8 << 20) + 1 }), end]);
+  await assert.rejects(readAll(big), { code: 'NOT_A_TAR', message: /extension header at offset 0 claims/ });
+  const bad = await readAll(concatBytes([globalHeader({ comment: 'x' }).fill(0x41, 512, 514), file('f', 'F'), end]));
+  assert.deepEqual([bad.entries.length, bad.warnings.map((w) => w.code)], [1, ['TAR_PAX_INVALID']]);
 
   const tb = new TarBuilder({ format: 'pax' });
   for (let i = 0; i < 30; i++) tb.entry({ name: `bad${i}`, data: '', pax: { mtime: 'soon' } });

@@ -82,7 +82,7 @@ const WARN_EXAMPLES = 20;
 const DROPPED_LIST_MAX = 1000;
 const MAX_DESCRIPTORS = 1000;
 const MAX_OUTER_ENTRIES = 100_000;
-const MAX_OUTER_NAME_BYTES = 32 * MiB;
+const MAX_OUTER_NAME_CHARS = 32 * MiB;
 const DPKG_SUMMARY_ENTRIES = 500_000;
 
 // Layer decompressors by LayerInfo.compression. gzip is built in (DecompressionStream);
@@ -117,7 +117,10 @@ export const DEFAULT_READER_OPTIONS = Object.freeze({
   // comparing them with a later layer's copy does not mean inflating their whole layer again.
   keepFileLimit: 4 * MiB,
   keepTotalLimit: 96 * MiB,
-  maxEntries: 5_000_000,
+  // A run costs about 750 bytes of peak resident memory per entry (measured with the CLI on
+  // Linux x86-64, Node 22: 734 MB for 1,000,000 entries, 1.53 GB for 2,000,000, 2.24 GB for
+  // 3,000,000), about 200 of them the FileEntry itself; this cap keeps a run near 1.5 GB.
+  maxEntries: 2_000_000,
   maxLayers: 1000,
   // Linux's PATH_MAX: a longer name cannot be created when the layer is unpacked.
   maxPathLength: 4096,
@@ -213,7 +216,9 @@ class Run {
     this.retainedBytes = 0;
     this.dropped = [];
     this.pathBytes = 0;
-    this.kept = new Map();       // file index → its bytes (see keepFileLimit)
+    this.contentBytes = 0;       // over all layers; see addBytes
+    this.tarBytes = 0;
+    this.kept = new Map();      // file index → its bytes (see keepFileLimit)
     this.keptBytes = 0;
     this.elfBytes = 0;
     this.elfNames = new Map();   // section name → the one string every ElfSection with it shares
@@ -294,7 +299,9 @@ class Run {
  */
 async function listOuterTar(source) {
   const entries = new Map();
-  let nameBytes = 0;
+  let nameChars = 0;
+  // Members, not names: a name written again replaces its entry, but each header still costs a read.
+  let members = 0;
   if (source.size < 512) {
     throw new EngineError(ErrorCode.NOT_A_TAR, `Not a tar archive: ${source.name} is only ${source.size} bytes.`, { offset: 0 });
   }
@@ -324,18 +331,18 @@ async function listOuterTar(source) {
         + `but the file ends at ${source.size}.`,
         { offset: source.size, entryOffset: offset + entry.offset });
     }
-    if (entries.size >= MAX_OUTER_ENTRIES) {
+    if (++members > MAX_OUTER_ENTRIES) {
       throw new EngineError(ErrorCode.IMAGE_TOO_LARGE,
         `${source.name} holds more than ${MAX_OUTER_ENTRIES} archive members; an image archive holds one per blob.`,
         { limit: MAX_OUTER_ENTRIES });
     }
     // A PAX or GNU long name can run to 8 MiB, and every member's name is kept.
-    nameBytes += header.name.length + header.linkname.length;
-    if (nameBytes > MAX_OUTER_NAME_BYTES) {
+    nameChars += header.name.length + header.linkname.length;
+    if (nameChars > MAX_OUTER_NAME_CHARS) {
       throw new EngineError(ErrorCode.IMAGE_TOO_LARGE,
-        `The member names of ${source.name} add up to more than ${MAX_OUTER_NAME_BYTES} characters; `
+        `The member names of ${source.name} add up to more than ${MAX_OUTER_NAME_CHARS} characters; `
         + 'an image archive names its blobs in well under a hundred each.',
-        { limit: MAX_OUTER_NAME_BYTES });
+        { limit: MAX_OUTER_NAME_CHARS });
     }
     const name = normalizePath(header.name);
     const kind = header.typeflag === '2' ? 'symlink'
@@ -602,8 +609,11 @@ async function planLayers(run, outer, image) {
       { layers: image.layerPaths.length, limit: run.opts.maxLayers });
   }
   const plans = [];
+  let blobBytes = 0;
   for (let i = 0; i < image.layerPaths.length; i++) {
     const e = resolveOuter(outer, image.layerPaths[i]);
+    // A blob listed more than once is counted each time, as compressedBytes counts it.
+    blobBytes = addBytes(blobBytes, e.size, 'The layer blobs of this image');
     const compression = await sniffLayer(run, e, i);
     plans.push({
       index: i,
@@ -716,6 +726,9 @@ async function readLayer(run, plan) {
       // Counted before any rule below can drop the entry or turn it into a marker,
       // so no name keeps a regular file's bytes out of the size gate.
       const data = type === 'file' ? h.size : 0;
+      // The image-wide sum bounds the layer's, and every total made of these bytes (visible,
+      // waste, marker): none of them can pass 2^53 - 1 and stop being exact.
+      run.contentBytes = addBytes(run.contentBytes, data, 'The files of this image');
       info.contentBytes += data;
 
       const slash = name.lastIndexOf('/');
@@ -794,6 +807,7 @@ async function readLayer(run, plan) {
   }
 
   info.tarBytes = tar.bytesRead;
+  run.tarBytes = addBytes(run.tarBytes, info.tarBytes, 'The layer tars of this image');
   info.fileEnd = files.length;
   // Every entry the tar holds, also those the index leaves out (the root directory, AUFS
   // metadata): the number `tar -t` lists.
@@ -1067,6 +1081,20 @@ const AUFS_META = new Set(['.wh..wh.aufs', '.wh..wh.plnk', '.wh..wh.orph']);
 const INVALID_WHITEOUTS = new Set(['.wh.', '.wh..', '.wh...']);
 function isAufsMeta(name) {
   return AUFS_META.has(name);
+}
+
+/**
+ * `total + add`, refused with IMAGE_TOO_LARGE when the sum would pass Number.MAX_SAFE_INTEGER:
+ * past it a byte count is no longer exact and visible + waste + marker = content can break.
+ * Sizes are safe integers each (the tar reader refuses any other), so only a sum can overflow.
+ */
+function addBytes(total, add, what) {
+  if (add > Number.MAX_SAFE_INTEGER - total) {
+    throw new EngineError(ErrorCode.IMAGE_TOO_LARGE,
+      `${what} add up to more than ${Number.MAX_SAFE_INTEGER} bytes, past which sizes are not exact.`,
+      { limit: Number.MAX_SAFE_INTEGER });
+  }
+  return total + add;
 }
 
 function heldBytes(n) {

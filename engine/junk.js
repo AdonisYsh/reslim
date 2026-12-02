@@ -78,6 +78,21 @@ const TOOLCHAIN_APK = nameMatcher(['build-base', 'gcc', 'g++', 'musl-dev', 'libc
 const TOOLCHAIN_PATHS = pathMatcher(['usr/local/go/**', 'usr/local/rustup/**', 'usr/local/cargo/**', 'usr/lib/gcc/**',
   'usr/libexec/gcc/**', 'usr/lib/go-*/**']);
 const DEBUG_FILES = pathMatcher(['usr/lib/debug/**']);
+// The system's program and library directories (/bin, /sbin, /lib*, /usr/bin, /usr/sbin, /usr/lib*):
+// a binary there is a package's unless the attribution shows the RUN itself wrote it (BUILT_RULES).
+// Stripping a package's file breaks its checksums and the next upgrade puts the symbols back; and
+// when the layer's package database gives no certain owner, a package's file looks like any other.
+const SYSTEM_BINARY_DIRS = /^(?:usr\/)?(?:s?bin|lib[^/]*)\//;
+// Attribution rules (engine/attribute.js) that name a file a command of the RUN built: a compiler's
+// or linker's -o, and `make install`.
+const BUILT_RULES = new Set(['output-flag', 'make-install']);
+// The gcc front ends of other languages: their packages hold compilers under usr/lib/gcc.
+const GCC_FRONT_ENDS = nameMatcher(['gccgo-*', 'gobjc-*', 'gobjc++-*', 'gnat-*', 'gdc-*', 'gm2-*']);
+
+/** True for a dpkg package name remove-compilers may purge: a toolchain package, or a gcc front end. */
+export function toolchainDpkgName(name) {
+  return TOOLCHAIN_DPKG(name) || GCC_FRONT_ENDS(name);
+}
 const DEBUG_NAME = /^(?:\.debug|\.zdebug|\.gnu\.debuglto_)/;
 
 /**
@@ -122,10 +137,14 @@ export function classifyJunk(ctx) {
   const pkgs = ctx.packages?.packages ?? [];
   const pkgById = new Map(pkgs.map((p) => [p.id, p]));
   const owner = new Map();
+  const built = new Set();
   const instructionOf = new Map();
   for (const la of attribution?.layers ?? []) {
     instructionOf.set(la.layer, la.instruction);
     for (const g of la.groups) {
+      if (g.owner.kind === 'path-heuristic' && BUILT_RULES.has(g.owner.rule) && g.confidence !== 'weak') {
+        for (const f of g.files) built.add(f);
+      }
       if (g.confidence !== 'certain' || g.owner.kind !== 'package') continue;
       for (const f of g.files) owner.set(f, g.owner.packageId);
     }
@@ -156,6 +175,7 @@ export function classifyJunk(ctx) {
         // A binary a package manager installed is the distribution's to strip: the next upgrade
         // would put the symbols back, and the package's checksums no longer match meanwhile.
         if (pkg && ['dpkg', 'apk', 'rpm'].includes(pkg.manager)) continue;
+        if (SYSTEM_BINARY_DIRS.test(path) && !built.has(i)) continue;
         const range = unstrippedRange(e);
         if (range) return { category, packageId: null, range };
       }

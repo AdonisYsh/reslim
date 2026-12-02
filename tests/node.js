@@ -41,5 +41,6 @@ const summary = await runAll({
   },
 });
 console.log(`\n${summary.passed} passed, ${summary.failed} failed, ${summary.skipped} skipped `
+  + `${strayErrors > 0 ? `(and ${strayErrors} error${strayErrors === 1 ? '' : 's'} outside any test) ` : ''}`
   + `in ${((Date.now() - started) / 1000).toFixed(1)} s`);
 process.exitCode = summary.failed > 0 || summary.passed === 0 || strayErrors > 0 ? 1 : 0;

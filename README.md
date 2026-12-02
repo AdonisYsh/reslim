@@ -53,7 +53,9 @@ Every recommendation has one of three levels:
   behaviour as they are, apart from the bytes removed. Images built on top of
   it may need to refresh what was cleaned (for example `apt-get update` before
   `apt-get install`). The number is measured in the layer tars, not estimated,
-  and `--fix` applies it.
+  and `--fix` applies it. It counts file bytes: the 512-byte tar header of
+  each entry is not counted, so a layer's size on disk may shrink by a little
+  more.
 - **review**: saves space with a stated trade-off (`--no-install-recommends`,
   documentation, development dependencies, `.git`, stripping binaries).
 - **structural**: a redesign to test yourself (a build stage, a slim or JRE
@@ -77,14 +79,14 @@ in its evidence.
 
 | Rule | Level | What it reports |
 | --- | --- | --- |
-| `merge-create-delete` | safe | Files a step creates and a later step deletes or rewrites: merge the steps into one `RUN`. |
-| `clean-apt-same-run` | safe, else review | apt lists and caches (and apt's own logs) left by a `RUN`: clean them in the same `RUN`. |
+| `merge-create-delete` | safe, else review | Files a step creates and a later step deletes or rewrites: merge the steps into one `RUN`. |
+| `clean-apt-same-run` | safe, else review | apt lists and caches (and apt's own logs) left by a `RUN`: clean them in the same `RUN`. A later `RUN` that runs apt (`apt-cache` too) is merged in before the cleanup, else review. |
 | `clean-apk-cache` | safe, else review | The apk index and cache left by a `RUN`. |
 | `clean-rpm-cache` | safe, else review | dnf, yum and zypper metadata and caches left by a `RUN`. |
-| `pip-no-cache-dir` | safe | pip's download cache kept in the layer: add `--no-cache-dir`. |
-| `cache-mount` | safe, else review | Build caches of uv, poetry, npm, yarn, pnpm, Go, Cargo, Maven, Gradle, Composer and ccache stored in a layer: a cache mount, or removal in the same `RUN`. Review when the image's own CMD or ENTRYPOINT runs the tool that owns the cache. |
+| `pip-no-cache-dir` | safe, else review | pip's download cache kept in the layer: add `--no-cache-dir`. |
+| `cache-mount` | safe, else review | Build caches of uv, poetry, npm, yarn, pnpm, Go, Cargo, Maven, Gradle, Composer and ccache stored in a layer: a cache mount, or removal in the same `RUN`. Review when the image's own CMD or ENTRYPOINT runs the tool, when a later step resolves packages from the cache or names it, or when the cache holds build output (`~/.m2/repository`, `~/.gradle/caches`). |
 | `copy-chown` | safe, else review | A recursive `chown` or `chmod` that stores a copied tree twice: use `COPY --chown` or `--chmod`. Safe only when the `chown` follows the `COPY` directly (inert `ENV`, `LABEL`, `ARG`, `EXPOSE`, `STOPSIGNAL`, `HEALTHCHECK`, `CMD`, `ENTRYPOINT`, `SHELL`, `MAINTAINER` and `ONBUILD` may sit between); otherwise review. |
-| `chown-before-run` | safe | A recursive `chown` right after the step that created the files: merge it into that `RUN`. |
+| `chown-before-run` | safe, else review | A recursive `chown` right after the step that created the files: merge it into that `RUN`. |
 | `dockerignore-git` | review | Repository metadata (`.git`) in the image: delete it after a clone in the same `RUN`, or keep it out of the build context with `.dockerignore`. |
 | `no-install-recommends` | review | Packages apt installed only as recommendations: add `--no-install-recommends`. |
 | `remove-docs` | review | Documentation, man pages and translations a `RUN` installs. |
@@ -149,7 +151,10 @@ Sizes are decimal (`MB` is 1,000,000 bytes), as `docker images` prints them;
 Exit codes: 0 all checks passed, 1 a check failed, 2 usage or input error
 (including a `TMPDIR` that cannot be used), 3 the analysis itself failed (an
 internal error, the `--timeout` of 900 seconds, out of memory), 130 or 143 when
-interrupted (SIGINT, SIGTERM). Only 1 means the image is over a limit. A run
+interrupted (SIGINT, SIGTERM). A SIGINT or SIGTERM at any point after Node has
+started (about 30-40 ms) ends the command with 130 or 143; before that, Node's
+own start-up takes the signal by its default action. Only 1 means the image is
+over a limit. A run
 that stops with an error names its code on stderr (`reslim: NOT_A_TAR: …`);
 [docs/codes.md](docs/codes.md) lists the error and warning codes.
 
@@ -341,11 +346,14 @@ action input).
   file stops the run with exit 2, whether or not a fix would touch it; without
   them `.dockerignore` is not read.
 - **Memory**: the analysis keeps one record per tar entry, so memory grows with
-  the number of files in the image, not with its size. Measured peak resident
-  memory: about 284 MB for 150,000 entries, 711 MB for 600,000 and 1.3 GB for
-  2,000,000. An image of more than 5,000,000 entries is refused
-  (`IMAGE_TOO_LARGE`): give the job enough memory before then, or the run ends
-  as an out-of-memory failure (exit 3).
+  the number of files in the image, not with its size: about 750 bytes of peak
+  resident memory per entry, of which about 200 are the entry's own record.
+  Measured on Linux x86-64 with Node 22 (other platforms and Node versions
+  differ): about 284 MB for a real image of 150,000 entries, and for an image of
+  empty files with 50-character names 734 MB for 1,000,000 entries, 1.53 GB for
+  2,000,000 and 2.24 GB for 3,000,000. An image of more than 2,000,000 entries
+  is refused (`IMAGE_TOO_LARGE`), so a run fits in 2 GB; give the job that much
+  memory, or a run of a large image ends as an out-of-memory failure (exit 3).
 - **Time**: the run ends after `--timeout` seconds, 900 by default (0 means
   no limit). The limit, SIGINT and SIGTERM hold from the start of the run, not
   only during the analysis: they also stop the staging of the inputs (a copy
@@ -354,9 +362,14 @@ action input).
 - **Leftover temporary directories**: each run works in a new
   `TMPDIR/reslim-XXXXXX` and removes it at the end, also after an internal
   error. A run killed outright (SIGKILL) cannot; the next run removes what it
-  left: a `reslim-XXXXXX` directory of the same user whose `owner.json` (process
-  id, host, PID namespace) names a process that no longer exists, or whose time
-  limit ended more than 24 hours ago. Anything else in `TMPDIR` is left alone.
+  left, in `reslim-XXXXXX` directories of the same user. A directory whose run
+  has ended (`owner.json` names a process that is gone, on the same host and
+  in the same PID namespace) is removed. On Linux a live PID counts as the run
+  only if that process started no later than a minute after the run began (from
+  /proc); otherwise the PID was reused and the directory is removed. One from
+  another host or container, or whose owner cannot be checked, is removed only
+  24 hours after its time limit, or after its start when it has none. Anything else in `TMPDIR` is
+  left alone.
 - **Platforms**: tested on Linux and macOS; Windows is experimental: it runs in CI but is not supported.
 
 ## Security

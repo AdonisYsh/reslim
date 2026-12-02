@@ -1,0 +1,13 @@
+{
+  "summary": "the package lists stay in the install layer and a later apt-cache, behind a COPY, reads them: removing them in the install RUN would change its answer, so the advice is a review item with no rewrite",
+  "any": [
+    "clean-apt-same-run"
+  ],
+  "absent": [
+    "base-swap-slim",
+    "base-swap-distroless",
+    "multi-stage-split"
+  ],
+  "minSavingsBytes": 3000000,
+  "maxSavingsBytes": 0
+}

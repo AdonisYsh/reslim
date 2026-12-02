@@ -88,7 +88,12 @@ jobs:
           [ "$(wc -c < "$zip")" -le "$max_artifact" ] || fail "the report artifact is larger than $max_artifact bytes"
           [ "$(unzip -Z1 "$zip" | LC_ALL=C sort)" = "$(printf 'pr.json\nreport.md')" ] \
             || fail "the artifact holds more than report.md and pr.json, or under other names"
-          unzip -q -d "$dir" "$zip" pr.json report.md
+          # Each file is written through a byte cap, whatever sizes the zip declares: a zip bomb stops at the cap.
+          for name in pr.json report.md; do
+            # 141: unzip stopped by the cap (SIGPIPE), which the size check below reports; any other failure is the zip's.
+            { unzip -p "$zip" "$name" || [ $? -eq 141 ] || fail "$name cannot be unpacked"; } | head -c "$((max_artifact + 1))" > "$dir/$name"
+            [ "$(wc -c < "$dir/$name")" -le "$max_artifact" ] || fail "$name unpacks to more than $max_artifact bytes"
+          done
           # Neither file is a link or anything but a plain file (find does not follow links).
           [ -f "$dir/report.md" ] && [ -f "$dir/pr.json" ] || fail "the artifact lacks report.md or pr.json"
           [ -z "$(find "$dir" -mindepth 1 ! \( -type f \( -name report.md -o -name pr.json \) \) -print -quit)" ] \

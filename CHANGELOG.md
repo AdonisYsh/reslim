@@ -51,8 +51,8 @@ covered and may change in any release.
   COPY and the chown are in one stage), else a review item; `clean-apt-same-run`, `clean-apk-cache` and `clean-rpm-cache`
   treat any later command of that package manager (`apt-cache`, `apk search`,
   `repoquery`, …), a mention of the index directory
-  (by a relative path too), a command that copies or archives a directory above
-  it, or a program whose steps
+  (by a relative path too), a command that reads a directory above
+  it (by its path, or from a working directory there), or a program whose steps
   the Dockerfile does not show (a script, `sh file`, `curl … | sh`, `make`,
   `ninja`, `cmake --build`) as a reader, merge it into the downloading `RUN`
   when they can, and give no rewrite when another stage reads or copies the
@@ -60,7 +60,7 @@ covered and may change in any release.
   runs the tool makes the advice a review item. A merge refuses members that
   may end the shell early (`exit`, `exec`, `return`, `trap`, `eval`, `source`,
   `.`, `kill $$`, also behind `command` or `builtin`, `alias`, `set -n`, or a
-  command a variable names); `cache-mount` gives a review item instead
+  command a variable names); a RUN with a bash `$'…'` quote is not split or edited; `cache-mount` gives a review item instead
   of removing a cache that a later step resolves packages from, or that holds
   build output (`~/.m2/repository`, `~/.gradle/caches`; in a cache mount too),
   or when the image's start command or an `ONBUILD` trigger may use it; cache

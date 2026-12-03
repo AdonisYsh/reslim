@@ -100,7 +100,8 @@ export function historyCopyFlags(createdBy) {
   for (; at < words.length - 1; at++) {
     const m = COPY_FLAG.exec(words[at]);
     if (!m) break;
-    Object.defineProperty(flags, m[1], { value: m[2] ?? true, enumerable: true });
+    // The last one of a repeated flag holds, as in BuildKit. Not an assignment: a flag may be named __proto__.
+    Object.defineProperty(flags, m[1], { value: m[2] ?? true, enumerable: true, configurable: true });
   }
   return { flags, rest: words.slice(at).join(' ') };
 }

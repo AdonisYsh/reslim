@@ -412,23 +412,84 @@ function pathWords(paths) {
   return new RegExp(`(?:^|[\\s;&|(\`'"/=~])(?:${paths.map(escapeRe).join('|')})(?=$|[/\\s;&|)\`'"*])`);
 }
 
-// Commands that take a whole directory with what is under it. The last operand of some is where it goes.
-const TREE_READERS = new Set(['tar', 'bsdtar', 'cp', 'mv', 'rsync', 'zip', '7z', 'cpio', 'mksquashfs', 'cd', 'pushd']);
-const TREE_TARGET_LAST = new Set(['cp', 'mv', 'rsync']);
+// Commands that take a whole directory with what is under it: what counts as reading a cache above
+// which they are pointed. The last operand of some is where it goes.
+const TREE_READERS = new Set(['tar', 'bsdtar', 'cp', 'mv', 'rsync', 'zip', '7z', 'cpio', 'mksquashfs']);
+const TREE_TARGET_LAST = new Set(['cp', 'mv', 'rsync', 'install', 'ln']);
+// Commands that read nothing under a directory they name: they make, remove, own or only look at it.
+const DIR_ONLY = new Set(['rm', 'rmdir', 'mkdir', 'chown', 'chmod', 'chgrp', 'touch', 'install', 'ln', 'echo', 'printf', 'test', '[', 'stat',
+  'cd', 'pushd', 'popd', 'useradd', 'adduser', 'usermod', 'groupadd', 'addgroup', 'unzip', 'curl', 'wget', 'git', 'true', ':', 'set',
+  'export', 'mount', 'umount', 'df', 'dirname', 'basename', 'readlink', 'realpath', 'pwd', 'unset', 'umask', 'sleep', 'id', 'whoami']);
+// An option with a directory the command writes to or works from.
+const DIR_OPTION = /^--?(?:prefix|root|target|destdir|home|home-dir|output|output-dir|o|d)$/;
 // The directories above a package index, and above the caches of a home directory.
-const INDEX_PARENTS = /^\/+(?:var(?:\/(?:lib|cache))?)?(?:\/+[.*]?|\*)?$/;
-const CACHE_PARENTS = /^(?:\/+|\/+(?:root|go|home(?:\/[^/]+)?)(?:\/(?:\.cache|\.local(?:\/share)?|go(?:\/pkg)?|pkg))?)(?:\/+[.*]?|\*)?$/;
+const INDEX_PARENTS = /^\/(?:var(?:\/(?:lib|cache))?)?$/;
+const CACHE_PARENTS = /^\/(?:(?:root|go|home(?:\/[^/]+)?)(?:\/(?:\.cache|\.local(?:\/share)?|go(?:\/pkg)?|pkg))?)?$/;
+// A directory literal in the code given to an interpreter (`python3 -c "os.walk('/var/lib')"`).
+const CODE_INDEX_PARENT = /['"`]\/var(?:\/(?:lib|cache))?\/?\*{0,2}['"`]/;
 
-/** True when a command reads a whole directory `parents` names: what is removed under it would be missing. */
-function readsParent(an, parents) {
-  if (!TREE_READERS.has(an.programName)) return false;
+/** The working directory a RUN of any stage starts in, or null when the base image's decides it. */
+function startDir(env, run) {
+  return env.once(`start-dir:${run.index}`, () => {
+    const stage = env.model.stages[run.stage];
+    let dir = null;
+    for (const other of stage === undefined ? [] : lineageInstructions(env.model, stage)) {
+      if (other.index >= run.index) break;
+      if (other.keyword === 'WORKDIR') dir = joinDir(dir, other.args.trim());
+    }
+    return dir;
+  });
+}
+
+/** The directories the commands of a RUN may run in, as far as it shows: where it starts and each cd. */
+function dirsOf(env, run) {
+  return env.once(`run-dirs:${run.index}`, () => {
+    let dir = startDir(env, run);
+    const dirs = new Set(dir === null ? [] : [dir]);
+    for (const an of env.commands(run)) {
+      if (an.programName !== 'cd' && an.programName !== 'pushd') continue;
+      const to = an.args.find((w) => !w.text.startsWith('-'))?.text;
+      dir = to === undefined || /[$`~*]/.test(to) ? null : joinDir(dir, to);
+      if (dir !== null) dirs.add(dir);
+    }
+    return [...dirs];
+  });
+}
+
+/** A find that only removes or re-owns what it finds. */
+const findOnlyChanges = (an) => {
+  const words = an.args.map((w) => w.text);
+  const acts = words.flatMap((t, i) => (/^-(?:exec|execdir|ok|okdir)$/.test(t) ? [words[i + 1]] : t === '-delete' ? ['rm'] : []));
+  return acts.length > 0 && acts.every((p) => ['rm', 'rmdir', 'chown', 'chmod', 'chgrp', 'touch', 'strip'].includes(p)) && !words.some((t) => /^-(?:f?print|f?ls)/.test(t));
+};
+
+/**
+ * True when the command `an` of `run` reads a directory `parents` names (one above what is to be
+ * removed), by an absolute path, or by one relative to a directory the RUN runs in. `any`: any
+ * command but those known not to read it, and also one that names no path but runs in such a
+ * directory (`cd /var/lib && grep -r x`), / excepted; else only those that take a tree.
+ */
+function readsParent(env, run, an, parents, any) {
+  const name = an.programName;
+  if (an.program === null) return false;
+  if (any ? DIR_ONLY.has(name) || (name === 'ls' && !an.args.some((w) => /^-[A-Za-z]*R|^--recursive$/.test(w.text))) : !TREE_READERS.has(name)) return false;
   // An unpacking command writes the directory it names.
   if (unpackedArgs(an).length > 0) return false;
-  let words = an.args.map((w) => w.text).filter((t) => !t.startsWith('-') || t.startsWith('-C') || t.startsWith('--directory='));
-  if (TREE_TARGET_LAST.has(an.programName) && !an.args.some((w) => /^(?:-t|--target-directory)/.test(w.text))) words = words.slice(0, -1);
-  // `cd /` is everywhere, and says nothing of what follows it.
-  if (an.programName === 'cd' || an.programName === 'pushd') words = words.filter((t) => !/^\/+$/.test(t));
-  return words.some((t) => parents.test(t.replace(/^(?:-C|--directory=)/, '')));
+  if (name === 'find' && findOnlyChanges(an)) return false;
+  const dirs = dirsOf(env, run);
+  if (any && dirs.some((d) => d !== '/' && (parents.test(d) || /^\/var\/(?:lib\/apt|cache\/apk)(?:\/|$)/.test(d)))) return true;
+  const all = an.args.map((w) => w.text);
+  if (any && all.some((t) => CODE_INDEX_PARENT.test(t))) return true;
+  let words = all.filter((t, i) => (!t.startsWith('-') || /^(?:-C.|--directory=)/.test(t)) && !(i > 0 && DIR_OPTION.test(all[i - 1])));
+  if (TREE_TARGET_LAST.has(name) && !all.some((t) => /^(?:-t|--target-directory)/.test(t))) words = words.slice(0, -1);
+  return words.some((w) => {
+    // A glob stands for what is in the directory before it.
+    const t = w.replace(/^(?:-C|--directory=)/, '').replace(/[^/]*[*?[].*$/s, '.');
+    if (t === '' || /[$`~]/.test(t)) return false;
+    if (t.startsWith('/')) return parents.test(joinDir(null, t) ?? t);
+    // A relative path is one word of a directory listing, or `.`.
+    return /^(?:\.{1,2}|\.?\/?(?:var|lib|cache))(?:\/|$)/.test(t) && dirs.some((d) => parents.test(joinDir(d, t)));
+  });
 }
 
 /** The text of an analyzed command, its redirections included. */
@@ -777,7 +838,7 @@ function indexUse(env, run, fam) {
       // A program named by a variable may be the manager.
       if (an.programName === null && an.program !== null && /\$/.test(an.program.text)) return { what: 'needs' };
       if (fam.words.test(text)) return { what: 'needs' };
-      if (an.programName !== 'rm' && (fam.paths.test(text) || readsParent(an, INDEX_PARENTS))) return { what: 'needs' };
+      if (an.programName !== 'rm' && (fam.paths.test(text) || readsParent(env, run, an, INDEX_PARENTS, true))) return { what: 'needs' };
       const program = opaqueIn(env, an, false);
       if (program !== null) return { what: 'opaque', program };
     }
@@ -1071,9 +1132,12 @@ function cacheToolUse(env, run, spec) {
   });
 }
 
+/** True when a RUN copies or archives a directory above the caches of a home directory. */
+const takesCacheTree = (env, run) => env.once(`cache-tree:${run.index}`, () => env.commands(run).some((an) => readsParent(env, run, an, CACHE_PARENTS, false)));
+
 /** cacheToolUse, or a RUN that names the cache's directories. */
 const cacheUse = (env, run, spec) => cacheToolUse(env, run, spec)
-  ?? (namesPath(env, run, spec.needles, spec.paths) || env.commands(run).some((an) => an.programName !== 'cd' && readsParent(an, CACHE_PARENTS)) ? { what: 'needs' } : null);
+  ?? (namesPath(env, run, spec.needles, spec.paths) || takesCacheTree(env, run) ? { what: 'needs' } : null);
 
 /**
  * A later step that may read the cache directories `roots` a RUN leaves (paths relative to /), or
@@ -1095,7 +1159,8 @@ function laterCacheReader(env, ins, roots, categories) {
       const next = new Int32Array(n + 1).fill(n);
       const program = new Array(n).fill(null);
       for (let i = n - 1; i >= 0; i--) {
-        const u = env.lineage[i].keyword === 'RUN' ? cacheToolUse(env, env.lineage[i], spec) : null;
+        const u = env.lineage[i].keyword !== 'RUN' ? null
+          : cacheToolUse(env, env.lineage[i], spec) ?? (takesCacheTree(env, env.lineage[i]) ? { what: 'needs' } : null);
         next[i] = u === null ? next[i + 1] : i;
         program[i] = u?.program ?? null;
       }
@@ -1646,7 +1711,7 @@ function soleChown(env, ins) {
   const parsed = parseArgs(an.args);
   if (!hasOpt(parsed, 'R', 'recursive') || parsed.opts.some((o) => !['R', 'recursive', 'f', 'h', 'v', 'c'].includes(o.name))) return null;
   const words = parsed.operands.map((o) => o.word.text);
-  if (words.length < 2 || words.some((w) => /[$`*?[\]{}~\s'"\\]/.test(w))) return null;
+  if (words.length < 2 || words.some((w) => /[$`*?[\]{}~\s'"\;&|<>()#!]/.test(w))) return null;
   const targets = words.slice(1);
   if (targets.some((t) => !t.startsWith('/'))) return null;
   if (an.programName === 'chmod' && (!/^[0-7]{3,4}$/.test(words[0]) || hasOpt(parsed, 'h'))) return null;
@@ -2128,7 +2193,7 @@ function stripBinaries(env) {
 
 const DEV_SUBS = [
   [/((?:^|[\s;&|(])npm[ \t]+(?:ci|install|i))(?=[ \t\\]|$)/g, '$1 --omit=dev'],
-  [/((?:^|[\s;&|(])yarn(?:[ \t]+install)?)(?=[ \t\\]*(?:$|&&|;|\|\||--))/g, '$1 --production'],
+  [/((?:^|[\s;&|(])yarn(?:[ \t]+install)?)(?=(?:[ \t]+--[\w-]+(?:=[^\s;&|\\]+)?)*[ \t\\]*(?:$|&&|;|\|\|))/g, '$1 --production'],
   [/((?:^|[\s;&|(])pnpm[ \t]+(?:install|i))(?=[ \t\\]|$)/g, '$1 --prod'],
 ];
 
@@ -2146,6 +2211,18 @@ function yarnBerry(env) {
   }
   const line = env.lineage.find((ins) => YARN_BERRY_TEXT.test(ins.raw));
   return line ? `line ${line.lineStart}` : null;
+}
+
+/** True for a package manager command that runs a script or a package's program: `npm run lint`, `yarn test`, `npx x`. */
+function runsNodeScript(an) {
+  const name = an.programName;
+  if (['npx', 'pnpx', 'bunx'].includes(name)) return true;
+  if (!['npm', 'yarn', 'pnpm'].includes(name)) return false;
+  const sub = parseArgs(an.args).operands[0]?.word.text;
+  if (name === 'npm') return ['run', 'run-script', 'rum', 'urn', 'test', 't', 'tst', 'start', 'restart', 'exec', 'x', 'it', 'cit', 'install-test', 'pack', 'publish'].includes(sub);
+  // yarn and pnpm run a script by its bare name.
+  return sub !== undefined && installCommand(an) === null
+    && !['config', 'cache', 'global', 'set', 'store', 'prune', 'fetch', 'add', 'remove', 'link', 'setup', 'env', 'info', 'why', 'list', 'audit'].includes(sub);
 }
 
 function removeDevDeps(env) {
@@ -2175,7 +2252,7 @@ function removeDevDeps(env) {
     const program = installs[0].program;
     const sub = DEV_SUBS[program === 'npm' ? 0 : program === 'yarn' ? 1 : 2];
     const builds = env.lineage.some((other) => other.keyword === 'RUN' && env.pos.get(other.index) >= env.pos.get(ins.index)
-      && env.commands(other).some((an) => (['npm', 'yarn', 'pnpm'].includes(an.programName) && an.args.some((w) => w.text === 'build'))
+      && env.commands(other).some((an) => runsNodeScript(an) || (other !== ins && opaqueIn(env, an, false) !== null)
         || ['tsc', 'webpack', 'vite', 'rollup', 'esbuild', 'next', 'ng'].includes(an.programName)));
     const berry = program === 'yarn' ? yarnBerry(env) : null;
     const layers = [...new Set(found.flatMap((j) => j.layers))];
@@ -2298,12 +2375,13 @@ function removePyDevDeps(env) {
     // A later step or the container's command that runs one of them needs them installed.
     const firstAt = scope.lineage.indexOf(runs[0]);
     const later = scope.lineage.slice(firstAt).filter((ins) => ins.keyword === 'RUN')
-      .find((ins) => env.commands(ins).some((an) => named(an.programName ?? '')
+      .find((ins) => env.commands(ins).some((an) => named(an.programName ?? '') || (ins !== runs[0] && opaqueIn(env, an, false) !== null)
         || an.args.some((w, k) => k > 0 && ['-m', 'run', 'x', 'exec'].includes(an.args[k - 1].text) && named(w.text))));
     const words = (ins) => (ins.argv ?? ins.args.split(/[\s"',[\]]+/)).filter((w) => w !== '');
     const started = env.lineage.filter((ins) => ins.keyword === 'CMD' || ins.keyword === 'ENTRYPOINT')
       .find((ins) => words(ins).some((w) => named(w.split('/').pop())));
     const user = later ?? started ?? null;
+    const sure = user !== later || env.commands(user).every((an) => opaqueIn(env, an, false) === null);
     const program = programs.size === 1 ? [...programs][0] : null;
     const old = program === 'poetry' && OLD_POETRY.test(model.text);
     const bytes = sum(found.map((j) => j.bytes));
@@ -2326,7 +2404,7 @@ function removePyDevDeps(env) {
       cache: 'none',
       cacheReason: null,
       breakage: user !== null
-        ? `Line ${user.lineStart} runs a tool only the dev group installs: keep the group where that step runs, or install the tool there on its own.`
+        ? `Line ${user.lineStart} ${sure ? 'runs' : 'may run'} a tool only the dev group installs: keep the group where that step runs, or install the tool there on its own.`
         : 'Anything that runs tests, linters or type checks inside the image needs the dev group.',
       evidence: [
         `${pkgs.length} packages (${fmt(bytes)}) in ${where} are there only because of the dev dependency group, `

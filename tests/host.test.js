@@ -329,7 +329,7 @@ RUN chmod -R 755 /srv
   const sub = (ins, command, flag) => ({ op: 'sub', ins, pattern: new RegExp(`((?:^|[\\s;&|(])${command})(?=[ \\t\\\\]|$)`, 'g'), with: `$1 ${flag}` });
   const sets = [
     [sub(1, 'pip install', '--no-cache-dir')],
-    [sub(2, 'pip install', '--no-cache-dir'), sub(2, 'apt-get -q install', '--no-install-recommends')],
+    [sub(2, 'python -m pip install', '--no-cache-dir'), sub(2, 'apt-get -q install', '--no-install-recommends')],
     [sub(3, 'go build', '-ldflags="-s -w"')],
     [sub(4, 'npm ci', '--omit=dev'), sub(4, 'pnpm i', '--prod')],
     [{ op: 'sub', ins: 5, pattern: /((?:^|[\s;&|(])yarn(?:[ \t]+install)?)(?=[ \t\\]*(?:$|&&|;|\|\||--))/g, with: '$1 --production' }],
@@ -927,6 +927,7 @@ test('host: the inserted flags are dropped in one pass, and a RUN of more than R
   assert.ok(same('yarn build', 'yarn --production build') !== null);
   assert.equal(same('yarn && yarn build', 'yarn --production && yarn build'), null);
   assert.equal(same('yarn --frozen-lockfile', 'yarn --production --frozen-lockfile'), null);
+  assert.ok(same('yarn --cwd /app build', 'yarn --production --cwd /app build') !== null);
   assert.ok(same('apt-get install curl', 'apt-get --no-install-recommends install curl') !== null, 'a flag before install is an option, not one a fix adds');
   // The fixes only add these flags: one the Dockerfile has is never dropped, nor moved to another occurrence of the command.
   for (const [o, n] of [['pip install --no-cache-dir flask', 'pip install flask'], ['pip install --no-cache-dir --no-cache-dir flask', 'pip install --no-cache-dir flask'],

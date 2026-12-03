@@ -375,6 +375,10 @@ export async function run(plan, io, host) {
         fixNote = changed || ignoreNote
           ? `Fixed ${target}: applied ${fixed.applied.join(', ')} (${fmt(saved)} predicted saving; rebuild to take effect)${ignoreNote}.`
           : `Nothing to fix automatically.${fixText !== null ? ` ${target} is a copy of the Dockerfile.` : ''}`;
+        // What a fix with a trade-off may break is said where it is applied, not only in the report.
+        for (const r of report.recommendations) {
+          if (r.level !== 'safe' && r.breakage && fixed.applied.includes(r.id)) fixNote += `\n${r.id}: ${r.breakage}`;
+        }
         for (const s of fixed.skipped) fixNote += `\nNot applied: ${s.id} (${s.reason}).`;
         const edited = report.alignment.editedLines;
         if (edited.length > 0) {

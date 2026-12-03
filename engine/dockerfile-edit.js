@@ -81,7 +81,8 @@ function earlyEnd(texts) {
       // A command a variable or a substitution names may be any of these; one with a path is a program.
       if (/[$`]/.test(name) && !name.includes('/')) return name;
       if (name === 'exit') {
-        if (words.length === 2 && /^0*[1-9]\d*$/.test(words[1])) continue;
+        // The status is the number modulo 256: `exit 256` succeeds.
+        if (words.length === 2 && /^\d{1,9}$/.test(words[1]) && Number(words[1]) % 256 !== 0) continue;
         return 'exit';
       }
       // Under `set -n` nothing more runs; an alias may stand for any of these.
@@ -113,6 +114,10 @@ export function editableRun(model, ins) {
     // `a && ; b`: the shell refuses the RUN, so no edit can say what it does (cli/host.mjs refuses one too).
     && !(model.issues ?? []).some((x) => x.code === 'EMPTY_COMMAND' && x.line === ins.lineStart);
 }
+
+// What may stand before a command: nothing, an operator, then assignments, wrappers and their options,
+// continuations and comment lines.
+const COMMAND_START = /(?:^|(?<!\\)[;&|(])(?:\s|\\\r?\n|#[^\n]*\n|(?:[A-Za-z_]\w*=[^\s;&|()'"]*|sudo|env|time|nice|nohup|-[\w-]+)(?=[\s\\]))*$/;
 
 /** Splits a RUN's raw text into its keyword, its flags and the command text. */
 function splitRun(raw) {
@@ -201,6 +206,10 @@ export function applyEdits(model, ops) {
         while (k < data.length && data[k][1] <= at) k++;
         if (k < data.length && at + text.length > data[k][0]) {
           throw new EditError(`line ${ins.lineStart}: the text to change also occurs inside a quoted string`);
+        }
+        // An argument is data as well: `echo pip install x`. The match begins with what separates it.
+        if (!COMMAND_START.test(body.slice(Math.max(0, at - 500), at) + (/^[\s;&|(]/.test(text) ? text[0] : ''))) {
+          throw new EditError(`line ${ins.lineStart}: the text to change also occurs as an argument`);
         }
         return text.replace(sub.pattern, sub.with);
       });

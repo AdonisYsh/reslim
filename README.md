@@ -135,7 +135,7 @@ Every option of `reslim --help`:
 | `--no-color` | Plain text. |
 | `--max-size <size>` | Exit 1 when the image's uncompressed size exceeds this (`500MB`). |
 | `--max-compressed-size <size>` | The same for the compressed layers (gzip'd here when the archive stores them uncompressed). |
-| `--max-savings <size>` | Exit 1 when safe savings left unused exceed this (`0`: none allowed). |
+| `--max-savings <size>` | Exit 1 when safe savings left unused exceed this (`0`: none allowed). Counts what is reported: a safe saving under 16 KiB and under 1% of the image is not, unless the small ones of its rule are over either together. |
 | `--baseline <report.json>` | An earlier JSON report to compare the size against. |
 | `--max-growth <size\|N%>` | Exit 1 when the image grew more than this against the baseline (needs `--baseline`). |
 | `--fix` | Write the safe rewrites into the Dockerfile (and `.dockerignore` lines where a rewrite needs them). |
@@ -433,10 +433,10 @@ JSON report shows what applied. See [SECURITY.md](SECURITY.md).
 node tests/node.js                  # unit tests: no install step, no network, no docker
 node tools/check-types.mjs          # the JSDoc typedefs still name the keys the code writes
 node tests/node.js --filter tar     # tests whose name contains "tar"
-node tools/corpus.mjs               # 111 real images (needs docker and the network)
+node tools/corpus.mjs               # 113 real images (needs docker and the network)
 ```
 
-`corpus/` holds 111 Dockerfiles in three groups: images that are mostly
+`corpus/` holds 113 Dockerfiles in three groups: images that are mostly
 avoidable bytes, images with one small fault, and images built the way an
 expert would build them. `tools/corpus.mjs` builds each one, runs reslim on
 it and checks that it found what is there and nothing that is not: an image
@@ -447,7 +447,7 @@ content, owner and mode, and that a second run finds nothing left.
 
 The corpus runs weekly and on demand (`.github/workflows/corpus.yml`), and
 is run by hand before a release is tagged. The last full run
-passed 109 of 111 from a warm Docker cache; the other two, whose cached
+passed 111 of 113 from a warm Docker cache; the other two, whose cached
 originals held older packages than a fresh build gets, passed when built fresh. Five
 cases are marked as known limits: what they contain is only avoidable if one
 knows what the image is for.

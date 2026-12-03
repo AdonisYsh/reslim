@@ -409,6 +409,10 @@ export async function sweep(parent = tmpdir(), now = Date.now()) {
       // Still the directory its owner file and its entries were read in (what is left: `sameDirectory`).
       if (!sameDirectory(await lstat(at, { bigint: true }), info)) continue;
       // An analysis process left without its supervisor may still be writing in there: a few tries.
+      // The owner file goes last: a sweep cut short leaves a directory the next one still knows.
+      for (const entry of await readdir(at)) {
+        if (entry !== OWNER_FILE) await rm(join(at, entry), { recursive: true, force: true, maxRetries: 2 });
+      }
       await rm(at, { recursive: true, force: true, maxRetries: 2 });
       removed.push(at);
     } catch {
@@ -1710,6 +1714,7 @@ export async function supervise(argv, { stdout = process.stdout, stderr = proces
       stderr.write(safeLog(`\nreslim: the run's temporary directory ${sandbox.base} was replaced while the run was set up. Nothing was checked.\n`));
       return 3;
     }
+    if (halt.signal.aborted) return stopped();
     analysis = startAnalysis([...confined, join(staged.tool, 'cli', 'child.mjs')], {
       // Standard input only when the archive comes from it: a terminal or a socket there is not the analysis's to use.
       stdio: [staged.image.kind === 'stdin' ? stdin : 'ignore', 'pipe', 'pipe'], env, cwd: sandbox.workdir, host: watched, onRefused: stopEngines,
@@ -1744,7 +1749,8 @@ export async function supervise(argv, { stdout = process.stdout, stderr = proces
     if (sandbox !== null) await removeSandbox(sandbox.base);
     // A probe stopped by `end` still removes its own directory; nothing sweeps one it leaves half removed.
     if (halt.signal.aborted) await probesOver();
-    await swept;
+    // A run that was stopped does not wait for the directories of others.
+    if (!halt.signal.aborted) await swept;
     for (const [signal, listener] of onSignal) process.removeListener(signal, listener);
     process.removeListener('SIGUSR1', onUsr1);
   }

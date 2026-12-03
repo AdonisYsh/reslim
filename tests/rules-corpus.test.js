@@ -714,8 +714,10 @@ test('rules: a later step that reads a package index by a relative path or a dir
     return r === undefined ? 'none' : r.level === 'safe' && !r.rewrite.replacement.includes(later) ? 'before' : 'after';
   };
   for (const later of ['tar -C /var/lib -cf /opt/x apt/lists', 'tar -C /var/lib -cf /opt/x .', 'cp -a /var /opt/x', 'cd /var/lib && tar cf /opt/x *',
-    'tar -cf /opt/x /', 'rsync -a /var/lib/ /opt/x']) assert.notEqual(await level(later), 'before', later);
-  for (const later of ['tar -C / -xzf /a.tgz', 'cp /a /var/lib', 'cd / && echo a', 'cp -r /var/www /opt/x']) assert.equal(await level(later), 'before', later);
+    'tar -cf /opt/x /', 'rsync -a /var/lib/ /opt/x', 'cd /var/lib && grep -rl x', 'grep -rl x /var/lib > /opt/x', 'find /var -type f > /opt/x',
+    'cd /var/lib/apt && du -s > /opt/x', 'sha256sum /var/lib/*/*', 'python3 -c "import os; print(os.listdir(\'/var/lib\'))"', 'du -s /', 'find / -name x -exec cat {} +']) assert.notEqual(await level(later), 'before', later);
+  for (const later of ['tar -C / -xzf /a.tgz', 'cp /a /var/lib', 'cd / && echo a', 'cp -r /var/www /opt/x', 'find / -name "*.pyc" -delete',
+    'chown -R app /var', 'mkdir -p /var/lib', 'cmake --install /src --prefix /', 'ls /var/lib', 'find /var/log -type f']) assert.equal(await level(later), 'before', later);
 });
 
 test('rules: many small safe savings of one rule are reported when they are large together, and a few are not', async () => {
@@ -728,4 +730,16 @@ test('rules: many small safe savings of one rule are reported when they are larg
   };
   assert.equal(await build(40), 40);
   assert.equal(await build(2), 0);
+});
+
+test('rules: pip install as an argument is never rewritten; the cache is removed instead', async () => {
+  const cmd = 'pip install six && echo pip install six > /opt/hint';
+  const { one } = await advise(`FROM base:1\nRUN ${cmd}\n`, [[`RUN /bin/sh -c ${cmd}`,
+    (b) => b.file('root/.cache/pip/http-v2/0/d/0da2.body', 'C'.repeat(40000)).file('opt/hint', 'x')]]);
+  assert.equal(one('pip-no-cache-dir').rewrite.replacement, `RUN ${cmd} \\\n && rm -rf /root/.cache/pip`);
+});
+
+test('rules: the history of an image may repeat a COPY flag', async () => {
+  const { historyCopyFlags } = await import('../engine/command-text.js');
+  assert.equal(historyCopyFlags('COPY --chown=a --chown=b a.txt /app/ # buildkit').flags.chown, 'b');
 });

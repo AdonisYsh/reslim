@@ -284,8 +284,8 @@ const INSERTED = [
   [String.raw`poetry[ \t]+install`, '--without dev'],
   [String.raw`pdm[ \t]+install`, '--prod'],
 ].map(([command, flag, tail]) => {
-  // As DEV_SUBS: only where nothing but the tail, an option or the end of the command follows.
-  const end = tail === undefined ? '' : String.raw`(?=[ \t\\]*(?:$|&&|;|\|\||--))`;
+  // As DEV_SUBS: only where nothing but the tail and options without a separate value follow.
+  const end = tail === undefined ? '' : String.raw`(?=(?:[ \t]+--[\w-]+(?:=[^\s;&|\\]+)?)*[ \t\\]*(?:$|&&|;|\|\|))`;
   const flags = String.raw`(?:[ \t]+${flag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=[ \t\\]|$))`;
   return {
     flag,

@@ -585,6 +585,11 @@ async function selectImage(run, outer) {
 
   const image = images.values().next().value;
   const config = await readJson(image.configPath);
+  const configSize = resolveOuter(outer, image.configPath)?.size ?? 0;
+  if (config === null && configSize > opts.jsonBlobLimit) {
+    throw new EngineError(ErrorCode.IMAGE_TOO_LARGE,
+      `The image config ${image.configPath} is ${configSize} bytes, over the ${opts.jsonBlobLimit}-byte limit.`, { config: image.configPath, size: configSize, limit: opts.jsonBlobLimit });
+  }
   if (!config || typeof config !== 'object') {
     throw new EngineError(ErrorCode.NO_MANIFEST,
       `The image config ${image.configPath} could not be read.`, { config: image.configPath });

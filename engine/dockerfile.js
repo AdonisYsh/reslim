@@ -760,6 +760,9 @@ function splitShell(src, byLine) {
   for (let i = 0; i < src.length; i++) {
     const ch = src[i];
     const top = stack.length === 0 ? null : stack[stack.length - 1];
+    // $'…' is a quote of its own in bash, zsh and ksh (\' does not end it), and a plain one after a $
+    // in dash: what it hides depends on the shell.
+    if (ch === '$' && src[i + 1] === "'" && top !== "'" && top !== '"') return { commands, bail: "an ANSI-C quote ($'…')" };
 
     if (top === "'") {
       if (ch === "'") stack.pop();

@@ -706,3 +706,20 @@ test('rules: no yarn --production for Yarn 2 and later', async () => {
   assert.equal(berry.rewrite, null);
   assert.ok(berry.evidence.some((e) => /Yarn 2 or later \(\/app\/\.yarnrc\.yml\)/.test(e)), berry.evidence.join(' / '));
 });
+
+test('rules: remove-dev-deps has no rewrite when a later step runs a script, or a program whose steps are not shown', async () => {
+  const run = async (later) => {
+    const df = `FROM node:22\nCOPY . /app/\nRUN cd /app && npm ci\nRUN ${later}\n`;
+    const project = JSON.stringify({ name: 'app', version: '1.0.0', dependencies: { ms: '2.1.3' }, devDependencies: { 'left-pad': '1.3.0' } });
+    const pkg = (b, n, v) => b.dir(`app/node_modules/${n}/`).file(`app/node_modules/${n}/package.json`, JSON.stringify({ name: n, version: v }))
+      .file(`app/node_modules/${n}/index.js`, 'p'.repeat(900));
+    const r = (await imaged(df, [
+      ['COPY . /app/', (b) => { b.dir('app/').file('app/package.json', project); }],
+      ['RUN /bin/sh -c cd /app && npm ci', (b) => { b.dir('app/').dir('app/node_modules/'); pkg(b, 'ms', '2.1.3'); pkg(b, 'left-pad', '1.3.0'); }],
+      [`RUN /bin/sh -c ${later}`, (b) => b.file('app/out', 'x')],
+    ])).of('remove-dev-deps')[0];
+    return r.rewrite === null ? r.evidence.find((e) => /^No automatic rewrite/.test(e)) : 'rewrite';
+  };
+  for (const later of ['npm run build:prod', 'npm test', 'npm run lint', 'npx tsc', 'make', './build.sh']) assert.match(await run(later), /later build step/, later);
+  for (const later of ['npm cache clean --force', 'echo a', 'npm config set x y']) assert.equal(await run(later), 'rewrite', later);
+});

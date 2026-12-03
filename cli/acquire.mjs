@@ -15,7 +15,7 @@ import { randomBytes } from 'node:crypto';
 import { constants as fsConstants, createReadStream, createWriteStream } from 'node:fs';
 import { lstat, mkdtemp, open, readFile, realpath, rename, rm, stat, statfs } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, posix, win32 } from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import zlib from 'node:zlib';
@@ -304,6 +304,12 @@ export function engineEnv(env = process.env, platform = process.platform) {
   const out = {};
   for (const [k, v] of Object.entries(env)) {
     if (typeof v === 'string' && keep.has(fold(k))) out[k] = v;
+  }
+  // The engine is looked up in PATH: never in the working directory, which a relative or empty entry stands for.
+  const path = Object.keys(out).find((k) => fold(k) === 'PATH');
+  if (path !== undefined) {
+    const p = platform === 'win32' ? win32 : posix;
+    out[path] = out[path].split(p.delimiter).filter((d) => p.isAbsolute(d)).join(p.delimiter);
   }
   return out;
 }

@@ -10,7 +10,7 @@ You need Node 22.22, 24.13, 25.3 or newer.
 node tests/node.js                  # unit tests: no install, no network, no Docker
 node tests/node.js --filter tar     # only tests whose name contains "tar"
 node tools/check-types.mjs          # JSDoc typedefs in engine/types.js against the keys the engine writes (drift check)
-node tools/corpus.mjs               # 115 real images: needs Docker and the network, slow
+node tools/corpus.mjs               # 116 real images: needs Docker and the network, slow
 ```
 
 On NixOS, prefix the commands with `nix-shell -p nodejs_22 --run`, for example:

@@ -743,6 +743,8 @@ function splitShell(src, byLine) {
   // An operator with no command before it (`; a`, `a && ; b`, `a ; ; b`) or after it (`a &&` at
   // the end): the shell refuses the script.
   let empty = false;
+  // Where the last escaped character is: an escaped blank or operator is part of a word.
+  let escaped = -2;
 
   const emit = (end, nextJoiner) => {
     const text = (pieces + src.slice(pieceStart, end)).trim();
@@ -823,6 +825,7 @@ function splitShell(src, byLine) {
         continue;
       }
       i++;
+      escaped = i;
       cmdPos = false;
       afterOp = false;
       continue;
@@ -837,7 +840,7 @@ function splitShell(src, byLine) {
       continue;
     }
     // Not after `)`: what ends with one here is a substitution, and `$(a)#b` is one word.
-    const wordStart = i === 0 || /[\s;&|(]/.test(src[i - 1]);
+    const wordStart = i === 0 || (escaped !== i - 1 && /[\s;&|(]/.test(src[i - 1]));
     if (ch === '#' && wordStart) {
       const end = src.indexOf('\n', i);
       pieces += src.slice(pieceStart, i);

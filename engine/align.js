@@ -208,7 +208,7 @@ export function align(index, model, baseRef) {
   if (status === 'mismatch') {
     if (unreconciled) reasons.unshift('The history does not reconcile with the layers.');
     warnings.push(makeWarning(MODULE, 'ALIGNMENT_MISMATCH', 'warn',
-      'The Dockerfile does not match the image history, so sizes are reported by layer only, not by line. '
+      `${found === null ? 'The Dockerfile could not be compared with the image history' : 'The Dockerfile does not match the image history'}, so sizes are reported by layer only, not by line. `
       + (reasons.length > 0 ? reasons.join(' ') : ''),
       {
         unmatchedInstructions: unmatched.map((i) => ({ instruction: i, line: model.instructions[i].lineStart })),
@@ -351,10 +351,9 @@ export function lineageInstructions(model, finalStage) {
  * null when the two sides are too long to compare (ANCHOR_CELL_LIMIT).
  */
 function anchorMatches(instructions, entries, shellOf) {
-  const m = instructions.length;
-  const n = entries.length;
+  let m = instructions.length;
+  let n = entries.length;
   if (m === 0 || n === 0) return [];
-  if (m * n > ANCHOR_CELL_LIMIT) return null;
   // Every text is normalized once and compared as a number: the table below
   // is m × n cells, and neither side's length is ours to choose.
   const ids = new Map();
@@ -385,6 +384,11 @@ function anchorMatches(instructions, entries, shellOf) {
     return (j) => seen[j].id === want && seen[j].keyword === ins.keyword
       && (copy === null || (entries[j].createdBy.startsWith(copy) && sameOwnerFlags(ins, entries[j].createdBy)));
   });
+  // A common tail is matched as it stands, as the walk below would: the table is for what is before it.
+  const tail = [];
+  while (m > 0 && n > 0 && eq[m - 1](n - 1)) tail.push([--m, --n]);
+  tail.reverse();
+  if (m * n > ANCHOR_CELL_LIMIT) return null;
   // dp[i][j] = LCS of instructions[0, i) and entries[0, j)
   const dp = [];
   for (let i = 0; i <= m; i++) dp.push(new Uint16Array(n + 1));
@@ -410,7 +414,7 @@ function anchorMatches(instructions, entries, shellOf) {
       j--;
     }
   }
-  return out;
+  return [...out, ...tail];
 }
 
 /**

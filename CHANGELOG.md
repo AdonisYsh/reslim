@@ -63,7 +63,7 @@ covered and may change in any release.
   command a variable names); a RUN with a bash `$'…'` quote is not split or edited, and only a RUN
   whose commands are named plainly is merged or appended to; `cache-mount` gives a review item instead
   of removing a cache that a later step resolves packages from, or that holds
-  build output (`~/.m2/repository`, `~/.gradle/caches`; in a cache mount too),
+  build output (`~/.m2/repository` unless the RUN only fetches and packages and nothing was installed into it, `~/.gradle/caches`; in a cache mount too),
   or when the image's start command or an `ONBUILD` trigger may use it; cache
   roots that are symbolic links in the image get no rewrite; every Maven goal
   reads `~/.m2`; Node's compile cache and ccache stay in place when a later

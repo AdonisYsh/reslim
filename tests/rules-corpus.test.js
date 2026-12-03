@@ -764,6 +764,7 @@ test('rules: a working directory named by a variable may be the package index, w
     return one('clean-apt-same-run').level;
   };
   assert.equal(await level('/var/lib/apt'), 'review');
+  assert.equal(await level('var/lib/apt'), 'review');
   assert.equal(await level('/srv/app'), 'safe');
 });
 
@@ -771,5 +772,9 @@ test('rules: ~/.m2/repository is a download cache when the RUN only fetches and 
   const level = async (cmd) => (await advise(`FROM base:1\nRUN ${cmd}\n`, [[`RUN /bin/sh -c ${cmd}`,
     (b) => b.file('root/.m2/repository/org/a/1.0/a-1.0.bin', 'J'.repeat(40000)).file('usr/bin/mvn', 'x').file('app/t.jar', 'x')]])).one('cache-mount').level;
   for (const cmd of ['mvn package', 'mvn -B -q -DskipTests clean package', 'mvn dependency:go-offline']) assert.equal(await level(cmd), 'safe', cmd);
-  for (const cmd of ['mvn install', 'mvn clean deploy', 'mvn install:install-file -Dfile=a', 'mvn package && ./x.sh', 'mvn -f pom.xml install']) assert.equal(await level(cmd), 'review', cmd);
+  // A pom (or .mvn/maven.config) may bind install to package: the plugin leaves this file.
+  const bound = await advise('FROM base:1\nRUN mvn package\n', [['RUN /bin/sh -c mvn package', (b) => b.file('root/.m2/repository/org/a/1.0/a-1.0.bin', 'J'.repeat(40000))
+    .file('root/.m2/repository/org/a/maven-metadata-local.xml', 'x').file('usr/bin/mvn', 'x')]]);
+  assert.equal(bound.one('cache-mount').level, 'review');
+  for (const cmd of ['mvn install', 'mvn clean deploy', 'mvn install:install-file -Dfile=a', 'mvn package && ./x.sh', 'mvn package && timeout 9 mvn install', "mvn package && bash -c 'mvn install'", 'mvn package && echo . | xargs mvn install', 'MAVEN_ARGS=install mvn package', 'mvn -f pom.xml install']) assert.equal(await level(cmd), 'review', cmd);
 });

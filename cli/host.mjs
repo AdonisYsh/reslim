@@ -599,7 +599,7 @@ const isCleanup = (text, o) => CLEANUPS.some(([re, check]) => {
 // a directory whose path ends in one of these, outside what junk.js never looks at, or a cache of
 // TMP_CACHES right under /tmp. A new marker there must be added here as well.
 export const CACHE_MARKERS = Object.freeze(['go/pkg/mod/cache/download', '.local/share/pnpm/store', '.gradle/wrapper/dists', '.cache/go-build',
-  '.cache/composer', '.cache/pypoetry', '.cargo/registry', '.composer/cache', '.gradle/caches', '.m2/repository',
+  '.cache/composer', '.cache/pypoetry', '.cargo/registry', '.cache/pdm', '.m2/wrapper', '.composer/cache', '.gradle/caches', '.m2/repository',
   '.cache/ccache', '.cache/yarn', '.cache/pnpm', '.cache/pipx', '.yarn/cache', '.pnpm-store', '.cache/pip', '.cache/uv',
   '.cargo/git', '.ccache', '.npm']);
 // A cache mount a fix may add to a RUN. No comma: nothing else (`from=`, `source=`, `id=`) comes with it.

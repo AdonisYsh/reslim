@@ -1,0 +1,7 @@
+{
+  "summary": "the chown re-owns a working directory that was there before the COPY: COPY --chown would leave it to root, so there is no safe rewrite",
+  "any": [
+    "copy-chown"
+  ],
+  "maxSavingsBytes": 100000
+}

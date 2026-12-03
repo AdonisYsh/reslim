@@ -93,18 +93,18 @@ const INTERPRETERS = /^(?:node|nodejs|deno|bun|python[\d.]*|pypy[\d.]*|java|ruby
 
 // Longest first: the directory a cache lives in, as the path up to and including the marker.
 const CACHE_MARKERS = ['go/pkg/mod/cache/download', '.local/share/pnpm/store', '.gradle/wrapper/dists', '.cache/go-build',
-  '.cache/composer', '.cache/pypoetry', '.cargo/registry', '.composer/cache', '.gradle/caches', '.m2/repository',
+  '.cache/composer', '.cache/pypoetry', '.cargo/registry', '.cache/pdm', '.m2/wrapper', '.composer/cache', '.gradle/caches', '.m2/repository',
   '.cache/ccache', '.cache/yarn', '.cache/pnpm', '.cache/pipx', '.yarn/cache', '.pnpm-store', '.cache/pip', '.cache/uv',
   '.cargo/git', '.ccache', '.npm'];
 const CACHE_TOOLS = {
   'npm-cache': ['npm', 'npx', 'node', 'corepack', 'yarn', 'pnpm'],
-  'build-cache': ['go', 'cargo', 'rustup', 'mvn', 'gradle', 'gradlew', 'composer', 'ccache', 'gcc', 'cc', 'g++', 'clang', 'make'],
+  'build-cache': ['go', 'cargo', 'rustup', 'mvn', 'mvnw', 'gradle', 'gradlew', 'composer', 'ccache', 'gcc', 'cc', 'g++', 'clang', 'make'],
 };
 // The tools that read a category's cache when the image's start command runs them. (node itself
 // never reads ~/.npm; npx, npm, yarn and pnpm do: `npx pkg` runs what is in it, offline.)
 const CACHE_RUNTIME_TOOLS = {
   'npm-cache': ['npm', 'npx', 'yarn', 'pnpm', 'pnpx', 'corepack'],
-  'build-cache': ['go', 'cargo', 'mvn', 'gradle', 'gradlew', 'composer'],
+  'build-cache': ['go', 'cargo', 'mvn', 'mvnw', 'gradle', 'gradlew', 'composer'],
 };
 // The tools that read a cache directory during a build, by the cache's marker: a later RUN that runs
 // one of them to resolve or fetch packages may need what an earlier RUN left in it (go builds from
@@ -117,7 +117,7 @@ const CACHE_READERS = [
     ['npm', 'npx', 'corepack', 'yarn', 'pnpm', 'pnpx']],
   [['go/pkg/mod/cache/download', '.cache/go-build'], ['go']],
   [['.cargo/registry', '.cargo/git'], ['cargo']],
-  [['.m2/repository'], ['mvn', 'mvnw', 'gradle', 'gradlew', 'sbt', 'lein', 'ant']],
+  [['.m2/repository', '.m2/wrapper'], ['mvn', 'mvnw', 'gradle', 'gradlew', 'sbt', 'lein', 'ant']],
   [['.gradle/caches', '.gradle/wrapper/dists'], ['gradle', 'gradlew']],
   [['.composer/cache', '.cache/composer'], ['composer']],
   [['.cache/ccache', '.ccache'], ['ccache']],
@@ -192,6 +192,18 @@ const OUTPUT_CACHES = ['.m2/repository', '.gradle/caches'];
 const MAVEN_DOWNLOADS = new Set(['validate', 'initialize', 'compile', 'test-compile', 'test', 'package', 'verify', 'clean',
   'dependency:go-offline', 'dependency:resolve', 'dependency:resolve-plugins', 'dependency:copy-dependencies', 'dependency:tree']);
 
+// Maven run by another command (timeout, xargs, a string).
+const MAVEN_WORD = /(?:^|[\s/"'`(;&|])mvnw?(?=$|[\s"'`;&|)])/;
+
+/** True when the layer of a RUN holds what the install plugin writes beside each artifact, whatever ran it (a pom, a config file). */
+function installedArtifacts(env, ins) {
+  const layer = env.layerOf.get(ins.index);
+  if (layer === undefined) return true;
+  const L = env.index.layers[layer];
+  for (let i = L.fileStart; i < L.fileEnd; i++) if (env.index.files[i].path.endsWith('/maven-metadata-local.xml')) return true;
+  return false;
+}
+
 /** True when all a RUN does with Maven is fetch: each mvn runs only such goals, and no step is out of sight. */
 function mavenOnlyFetches(env, ins) {
   let maven = false;
@@ -200,9 +212,11 @@ function mavenOnlyFetches(env, ins) {
       maven = true;
       const goals = parseArgs(an.args, { short: 'fPpDsgtTlrb', long: ['file', 'activate-profiles', 'projects', 'define', 'settings', 'global-settings', 'threads', 'log-file', 'resume-from', 'builder'] }).operands;
       if (!goals.every((o) => MAVEN_DOWNLOADS.has(o.word.text))) return false;
-    } else if (an.programName === null || opaqueIn(env, an, true) !== null) return false;
+    } else if (an.programName === null || SHELLS.has(an.programName) || MAVEN_WORD.test(commandText(an)) || opaqueIn(env, an, true) !== null) return false;
   }
-  return maven;
+  // Options and goals from elsewhere: the environment, a heredoc.
+  return maven && !installedArtifacts(env, ins) && heredocText(ins) === '' && !env.model.instructions.some((i) => (i.keyword === 'ENV' || i.keyword === 'ARG') && /\bMAVEN_(?:ARGS|CMD_LINE_ARGS)\b/.test(i.args))
+    && !/\bMAVEN_(?:ARGS|CMD_LINE_ARGS)=/.test(ins.args);
 }
 // Marker prefixes too general to say which cache a command means.
 const GENERIC_CACHE_WORDS = new Set(['.cache', '.local', '.local/share', 'go', 'go/pkg']);
@@ -481,7 +495,7 @@ const unknownDir = (env, run) => env.once(`unknown-dir:${run.index}`, () => {
 });
 
 // A value that is a directory above, at or in a package index.
-const VAR_DIR = /[=\s"']\/+var(?:\/+(?:lib|cache)(?:\/+(?:apt|apk|dnf|yum|libdnf5|zypp)[^\s"';&|]*)?)?\/*(?=["'\s;&|]|$)/;
+const VAR_DIR = /[=\s"']\/*var(?:\/+(?:lib|cache)(?:\/+(?:apt|apk|dnf|yum|libdnf5|zypp)[^\s"';&|]*)?)?\/*(?=["'\s;&|]|$)/;
 
 /** True when an ENV, an ARG or the RUN itself gives such a directory to a variable (or may). */
 const namesVarDir = (env, run) => env.once('var-dir-values', () => env.model.instructions.some((i) => (i.keyword === 'ENV' || i.keyword === 'ARG') && VAR_DIR.test(i.args)))
@@ -1858,12 +1872,20 @@ function copyChown(env) {
         if (e.layer >= hLayer) break;
         previous.set(e.path, e.layer);
       }
+      const dirsBefore = new Map();
+      for (const e of env.index.files) {
+        if (e.layer >= Math.min(...copyLayers)) break;
+        if (e.type === 'dir') dirsBefore.set(e.path, e);
+      }
       const L = env.index.layers[hLayer];
       let foreign = null;
       for (let i = L.fileStart; i < L.fileEnd && foreign === null; i++) {
         const e = env.index.files[i];
         if (targets.some((t) => t === e.path || t.startsWith(`${e.path}/`))) continue;
         if (!copyLayers.has(previous.get(e.path))) foreign = e.path;
+        // A COPY's layer lists the directories that were there before it (a WORKDIR) beside what it
+        // writes; the flag does not re-own them, and only the targets themselves stay in the chown.
+        else if (e.type === 'dir' && dirsBefore.has(e.path) && !targets.includes(e.path)) foreign = e.path;
       }
       // COPY --chown/--chmod applies to everything the COPY writes, the parent directories it
       // creates included (measured on Docker 29). The rewrite is the same image only when the
@@ -1885,12 +1907,7 @@ function copyChown(env) {
       // flag leaves them as they are (measured; one the context itself holds it would change).
       const dests = stored.map((s) => copyDestination(env, s));
       const above = (e) => e.type === 'dir' && dests.every((d) => d !== null && d.startsWith(`/${e.path}/`));
-      const before = new Map();
-      for (const e of env.index.files) {
-        if (e.layer >= Math.min(...copyLayers)) break;
-        if (e.type === 'dir') before.set(e.path, e);
-      }
-      const kept = (e) => above(e) && before.has(e.path) && given(before.get(e.path)) === given(e);
+      const kept = (e) => above(e) && dirsBefore.has(e.path) && given(dirsBefore.get(e.path)) === given(e);
       if (result !== null) {
         for (const layer of copyLayers) {
           const C = env.index.layers[layer];
@@ -2084,7 +2101,7 @@ function noInstallRecommends(env) {
         min: sum(claims.filter((c) => find(c).leaf === true).map((c) => c.bytes)),
         max: sum(claims.map((c) => c.bytes)),
         basis: 'visible bytes of the packages this RUN installed that no requested package depends on; the lower bound counts '
-          + 'only packages nothing depends on at all, the upper bound every package apt could have left out',
+          + 'only packages nothing depends on at all, the upper bound every such package but the compiler toolchain, which remove-compilers counts',
       }),
       cache: 'none',
       cacheReason: null,
@@ -2564,7 +2581,7 @@ function removePycache(env) {
       breakage: 'Python recompiles each module it imports at every container start (slower start, more CPU), and again on every start when the directory is not writable by the run-time user.',
       evidence: [
         `${fmt(sum(found.map((j) => j.bytes)))} of .pyc files under ${where} are stored in this layer.`,
-        'PYTHONDONTWRITEBYTECODE=1 during the install avoids writing them in the first place.',
+        'pip install --no-compile avoids writing them in the first place.',
       ],
       ops: roots === null ? null
         : roots.map((r) => `/${r}`).map((dir) => ({ op: 'append', ins: ins.index, command: `find ${quote(dir)} -name __pycache__ -type d -prune -exec rm -rf {} +` })),

@@ -52,10 +52,13 @@ test('hardening: aligning many equal commands does not renormalize per cell', as
 test('hardening: a Dockerfile and a history too long to compare end in a mismatch, not in a table', async () => {
   const commands = Array.from({ length: 2500 }, (_, i) => `echo ${i}`);
   const model = parseDockerfile(`FROM scratch\n${commands.map((c) => `RUN ${c}`).join('\n')}\n`);
-  const { value, ms } = await timed(() => align(historyIndex(commands), model, null));
+  const { value, ms } = await timed(() => align(historyIndex([...commands, 'changed']), model, null));
   assert.equal(value.status, 'mismatch');
   assert.match(value.warnings.find((w) => w.code === 'ALIGNMENT_MISMATCH').message, /too many to align/);
+  assert.match(value.warnings.find((w) => w.code === 'ALIGNMENT_MISMATCH').message, /could not be compared/);
   assert.ok(ms < 10000, `took ${ms} ms`);
+  // Two that agree need no table.
+  assert.equal(align(historyIndex(commands), model, null).status, 'aligned');
 });
 
 test('hardening: a lockfile nested 50,000 deep is refused, not recursed into', () => {

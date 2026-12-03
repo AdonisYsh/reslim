@@ -85,7 +85,7 @@ in its evidence.
 | `clean-apt-same-run` | safe, else review | apt lists and caches (and apt's own logs) left by a `RUN`: clean them in the same `RUN`. A later `RUN` that runs apt, or a program whose steps the Dockerfile does not show, is merged in before the cleanup; an `ONBUILD` trigger or a `CMD`/`ENTRYPOINT`/`HEALTHCHECK` that runs apt makes it review. |
 | `clean-apk-cache` | safe, else review | The apk index and cache left by a `RUN`. |
 | `clean-rpm-cache` | safe, else review | dnf, yum and zypper metadata and caches left by a `RUN`. |
-| `pip-no-cache-dir` | safe, else review | The download cache of pip, uv, Poetry or pipx kept in the layer: add pip's `--no-cache-dir`, or remove it in the same `RUN`. |
+| `pip-no-cache-dir` | safe, else review | The download cache of pip, uv, Poetry, PDM or pipx kept in the layer: add pip's `--no-cache-dir`, or remove it in the same `RUN`. |
 | `cache-mount` | safe, else review | Build caches of npm, yarn, pnpm, Go, Cargo, Maven, Gradle, Composer and ccache stored in a layer: a cache mount, or removal in the same `RUN`. Review when the image's start command runs the tool or names the cache directory, when a later step resolves packages from the cache, names it, or runs a program whose steps the Dockerfile does not show, when an `ONBUILD` trigger may run, or when the cache holds build output (`~/.m2/repository`, `~/.gradle/caches`; in a cache mount too). Node's compile cache and ccache stay in place when a later `RUN` fills them again. |
 | `copy-chown` | safe, else review | A recursive `chown` or `chmod` that stores a copied tree twice: use `COPY --chown` or `--chmod`. Safe only when the `chown` follows the `COPY` directly (inert `ENV`, `LABEL`, `ARG`, `EXPOSE`, `STOPSIGNAL`, `HEALTHCHECK`, `CMD`, `ENTRYPOINT`, `SHELL`, `MAINTAINER` and `ONBUILD` may sit between); otherwise review. |
 | `chown-before-run` | safe, else review | A recursive `chown` right after the step that created the files: merge it into that `RUN`. |
@@ -380,7 +380,7 @@ action input).
   resident memory per entry, of which about 200 are the entry's own record.
   Measured on Linux x86-64 with Node 22 (other platforms and Node versions
   differ): about 284 MB for a real image of 150,000 entries, and for an image of
-  empty files with 50-character names 734 MB for 1,000,000 entries, 1.53 GB for
+  empty files with 50-character names 734 to 865 MB (by Node version) for 1,000,000 entries, 1.53 GB for
   2,000,000 and 2.24 GB for 3,000,000. The cost grows with the length of the
   paths: 2,000,000 files with 130-character paths peaked at 1.79 GB. (The limit
   on the file names of an image, 256 Mi in all, allows about 134 characters on
@@ -437,10 +437,10 @@ JSON report shows what applied. See [SECURITY.md](SECURITY.md).
 node tests/node.js                  # unit tests: no install step, no network, no docker
 node tools/check-types.mjs          # the JSDoc typedefs still name the keys the code writes
 node tests/node.js --filter tar     # tests whose name contains "tar"
-node tools/corpus.mjs               # 115 real images (needs docker and the network)
+node tools/corpus.mjs               # 116 real images (needs docker and the network)
 ```
 
-`corpus/` holds 115 Dockerfiles in three groups: images that are mostly
+`corpus/` holds 116 Dockerfiles in three groups: images that are mostly
 avoidable bytes, images with one small fault, and images built the way an
 expert would build them. `tools/corpus.mjs` builds each one, runs reslim on
 it and checks that it found what is there and nothing that is not: an image
@@ -451,7 +451,7 @@ content, owner and mode, and that a second run finds nothing left.
 
 The corpus runs weekly and on demand (`.github/workflows/corpus.yml`), and
 is run by hand before a release is tagged. The last full run
-passed 113 of 115 from a warm Docker cache; the other two, whose cached
+passed 114 of 116 from a warm Docker cache; the other two, whose cached
 originals held older packages than a fresh build gets, passed when built fresh. Five
 cases are marked as known limits: what they contain is only avoidable if one
 knows what the image is for.

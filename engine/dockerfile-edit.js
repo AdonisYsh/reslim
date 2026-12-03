@@ -60,7 +60,7 @@ export function endsEarly(ins) {
 
 /** True for a command word no expansion can turn into another command: literal, or a program by its path. */
 // (`;`: what the pseudo split leaves of `-exec x {} \;`.)
-export const isPlainName = (name) => /^(?:!|;|\[\[?|\]\]?|[\w.+:@%/-]+)$/.test(name) || (name.includes('/') && /^(?:[\w.+:@%/-]|\$\w+|\$\{\w+\}|`[^`]*`|\$\([^()]*\))+$/.test(name));
+export const isPlainName = (name) => /^(?:!|;|\[\[?|\]\]?|[\w.+:@%/-]+)$/.test(name) || (name.includes('/') && /^(?:[\w.+:@%/-]|\$\w+(?!\w)|\$\{\w+\}|`[^`]*`|\$\([^()]*\))+$/.test(name));
 
 const earlyEnds = new WeakMap();
 
@@ -212,9 +212,9 @@ export function applyEdits(model, ops) {
         if (k < data.length && at + text.length > data[k][0]) {
           throw new EditError(`line ${ins.lineStart}: the text to change also occurs inside a quoted string`);
         }
-        // (A window that does not reach back to the start of the RUN does not start a command.)
+        // (A window that does not reach back to the start of the RUN does not start a command: `)` fits nothing, and `\` no operator.)
         // An argument is data as well: `echo pip install x`. The match begins with what separates it.
-        if (!COMMAND_START.test((at > 500 ? 'x' : '') + body.slice(Math.max(0, at - 500), at) + (/^[\s;&|(]/.test(text) ? text[0] : ''))) {
+        if (!COMMAND_START.test((at > 500 ? ')\\' : '') + body.slice(Math.max(0, at - 500), at) + (/^[\s;&|(]/.test(text) ? text[0] : ''))) {
           throw new EditError(`line ${ins.lineStart}: the text to change also occurs as an argument`);
         }
         return text.replace(sub.pattern, sub.with);

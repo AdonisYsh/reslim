@@ -778,3 +778,10 @@ test('rules: ~/.m2/repository is a download cache when the RUN only fetches and 
   assert.equal(bound.one('cache-mount').level, 'review');
   for (const cmd of ['mvn install', 'mvn clean deploy', 'mvn install:install-file -Dfile=a', 'mvn package && ./x.sh', 'mvn package && timeout 9 mvn install', "mvn package && bash -c 'mvn install'", 'mvn package && echo . | xargs mvn install', 'MAVEN_ARGS=install mvn package', 'mvn -f pom.xml install']) assert.equal(await level(cmd), 'review', cmd);
 });
+
+test('rules: a package cache a COPY brings in, and Bundler\'s gems, are review findings without a rewrite', async () => {
+  const copied = await advise('FROM base:1\nCOPY /root/.npm /root/.npm\n', [['COPY /root/.npm /root/.npm', (b) => b.file('root/.npm/_cacache/content-v2/sha512/a/b', 'C'.repeat(2_000_000))]]);
+  assert.deepEqual([copied.one('cache-mount').level, copied.one('cache-mount').rewrite, copied.one('cache-mount').prediction.bytes], ['review', null, 2_000_000]);
+  const gems = await advise('FROM base:1\nRUN bundle install\n', [['RUN /bin/sh -c bundle install', (b) => b.file('usr/local/bundle/cache/rack-3.0.gem', 'G'.repeat(2_000_000)).file('usr/local/bundle/gems/rack-3.0/a.rb', 'x')]]);
+  assert.deepEqual([gems.one('cache-mount').level, gems.one('cache-mount').rewrite], ['review', null]);
+});

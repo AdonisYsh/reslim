@@ -358,6 +358,9 @@ action input).
   certainty are counted. Files hard-linked into a cache or another package (uv,
   esbuild) count where the link's bytes are stored, and an environment shared
   with the installer itself (Poetry with `virtualenvs.create false`) is left undecided.
+- **Package lists and settings in between**: two package steps with an `ENV`, `ARG` or
+  other setting between them are not merged, since the setting would then apply to
+  the earlier step, or not to the later one.
 - **What a safe cleanup cannot see**: removing a package index (apt lists, the
   apk index, dnf/yum/zypper metadata) or a build cache is safe only if nothing
   reads it afterwards. reslim checks every later `RUN`, including the programs

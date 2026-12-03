@@ -593,3 +593,23 @@ test('supervise: a TMPDIR that is not safe to remove from, or whose path has a "
     await box.remove();
   }
 }, { timeoutMs: 60_000 });
+
+test('acquire: a temporary file a killed run left is removed by a later write, and nothing else is', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { writeFile, utimes, readdir, symlink } = await import('node:fs/promises');
+  const { writeFileAtomic } = await import('../cli/acquire.mjs');
+  const box = await tempDir();
+  try {
+    const old = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    const make = async (name, at) => { await writeFile(box.path(name), 'x'); if (at) await utimes(box.path(name), at, at); };
+    await make('.Dockerfile.123.0123456789ab.tmp', old);
+    const kept = ['.Dockerfile.123.0123456789ac.tmp', '.Dockerfile.x.0123456789ab.tmp', '.Other.123.0123456789ab.tmp', 'notes.tmp'];
+    await make(kept[0], null);
+    for (const k of kept.slice(1)) await make(k, old);
+    if (process.platform !== 'win32') { await symlink('notes.tmp', box.path('.Dockerfile.9.0123456789ab.tmp')); kept.push('.Dockerfile.9.0123456789ab.tmp'); }
+    await writeFileAtomic(box.path('Dockerfile'), 'FROM a\n');
+    assert.deepEqual((await readdir(box.dir)).sort(), [...kept, 'Dockerfile'].sort());
+  } finally {
+    await box.remove();
+  }
+});

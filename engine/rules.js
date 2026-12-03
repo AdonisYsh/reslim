@@ -2640,6 +2640,50 @@ function cleanRpm(env) {
   return out;
 }
 
+// The downloaded gems Bundler and RubyGems keep beside what they installed.
+const GEM_CACHE = /(?:^|\/)(?:bundle|gems\/[\d.]+|ruby\/[\d.]+)\/cache\/[^/]+\.gem$/;
+
+/**
+ * Package caches no rewrite here reaches: one a COPY or ADD brings in from a build stage or the
+ * context, and the gems Bundler keeps. Reported only, never rewritten.
+ */
+function unreachedCaches(env) {
+  const out = [];
+  const report = (layer, ins, found, title, why, breakage) => out.push({
+    rule: 'cache-mount',
+    tier: 2,
+    title,
+    instructions: [ins.index],
+    layers: [layer],
+    claims: found.map((j) => claim('junk', j)),
+    predict: exact,
+    cache: 'none',
+    cacheReason: null,
+    breakage,
+    evidence: [`${fmt(sum(found.map((j) => j.bytes)))} of package cache is stored in this layer, for example /${env.paths(found[0])[0]}.`],
+    ops: null,
+    why,
+  });
+  for (const [layer, ins] of [...env.targetByLayer].sort((a, b) => a[0] - b[0])) {
+    if (ins.keyword === 'COPY' || ins.keyword === 'ADD') {
+      const found = env.junkIn(layer, ['npm-cache', 'build-cache', 'pip-cache']);
+      if (found.length > 0) {
+        report(layer, ins, found, `Leave the package cache out of what is copied (${lines(ins)})`,
+          'what is copied is chosen in the Dockerfile or .dockerignore, and the copy may be wanted',
+          'A step or a start command that installs from the copied cache (offline) would miss it.');
+      }
+    } else if (ins.keyword === 'RUN') {
+      const found = env.junkIn(layer, ['source-archives']).filter((j) => env.paths(j).every((p) => GEM_CACHE.test(p)));
+      if (found.length > 0) {
+        report(layer, ins, found, `Remove the downloaded gems after the install (${lines(ins)})`,
+          'which directory holds them depends on the Bundler settings: `rm -rf` it at the end of the same RUN',
+          '`gem pristine` and an offline reinstall need the downloaded gems.');
+      }
+    }
+  }
+  return out;
+}
+
 /** An archive that a RUN unpacks or installs from, and leaves beside the result. */
 function removeArchive(env) {
   const out = [];
@@ -3061,7 +3105,7 @@ function reorderInstructions(env) {
 
 // ---------------------------------------------------------------- driver
 
-const RULES = [mergeCreateDelete, cleanApt, cleanApk, cleanRpm, pipNoCache, cacheMount, copyChown, chownBeforeRun, dockerignoreGit,
+const RULES = [mergeCreateDelete, cleanApt, cleanApk, cleanRpm, pipNoCache, cacheMount, unreachedCaches, copyChown, chownBeforeRun, dockerignoreGit,
   noInstallRecommends, removeDocs, removeArchive, stripBinaries, removeDevDeps, removePyDevDeps, removePycache, multiStageSplit, removeCompilers,
   baseSwapSlim, baseSwapJre, baseSwapDistroless, reorderInstructions];
 

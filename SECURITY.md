@@ -30,9 +30,9 @@ working directory can make reslim
 - propose, as **safe**, a Dockerfile change that alters what the image contains or does;
 - run past `--timeout`.
 
-We acknowledge a report within 3 working days. For a high or critical report,
-we aim to ship a fix, or publish a plan for one, within 30 days. We credit the
-reporter in the release notes unless they ask otherwise.
+We aim to acknowledge a report within 7 days, and fix high and critical ones
+first. There is no guaranteed time to a fix.
+We credit the reporter in the release notes unless they ask otherwise.
 
 ## What the tool does about it
 
@@ -190,6 +190,28 @@ shell, no package manager.
 - `--pull-base` decides from the reference's spelling, without DNS, whether a
   registry is local or private. A registry name whose DNS points at a private
   address is not caught. Name such a base with `--base` only if you mean it.
+
+## Cryptography and quantum computers
+
+reslim has no public-key cryptography, no encryption, no signatures and no keys,
+so it has nothing Shor's algorithm breaks. It uses:
+
+- SHA-256, to compare file contents and name a pull request comment. Grover's
+  algorithm leaves about 128 bits against a preimage; a collision takes about
+  2^128 work, or in theory 2^85 with a quantum computer and memory of that size. A test keeps other hashes, ciphers and key operations out.
+- the operating system's random bytes, for names nobody may guess (48 to 128 bits).
+
+What surrounds it is not all quantum-safe, and reslim cannot make it so:
+
+- **Release attestations** are signed through Sigstore with elliptic curves (ECDSA),
+  which a large quantum computer would break. Each release also carries SHA-512
+  checksums. A checksum shows a file is unchanged, not who made it: compare it with
+  a copy obtained another way, or rebuild the image from the tagged commit
+  (its layers are reproducible).
+- **TLS** to registries and to GitHub belongs to the container engine and Node.
+  Whether a connection uses a post-quantum key exchange depends on both ends.
+- **Git** names commits on GitHub by SHA-1, also in a pin of this Action. That is weak
+  against collisions without any quantum computer.
 
 ## What it does not defend against
 

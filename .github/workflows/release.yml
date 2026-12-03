@@ -25,6 +25,9 @@ jobs:
     needs: ci
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      image: ${{ steps.push.outputs.image }}
+      digest: ${{ steps.push.outputs.digest }}
     permissions:
       contents: read
       packages: write # push the image to ghcr.io
@@ -99,7 +102,19 @@ jobs:
             found
           ' CHANGELOG.md > notes.md
           grep -q '[^[:space:]]' notes.md || { echo "CHANGELOG.md has no section for ${GITHUB_REF_NAME#v}" >&2; exit 1; }
+      - name: SHA-512 checksums of the source and the image manifest
+        # Hashes only: no signature, so nothing a quantum computer breaks (SECURITY.md).
+        env:
+          IMAGE_AT_DIGEST: ${{ needs.image.outputs.image }}@${{ needs.image.outputs.digest }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          git archive --format=tar --prefix="reslim-$version/" --output "reslim-$version.tar" "$GITHUB_SHA"
+          docker buildx imagetools inspect --raw "$IMAGE_AT_DIGEST" > "reslim-$version-image-manifest.json"
+          sha512sum "reslim-$version.tar" "reslim-$version-image-manifest.json" > SHA512SUMS
       - name: Create the release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release create "$GITHUB_REF_NAME" --verify-tag --title "reslim $GITHUB_REF_NAME" --notes-file notes.md
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "reslim $GITHUB_REF_NAME" --notes-file notes.md \
+            "reslim-$version.tar" "reslim-$version-image-manifest.json" SHA512SUMS

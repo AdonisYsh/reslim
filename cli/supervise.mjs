@@ -1639,7 +1639,10 @@ export async function supervise(argv, { stdout = process.stdout, stderr = proces
     }, seconds * 1000);
   }
   /** The exit code of a run stopped by --timeout or a signal. */
+  /** The files of this run the host has changed: a run stopped after that says so. @type {string[]} */
+  const changed = [];
   const stopped = () => {
+    if (changed.length > 0) stderr.write(`\nreslim: stopped after the ${changed.join(' and the ')} had been written; the report may be missing.\n`);
     if (!timedOut) return SIGNAL_EXIT[signalled ?? 'SIGTERM'] ?? 143;
     stderr.write(`\nreslim: stopped after ${seconds} s without a result (--timeout); raise --timeout for a large image, or 0 for no limit. `
       + 'Nothing was checked. (A hostile image or Dockerfile built to stall the analysis would also end here.)\n');
@@ -1703,6 +1706,11 @@ export async function supervise(argv, { stdout = process.stdout, stderr = proces
     const host = localHost(plan);
     const watched = {
       ...host,
+      async write(kind, text) {
+        await host.write(kind, text);
+        if (kind === 'fix') changed.push('fixed Dockerfile');
+        else if (kind === 'dockerignore') changed.push('.dockerignore');
+      },
       async saveImage() {
         const path = await host.saveImage();
         archive = spooled = await stat(path).then((s) => s.size, () => 0);
@@ -1744,7 +1752,8 @@ export async function supervise(argv, { stdout = process.stdout, stderr = proces
       stderr.write(safeLog(`\nreslim: stopped the analysis process: ${filled} Nothing was checked.\n`));
       return 3;
     }
-    if (signalled !== null) return stopped();
+    // A signal that came once the analysis had reported its result changes nothing of it.
+    if (signalled !== null && !(Number.isInteger(result.done) && result.code === result.done)) return stopped();
     if (result.error) {
       stderr.write(`\nreslim: could not start the analysis process: ${result.error.message}\n`);
       return 3;

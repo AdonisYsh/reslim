@@ -13,7 +13,7 @@
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { constants as fsConstants, createReadStream, createWriteStream } from 'node:fs';
-import { lstat, mkdtemp, open, readFile, realpath, rename, rm, stat, statfs } from 'node:fs/promises';
+import { lstat, mkdtemp, open, readFile, readdir, realpath, rename, rm, stat, statfs, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, posix, win32 } from 'node:path';
 import { Transform } from 'node:stream';
@@ -624,6 +624,23 @@ export async function readTextFile(path, what, limit, shown = path) {
   }
 }
 
+const STALE_TEMP_MS = 60 * 60 * 1000;
+
+/**
+ * Removes the temporary files a killed run left beside a file it was writing: named as
+ * writeFileAtomic names them, regular, this user's, and an hour old (a write takes milliseconds).
+ */
+async function removeStaleTemps(dir, name, now = Date.now()) {
+  const uid = process.getuid?.();
+  for (const entry of await readdir(dir).catch(() => [])) {
+    if (!entry.startsWith(`.${name}.`) || !/^\d+\.[0-9a-f]{12}\.tmp$/.test(entry.slice(name.length + 2))) continue;
+    const at = join(dir, entry);
+    const info = await lstat(at).catch(() => null);
+    if (info === null || !info.isFile() || (uid !== undefined && info.uid !== uid) || info.mtimeMs + STALE_TEMP_MS > now) continue;
+    await unlink(at).catch(() => {});
+  }
+}
+
 /**
  * Replaces a file's content in one step: the text goes to a new file beside
  * the target, is flushed, and is renamed over it, so a crash leaves either the
@@ -664,6 +681,7 @@ export async function writeFileAtomic(target, text, { follow = true } = {}) {
     if (await realpath(dir) !== dir) throw refuse('a directory on the way to it has become a symbolic link');
     if (await lstat(real).then((x) => x.isSymbolicLink(), () => false)) throw refuse('it has become a symbolic link');
   };
+  await removeStaleTemps(dir, basename(real));
   const tmp = join(dir, `.${basename(real)}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`);
   let fh;
   try {

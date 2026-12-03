@@ -213,6 +213,12 @@ covered and may change in any release.
   (each counted, also when a name repeats), and byte totals past 2^53 − 1 (the
   regular files' sizes, the layer tars, the layer blobs, or any total of the
   report), where a number stops being exact.
+- Package caches that a `COPY` or `ADD` brings in, and the gems Bundler keeps, are
+  reported for review, without a rewrite.
+- A run stopped after it wrote a fix says so, and temporary files a killed run left
+  beside a file are removed by a later write of that file.
+- Releases carry SHA-512 checksums; SECURITY.md says what is and is not safe against
+  quantum computers.
 - A PAX global header changes no entry, as in Go's archive/tar, which Docker
   and containerd read layers with: a global `size` or `path` is ignored, so
   reslim reads a layer the way they do. Nothing of a global header is kept.

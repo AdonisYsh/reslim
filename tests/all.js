@@ -7,6 +7,7 @@ import './elf-probe.test.js';
 import './dpkg-status.test.js';
 import './image-reader.test.js';
 import './fixture-index.test.js';
+import './crypto.test.js';
 import './dockerfile.test.js';
 import './history-json.test.js';
 import './command-text.test.js';

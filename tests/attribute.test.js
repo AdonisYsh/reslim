@@ -522,3 +522,105 @@ test('attribute fixtures c, e, f: output and extraction targets, apk databases',
 test('attribute: dirKey cuts parents to three segments', () => {
   assert.deepEqual(['a', 'a/b', 'a/b/c/d/e', 'usr/lib/x86_64-linux-gnu/libc.so.6'].map(dirKey), ['', 'a', 'a/b/c', 'usr/lib/x86_64-linux-gnu']);
 });
+
+// One RUN of `words` commands, run through attribute(): the groups' owner rule and evidence.
+const bigRun = (text, files) => {
+  const v = {
+    layers: 1, base: null, files: files.map((f) => [0, f, 'file', 1]),
+    instructions: [[0, 'FROM', 1, 'debian', null], [1, 'RUN', 2, text, [text]]],
+    pairs: [[0, 1]],
+  };
+  return runVector(v).attribution.layers[0].groups.map((g) => `${g.owner.rule}:${g.owner.evidence ?? g.owner.packageId}`);
+};
+
+test('attribute: the install prefix is the last one given, a bare --prefix takes the next word', () => {
+  const f = ['opt/a/x', 'opt/b/x', 'opt/c/x', 'usr/local/x'];
+  assert.deepEqual(bigRun('./configure --prefix=/opt/a --prefix /opt/b && make install', f), ['make-install:make install (prefix /opt/b)']);
+  assert.deepEqual(bigRun('./configure --prefix /opt/b --prefix=/opt/a && make install', f), ['make-install:make install (prefix /opt/a)']);
+  assert.deepEqual(bigRun('make install DESTDIR=/opt/c PREFIX=/opt/a', f), ['make-install:make install (prefix /opt/a)']);
+  assert.deepEqual(bigRun('make install', f), ['make-install:make install (prefix /usr/local)']);
+  // The bare --prefix is the command's last word: it has no value yet, so the earlier prefix stands ...
+  assert.deepEqual(bigRun('./configure --prefix=/opt/a && make install --prefix', f), ['make-install:make install (prefix /opt/a)']);
+  // ... until a later word supplies it (here `echo`, in the next command), and then --prefix=/opt/a is read as usual.
+  assert.deepEqual(bigRun('make install --prefix && echo --prefix=/opt/a && make install', f).sort(),
+    ['make-install:make install (prefix /opt/a)', 'make-install:make install (prefix /usr/local)']);
+  // An unknowable prefix claims nothing, and a later known one replaces it.
+  assert.deepEqual(bigRun('./configure --prefix=$UNSET && make install', f), []);
+  assert.deepEqual(bigRun('./configure --prefix=$UNSET --prefix=/opt/c && make install', f), ['make-install:make install (prefix /opt/c)']);
+});
+
+test('attribute: a command of 200000 words is analysed, not a stack overflow', () => {
+  const text = `echo ${'w '.repeat(200000)}&& ./configure --prefix=/opt/a && make install`;
+  assert.deepEqual(bigRun(text, ['opt/a/x']), ['make-install:make install (prefix /opt/a)']);
+  // The same through ARG and through many commands that all touch one file (the latest wins by order).
+  const args = `ARG ${'a '.repeat(200000)}`;
+  const v = {
+    layers: 1, base: null, files: [[0, 'opt/a/x', 'file', 1]],
+    instructions: [[0, 'FROM', 1, 'debian', null], [1, 'ARG', 2, args, null], [2, 'RUN', 3, 'make install PREFIX=/opt/a', ['make install PREFIX=/opt/a']]],
+    pairs: [[0, 2]],
+  };
+  assert.deepEqual(runVector(v).attribution.layers[0].groups.map((g) => g.owner.rule), ['make-install']);
+});
+
+test('attribute: many make installs in one RUN are analysed in linear time', () => {
+  // CPU time, and 4N against N (linear is ~4x, quadratic ~16x), as in the npm listing test above.
+  const scenario = (n) => {
+    const text = `./configure --prefix=/opt/a && ${'make install && '.repeat(n)}make install`;
+    return () => {
+      const c0 = process.cpuUsage();
+      const got = bigRun(text, ['opt/a/x']);
+      const c = process.cpuUsage(c0);
+      assert.deepEqual(got, ['make-install:make install (prefix /opt/a)']);
+      return (c.user + c.system) / 1000;
+    };
+  };
+  const small = scenario(4000);
+  const large = scenario(16000);
+  small(); // warm-up
+  let tSmall = Infinity;
+  let tLarge = Infinity;
+  for (let rep = 0; rep < 3; rep++) {
+    tSmall = Math.min(tSmall, small());
+    tLarge = Math.min(tLarge, large());
+  }
+  const ratio = tLarge / Math.max(tSmall, 25); // below 25 ms the small run is timer and JIT noise
+  assert.ok(ratio < 8, `4x the make installs took ${ratio.toFixed(1)}x as long (${tSmall.toFixed(0)} -> ${tLarge.toFixed(0)} ms)`);
+  assert.ok(tLarge < 30000, `16000 make installs took ${tLarge.toFixed(0)} ms`); // hang guard
+});
+
+test('attribute: a Dockerfile of many aligned RUNs is analysed in linear time', () => {
+  // The base image's SHELL is consulted per RUN, so each RUN must not rescan the instructions before it.
+  const scenario = (n) => {
+    const instructions = [[0, 'FROM', 1, 'debian', null]];
+    const pairs = [];
+    for (let i = 0; i < n; i++) {
+      instructions.push([i + 1, 'RUN', i + 2, `echo ${i}`, [`echo ${i}`]]);
+      pairs.push([i, i + 1]);
+    }
+    const index = buildIndex({ layers: n, base: null, files: [], instructions, pairs });
+    const fs = resolveFs(index);
+    const packages = buildPackages(index, fs, [], undefined);
+    const model = buildModel(instructions);
+    const alignment = buildAlignment(n, { base: null, status: 'aligned', pairs });
+    alignment.baseShell = ['/bin/sh', '-c'];
+    return () => {
+      const c0 = process.cpuUsage();
+      const got = attribute({ index, fs, alignment, model, packages });
+      const c = process.cpuUsage(c0);
+      assert.equal(got.layers.length, n);
+      return (c.user + c.system) / 1000;
+    };
+  };
+  const small = scenario(10000);
+  const large = scenario(40000);
+  small(); // warm-up
+  let tSmall = Infinity;
+  let tLarge = Infinity;
+  for (let rep = 0; rep < 3; rep++) {
+    tSmall = Math.min(tSmall, small());
+    tLarge = Math.min(tLarge, large());
+  }
+  const ratio = tLarge / Math.max(tSmall, 25);
+  assert.ok(ratio < 8, `4x the RUNs took ${ratio.toFixed(1)}x as long (${tSmall.toFixed(0)} -> ${tLarge.toFixed(0)} ms)`);
+  assert.ok(tLarge < 30000, `40000 RUNs took ${tLarge.toFixed(0)} ms`); // hang guard
+});

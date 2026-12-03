@@ -16,7 +16,9 @@
 // Dockerfile as the supervisor reads it itself (`fixRefusal`), a .dockerignore
 // only with the patterns a fix adds at its end (`ignoreRefusal`), and each
 // output at most once a run. A refused write is an Error, not an InputError:
-// the run ends with exit code 3. The fix and the .dockerignore can each be checked
+// the run ends with exit code 3. A fix or .dockerignore refused for its text
+// (`RefusedEdit`) is the exception: the run made it itself, and cli/main.mjs ends
+// the run without it, with a FIX_REFUSED warning. The fix and the .dockerignore can each be checked
 // once without being written (`check`), so that neither is written unless both
 // pass. Every output path is written as the plan resolved it, never through a
 // symbolic link put there since.
@@ -50,6 +52,18 @@ const SOURCE_LIMIT = 1 * MiB;
 
 /** The text as the engine read it: no byte-order mark, LF line ends (cli/main.mjs normalizeText). */
 const asRead = (text) => (text.startsWith('\ufeff') ? text.slice(1) : text).replace(/\r\n/g, '\n');
+
+/**
+ * A fix or .dockerignore refused for its text: over its size limit, or not what `fixRefusal` or
+ * `ignoreRefusal` lets through. Nothing was written; cli/main.mjs reports it (FIX_REFUSED) and the
+ * run goes on. Any other refusal or failure of a write stays an Error.
+ */
+export class RefusedEdit extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'RefusedEdit';
+  }
+}
 
 /** @returns {Host} the operations, carried out in this process */
 export function localHost(plan) {
@@ -131,7 +145,7 @@ export function localHost(plan) {
    */
   const vetEdit = async (kind, text) => {
     const bytes = Buffer.byteLength(text);
-    if (bytes > WRITE_LIMITS[kind]) throw new Error(`refused to write the ${kind} output: ${bytes} bytes, over the limit of ${WRITE_LIMITS[kind]}`);
+    if (bytes > WRITE_LIMITS[kind]) throw new RefusedEdit(`refused to write the ${kind} output: ${bytes} bytes, over the limit of ${WRITE_LIMITS[kind]}`);
     if (kind === 'dockerignore') {
       if (plan.outputs.fix === null || plan.dockerignore === null) throw new InputError('this run does not write .dockerignore');
       const current = await readTextFile(plan.dockerignore, '.dockerignore', SOURCE_LIMIT).catch((e) => {
@@ -139,14 +153,14 @@ export function localHost(plan) {
         throw e;
       });
       const why = ignoreRefusal(current, text);
-      if (why !== null) throw new Error(`refused to write ${plan.dockerignore}: ${why}`);
+      if (why !== null) throw new RefusedEdit(`refused to write ${plan.dockerignore}: ${why}`);
       return plan.dockerignore;
     }
     if (!plan.outputs.fix) throw new InputError('this run has no fix output');
     if (!plan.dockerfile) throw new InputError('this run has no Dockerfile to fix');
     const original = await readTextFile(plan.dockerfile.path, 'Dockerfile', SOURCE_LIMIT);
     const why = fixRefusal(asRead(original), asRead(text));
-    if (why !== null) throw new Error(`refused to write the fixed Dockerfile: it is not a change reslim's fixes make (${why})`);
+    if (why !== null) throw new RefusedEdit(`refused to write the fixed Dockerfile: it is not a change reslim's fixes make (${why})`);
     return plan.outputs.fix;
   };
   return host;
@@ -331,8 +345,9 @@ const CLEANUPS = [
       return ps !== null && ps.length === 1 && !ps[0].star && ps[0].names.length >= 2 && !neverJunkUnder(ps[0].names);
     }],
   [String.raw`apt-get[ \t]+purge[ \t]+-y[ \t]+--auto-remove((?:[ \t]+[a-z0-9][a-z0-9+.:~-]*)+)`, (text, o) => {
-    const names = words(text);
-    const installed = aptInstalled(o);
+    // A name is compared without its `:<arch>` (engine/shell-words.js installCommand drops it from what an install names).
+    const names = words(text).map(withoutArch);
+    const installed = new Set([...aptInstalled(o)].map(withoutArch));
     return new Set(names).size === names.length && names.every((n) => installed.has(n) && toolchainPackage(n));
   }],
 ].map(([s, check]) => [new RegExp(`^${s}$`), check]);
@@ -419,8 +434,23 @@ const isVcsDir = (p) => !p.star && VCS_DIRS.includes(p.names[p.names.length - 1]
 
 /** The analyzed commands of the RUN `o`, as engine/rules.js `env.commands` reads them. */
 const commandsOf = (o) => runSegments(o).flatMap((s) => s.pipeline);
+// git's global options that take the next word as their value, and those after which git runs no
+// subcommand (git.c handle_options): `git -C /src -c k=v clone …` clones, `git log clone` and
+// `git --version clone` do not. engine/rules.js gitSubcommand reads them the same way: a change
+// there must be made here as well.
+export const GIT_GLOBAL_VALUED = Object.freeze(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env', '--attr-source', '--exec-path']);
+export const GIT_NO_SUBCOMMAND = Object.freeze(['-h', '--help', '-v', '--version', '--html-path', '--man-path', '--info-path']);
+/** The subcommand of the git command `an`: its first word after git's global options, or undefined. */
+function gitSubcommand(an) {
+  let k = 0;
+  while (k < an.args.length && an.args[k].text.startsWith('-')) {
+    if (GIT_NO_SUBCOMMAND.includes(an.args[k].text)) return undefined;
+    k += GIT_GLOBAL_VALUED.includes(an.args[k].text) ? 2 : 1;
+  }
+  return an.args[k]?.text;
+}
 /** True when the RUN `o` runs `git … clone`: dockerignore-git removes metadata in a RUN only then (engine/rules.js dockerignoreGit). */
-const clones = (o) => commandsOf(o).some((an) => an.programName === 'git' && an.args.some((w) => w.text === 'clone'));
+const clones = (o) => commandsOf(o).some((an) => an.programName === 'git' && gitSubcommand(an) === 'clone');
 /** True when the RUN `o` runs `go build`: strip-binaries then adds -ldflags or nothing, never a `strip` (engine/rules.js stripBinaries). */
 const goBuilds = (o) => commandsOf(o).some((an) => an.programName === 'go' && an.args[0]?.text === 'build');
 
@@ -492,6 +522,11 @@ function unpacked(o) {
     for (const an of s.pipeline) if (UNPACKERS.includes(an.programName)) for (const w of an.args) out.add(w.text);
   }
   return out;
+}
+
+/** The Debian package name `n` without an architecture qualifier (`gcc-12:amd64` is gcc-12). */
+function withoutArch(n) {
+  return n.replace(/:[a-z0-9][a-z0-9-]*$/, '');
 }
 
 /** The packages the apt-get install commands of the RUN `o` name: the only ones a fix may purge. */
@@ -650,15 +685,11 @@ export function fixRefusal(original, next) {
     if (/^[ \t]*#/.test(line) && !known.has(line)) return `line ${l}: a comment line that is not from the Dockerfile`;
   }
 
-  // Owners and modes the Dockerfile's own chown/chmod commands name: the only values a new COPY flag may take.
-  const owners = new Set();
-  for (const ins of O) {
-    for (const c of ins.commands ?? []) {
-      if (c.program !== 'chown' && c.program !== 'chmod') continue;
-      const w = words(c.text).slice(1).find((x) => !x.startsWith('-'));
-      if (w !== undefined) owners.add(`${c.program}=${w}`);
-    }
-  }
+  // copy-chown: the recursive chown/chmod RUNs a COPY flag may stand for, and the COPYs each may flag.
+  const chowns = chownRunsOf(om);
+  // The COPYs given a flag, each with the RUNs whose owner (mode) it took, and the chown RUNs reduced.
+  const flaggedCopies = new Map();
+  const reducedRuns = new Set();
 
   // The RUNs the shell refuses (`a && ; b`): what such a RUN does is no command's to say, so a fix leaves it as it is.
   const emptyAt = new Set(nm.issues.filter((x) => x.code === 'EMPTY_COMMAND').map((x) => x.line));
@@ -678,43 +709,114 @@ export function fixRefusal(original, next) {
       if (emptyAt.has(n.lineStart)) return `line ${n.lineStart}: the RUN has an empty command, which the shell refuses`;
       if ((n.args.match(/\S+/g) ?? []).length > RUN_WORDS_MAX) return `line ${n.lineStart}: the RUN has more than ${RUN_WORDS_MAX} words`;
     }
-    if (flagged(o, n, owners)) {
+    const runs = flagged(o, n, chowns);
+    if (runs !== null) {
+      flaggedCopies.set(j, runs);
       i++;
       j++;
       continue;
     }
-    const end = n.keyword === 'RUN' ? runOf(O, j, n) : null;
-    if (end !== null) {
+    const joined = n.keyword === 'RUN' ? runOf(O, j, n) : null;
+    if (joined !== null) {
+      for (const k of joined.reduced) reducedRuns.add(k);
       i++;
-      j = end;
+      j = joined.end;
       continue;
     }
     const moved = reordered(O, j, N, i);
     if (moved !== null) {
-      i += moved + 2;
-      j += moved + 1;
+      i += moved.copies + moved.runs + 1;
+      j += moved.runs + 1;
       continue;
     }
     return `line ${n.lineStart}: ${n.keyword} is not a change a fix makes to the instruction on line ${o.lineStart}`;
   }
   if (j !== O.length) return `the instruction on line ${O[j].lineStart} is gone`;
+  // copy-chown changes the COPYs and the chown together: each flag with the chown it stands for
+  // reduced, and each reduced chown with the flag on the COPYs right before it, from the first one
+  // flagged on (engine/rules.js copyChown: nothing but the re-owned COPYs and inert instructions
+  // between them and the chown).
+  for (const [c, runs] of flaggedCopies) {
+    if (!runs.some((h) => reducedRuns.has(h))) return `line ${O[c].lineStart}: the COPY gets an owner or mode, but no chown or chmod it stands for is reduced`;
+  }
+  for (const h of reducedRuns) {
+    const run = chowns.runs.get(h);
+    const flags = run?.copies.map((c) => flaggedCopies.get(c)?.includes(h) ?? false) ?? [];
+    const off = flags.indexOf(false);
+    if (flags[0] !== true || (off >= 0 && flags.slice(off).some(Boolean))) {
+      return `line ${O[h].lineStart}: the ${O[h].commands[0].program} is reduced, but not every COPY right before it gets its ${O[h].commands[0].program === 'chmod' ? 'mode' : 'owner'}`;
+    }
+  }
   return null;
 }
 
-/** True when `n` is the COPY/ADD `o` with an added `--chown`/`--chmod` that a chown/chmod of the Dockerfile names. */
-function flagged(o, n, owners) {
-  if ((o.keyword !== 'COPY' && o.keyword !== 'ADD') || n.keyword !== o.keyword) return false;
-  if (o.heredocs.length > 0 || n.heredocs.length > 0 || n.args !== o.args) return false;
+// The instructions that run nothing and write no file at their own step (engine/rules.js INERT):
+// only those and the re-owned COPYs may sit between a COPY and the chown its flag stands for. A
+// change there must be made here as well.
+export const INERT = Object.freeze(['ENV', 'LABEL', 'ARG', 'EXPOSE', 'STOPSIGNAL', 'HEALTHCHECK', 'CMD', 'ENTRYPOINT', 'SHELL', 'MAINTAINER', 'ONBUILD']);
+const RECURSIVE = /^(?:-[Rfhvc]*R[Rfhvc]*|--recursive)$/;
+
+/**
+ * The RUNs of the Dockerfile `model` copy-chown may reduce (engine/rules.js copyChown, soleChown):
+ * one recursive chown/chmod with an owner (mode) and a target, as { key: 'chown=<owner>', copies },
+ * `copies` the COPY/ADDs before it in its own stage (never one of the stage it is built FROM, which
+ * other stages may build on or copy from) with only INERT instructions and COPY/ADDs between,
+ * nearest first; and per COPY/ADD the RUNs it is one of the copies of (`takes`).
+ * @returns {{ runs: Map<number, { key: string, copies: number[] }>, takes: Map<number, number[]> }}
+ */
+function chownRunsOf(model) {
+  const O = model.instructions;
+  const runs = new Map();
+  const takes = new Map();
+  for (const h of O) {
+    if (h.keyword !== 'RUN' || h.stage === undefined || !Array.isArray(h.commands) || h.commands.length !== 1) continue;
+    const c = h.commands[0];
+    if (c.program !== 'chown' && c.program !== 'chmod') continue;
+    const all = words(c.text);
+    const kept = all.filter((w) => !CHOWN_OPTION.test(w));
+    if (kept.length < 3 || !all.some((w) => RECURSIVE.test(w))) continue;
+    const copies = [];
+    for (let k = h.index - 1; k >= 0 && O[k].stage === h.stage; k--) {
+      const x = O[k];
+      if (x.keyword === 'COPY' || x.keyword === 'ADD') copies.push(x.index);
+      else if (!INERT.includes(x.keyword)) break;
+    }
+    if (copies.length === 0) continue;
+    runs.set(h.index, { key: `${c.program}=${kept[1]}`, copies });
+    for (const x of copies) takes.set(x, [...(takes.get(x) ?? []), h.index]);
+  }
+  return { runs, takes };
+}
+
+/**
+ * The chown RUNs (chownRunsOf) whose owner or mode `n`, the COPY/ADD `o` with one `--chown` or
+ * `--chmod` added, takes, or null when it is not that.
+ *
+ * Residual: whether the chown's targets cover what the COPY writes. The rule flags a COPY only
+ * when the chown layer stores its files again (a finding of the image), and the host has no image
+ * data to check that against: a COPY of /etc/app/key right before `chmod -R 755 /app` may take
+ * --chmod=755 here. Getting there needs a compromised analysis, and the flag can then only carry
+ * the owner or mode of the recursive chown/chmod right after the COPY in its stage, the one the
+ * same fix reduces: an owner or mode that chown already gives the files it names.
+ */
+function flagged(o, n, chowns) {
+  if ((o.keyword !== 'COPY' && o.keyword !== 'ADD') || n.keyword !== o.keyword) return null;
+  if (o.heredocs.length > 0 || n.heredocs.length > 0 || n.args !== o.args) return null;
   const of = o.flags ?? {};
   const nf = n.flags ?? {};
-  if (Object.keys(of).some((k) => nf[k] !== of[k])) return false;
+  if (Object.keys(of).some((k) => nf[k] !== of[k])) return null;
   const added = Object.keys(nf).filter((k) => !Object.hasOwn(of, k));
-  return added.length > 0 && added.every((k) => (k === 'chown' || k === 'chmod') && owners.has(`${k}=${nf[k]}`));
+  if (added.length !== 1 || (added[0] !== 'chown' && added[0] !== 'chmod')) return null;
+  const key = `${added[0]}=${nf[added[0]]}`;
+  const runs = (chowns.takes.get(o.index) ?? []).filter((h) => chowns.runs.get(h).key === key);
+  return runs.length > 0 ? runs : null;
 }
 
 /**
  * The index after the last of the RUNs O[j..] that `n` is made of (each one's commands, as they
- * were or with an inserted flag, then cleanups), or null when it is not made so.
+ * were or with an inserted flag, or a chown reduced, then cleanups), with the RUNs whose chown is
+ * reduced, or null when it is not made so.
+ * @returns {{ end: number, reduced: number[] }|null}
  */
 function runOf(O, j, n) {
   if (!editableRun(n) || !editableRun(O[j])) return null;
@@ -724,19 +826,21 @@ function runOf(O, j, n) {
   // flags, or its reduced chown, then each cleanup added after it), `nc.length` once `n` ends.
   function* nextAt(k, p) {
     const o = O[k];
+    // [where the next commands start, whether O[k]'s chown is reduced]
     const starts = [];
     if (o.commands.every((c, t) => nc[p + t] !== undefined && (t === 0 || nc[p + t].joiner === c.joiner)
       && withoutInserted(nc[p + t].text) === withoutInserted(c.text) && keepsInserted(nc[p + t].text, c.text))) {
-      starts.push(p + o.commands.length);
+      starts.push([p + o.commands.length, false]);
     }
     // A recursive chown/chmod reduced to `chown <owner> <targets>` (copy-chown).
     if (o.commands.length === 1 && (o.commands[0].program === 'chown' || o.commands[0].program === 'chmod')) {
-      const kept = words(o.commands[0].text).filter((w) => !CHOWN_OPTION.test(w));
-      if (words(nc[p].text).join(' ') === kept.join(' ')) starts.push(p + 1);
+      const all = words(o.commands[0].text);
+      const kept = all.filter((w) => !CHOWN_OPTION.test(w));
+      if (kept.length < all.length && words(nc[p].text).join(' ') === kept.join(' ')) starts.push([p + 1, true]);
     }
-    for (let q of starts) {
+    for (let [q, reduced] of starts) {
       for (;;) {
-        yield q;
+        yield [q, reduced];
         if (q === nc.length || nc[q].joiner !== '&&' || !isCleanup(nc[q].text, o)) break;
         q++;
       }
@@ -744,7 +848,7 @@ function runOf(O, j, n) {
   }
   // A depth-first search for the first way the RUNs O[j..] line up with `n`, on a stack of its
   // own: one frame per RUN joined, so thousands of RUNs joined into one are no stack overflow.
-  // `seen` holds, per RUN k starting at command p, the end found (or null: no way).
+  // `seen` holds, per RUN k starting at command p, the way found ({ end, reduced }) or null: no way.
   const seen = new Map();
   const stack = [];
   let result;
@@ -760,60 +864,77 @@ function runOf(O, j, n) {
       result = null;
       return;
     }
-    stack.push({ key, k, next: nextAt(k, p) });
+    stack.push({ key, k, next: nextAt(k, p), reduced: false });
     result = undefined;
   };
-  const finish = (end) => {
-    seen.set(stack.pop().key, end);
-    result = end;
+  const finish = (way) => {
+    seen.set(stack.pop().key, way);
+    result = way;
   };
   enter(j, 0);
   while (stack.length > 0) {
     const f = stack[stack.length - 1];
     // The way through the RUN after this one was found: it is this one's too.
     if (result !== undefined && result !== null) {
-      finish(result);
+      finish(f.reduced ? { end: result.end, reduced: [f.k, ...result.reduced] } : result);
       continue;
     }
     const q = f.next.next();
     if (q.done) finish(null);
-    else if (q.value === nc.length) finish(f.k + 1);
-    else enter(f.k + 1, q.value);
+    else {
+      const [at, reduced] = q.value;
+      f.reduced = reduced;
+      if (at === nc.length) finish({ end: f.k + 1, reduced: reduced ? [f.k] : [] });
+      else enter(f.k + 1, at);
+    }
   }
-  const end = result ?? null;
-  if (end === null) return null;
+  const way = result ?? null;
+  if (way === null) return null;
+  const { end } = way;
   const members = O.slice(j, end);
   if (members.length === 1 ? otherFlags(n) !== otherFlags(members[0])
     : members.some((m) => otherFlags(m) !== '[]') || otherFlags(n) !== '[]') return null;
   const had = new Set(members.flatMap(mounts));
   const has = new Set(mounts(n));
   if ([...had].some((m) => !has.has(m)) || [...has].some((m) => !had.has(m) && !isCacheMount(m))) return null;
-  return end;
+  return way;
 }
 
 /**
- * The manifest copy (reorder-instructions): N[i] copies a few named files from the context to
- * the destination of `COPY . <dest>` (O[j]), the instructions after it follow unchanged and
- * O[j] itself comes after them. The number of instructions in between, or null.
+ * The manifest copy (reorder-instructions): N[i..] copy a few named files from the context to
+ * the destination of `COPY . <dest>` (O[j]), one COPY per directory of the context they are in
+ * (engine/rules.js reorderInstructions, byDir), the RUNs after O[j] follow unchanged and O[j]
+ * itself comes after them. As { copies, runs }: how many COPYs and RUNs, or null.
  */
 function reordered(O, j, N, i) {
   const x = O[j];
-  const n = N[i];
-  if ((x.keyword !== 'COPY' && x.keyword !== 'ADD') || n.keyword !== x.keyword) return null;
-  if (x.heredocs.length > 0 || n.heredocs.length > 0 || x.args.trim().startsWith('[') || x.flags?.from !== undefined) return null;
-  if (JSON.stringify(n.flags ?? {}) !== JSON.stringify(x.flags ?? {})) return null;
+  if ((x.keyword !== 'COPY' && x.keyword !== 'ADD') || x.heredocs.length > 0 || x.args.trim().startsWith('[') || x.flags?.from !== undefined) return null;
   const xw = words(x.args);
-  const nw = words(n.args);
   if (xw.length < 2 || !xw.slice(0, -1).some((s) => s === '.' || s === './' || s === '*')) return null;
   const dest = xw[xw.length - 1];
-  if (nw.length < 2 || nw[nw.length - 1] !== (dest.endsWith('/') ? dest : `${dest}/`)) return null;
-  const sources = nw.slice(0, -1);
-  if (sources.some((s) => !/^\w[\w./-]*$/.test(s) || s.split('/').includes('..') || (x.keyword === 'ADD' && ARCHIVE.test(s)))) return null;
+  const base = dest.endsWith('/') ? dest : `${dest}/`;
+  // Each COPY: the files of one directory of the context (none twice), to that directory below the destination.
+  const dirs = new Set();
+  let c = 0;
+  for (let n = N[i]; n !== undefined && n.keyword === x.keyword && n.raw !== x.raw; n = N[i + ++c]) {
+    if (n.heredocs.length > 0 || JSON.stringify(n.flags ?? {}) !== JSON.stringify(x.flags ?? {})) return null;
+    const nw = words(n.args);
+    if (nw.length < 2) return null;
+    const sources = nw.slice(0, -1);
+    if (sources.some((s) => !/^\w[\w./-]*$/.test(s) || s.split('/').some((d) => d === '' || d === '.' || d === '..')
+      || (x.keyword === 'ADD' && ARCHIVE.test(s)))) return null;
+    const dir = sources[0].includes('/') ? sources[0].slice(0, sources[0].lastIndexOf('/')) : '';
+    if (dirs.has(dir) || sources.some((s) => (s.includes('/') ? s.slice(0, s.lastIndexOf('/')) : '') !== dir)) return null;
+    if (nw[nw.length - 1] !== (dir === '' ? base : `${base}${dir}/`)) return null;
+    dirs.add(dir);
+  }
+  if (c === 0) return null;
+  // Only RUNs sit between (engine/rules.js reorderInstructions): a WORKDIR, ENV, ARG, USER, … there
+  // would apply to the moved COPY, and the context could land in another directory or under another owner.
   let m = 0;
-  while (N[i + 1 + m] !== undefined && O[j + 1 + m] !== undefined && N[i + 1 + m].raw === O[j + 1 + m].raw
-    && O[j + 1 + m].keyword !== 'FROM' && O[j + 1 + m].keyword !== 'COPY' && O[j + 1 + m].keyword !== 'ADD') {
+  while (N[i + c + m] !== undefined && O[j + 1 + m]?.keyword === 'RUN' && N[i + c + m].raw === O[j + 1 + m].raw) {
     m++;
-    if (N[i + 1 + m]?.raw === x.raw && O[j + m].keyword === 'RUN') return m;
+    if (N[i + c + m]?.raw === x.raw && N[i + c + m].keyword === x.keyword) return { copies: c, runs: m };
   }
   return null;
 }
@@ -856,7 +977,7 @@ export function serve(child, host) {
     }
     host[m.op](...args).then(
       (value) => reply({ ok: true, value: value ?? null }),
-      (e) => reply({ ok: false, input: e instanceof InputError, message: String(e?.message ?? e) }),
+      (e) => reply({ ok: false, input: e instanceof InputError, refused: e instanceof RefusedEdit, message: String(e?.message ?? e) }),
     );
   });
 }
@@ -871,7 +992,7 @@ export function remoteHost() {
     waiting.delete(m.id);
     if (waiting.size === 0) process.channel?.unref();
     if (m.ok) w.resolve(m.value);
-    else w.reject(m.input ? new InputError(m.message) : new Error(m.message));
+    else w.reject(m.input ? new InputError(m.message) : m.refused === true ? new RefusedEdit(m.message) : new Error(m.message));
   });
   // The channel alone must not keep the process alive once the work is done.
   process.channel?.unref();

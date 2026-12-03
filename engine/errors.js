@@ -37,6 +37,7 @@ export const WarningCode = Object.freeze({
   APT_LOG_GZIP_FAILED: 'APT_LOG_GZIP_FAILED',
   APT_LOG_GZIP_TOO_LARGE: 'APT_LOG_GZIP_TOO_LARGE',
   APT_LOG_GZIP_BUDGET_EXCEEDED: 'APT_LOG_GZIP_BUDGET_EXCEEDED',
+  FIX_REFUSED: 'FIX_REFUSED',
 });
 
 export class EngineError extends Error {

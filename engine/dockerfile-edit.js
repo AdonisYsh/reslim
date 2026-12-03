@@ -33,8 +33,58 @@
 // lands inside a trailing `# comment`, or a merge that changes the splitting.
 
 import { parseDockerfile } from './dockerfile.js';
+import { analyzeSegment, tokenize } from './shell-words.js';
 
 export class EditError extends Error {}
+
+// The most words (`args.match(/\S+/g)`) a RUN that --fix writes may have. cli/host.mjs refuses a
+// changed RUN past RUN_WORDS_MAX, so an edit that would make one is no rewrite at all: the two
+// numbers must stay equal.
+export const RUN_WORDS_MAX = 20_000;
+
+/**
+ * The first command of a RUN after which the rest of it may not run, or null: `exit` (but for
+ * `exit N` of a literal non-zero status, which fails the build with or without what follows),
+ * `exec` (the shell is replaced, or its redirections change), `return`, `logout`, a `kill` of the
+ * shell itself (`$$`, `$PPID`), `trap` (a trap on EXIT runs after the last command), and `eval`
+ * or a sourced file, either of which may be any of these. A command appended to such a RUN, or a
+ * RUN merged after it, may never run. Commands inside `sh -c '…'` end only that shell.
+ * @returns {string|null} the command's name
+ */
+export function endsEarly(ins) {
+  const texts = Array.isArray(ins.commands) ? ins.commands.map((c) => c.text) : [ins.args ?? ''];
+  for (const text of texts) {
+    let segments;
+    try {
+      segments = tokenize(text, { pseudo: true });
+    } catch {
+      return 'a command this file cannot read';
+    }
+    for (const seg of segments) {
+      const an = analyzeSegment(seg, true);
+      const name = an.program?.text ?? null;
+      if (name === null) continue;
+      if (name === 'exit') {
+        if (an.args.length === 1 && /^0*[1-9]\d*$/.test(an.args[0].text)) continue;
+        return 'exit';
+      }
+      if (['exec', 'return', 'logout', 'trap', 'eval', 'source', '.'].includes(name)) return name;
+      if (name === 'kill' && an.args.some((w) => /\$(?:\$|\{\$\}|\{?PPID\b)/.test(w.text))) return 'kill $$';
+    }
+  }
+  return null;
+}
+
+/** True when a command text ends with an operator (`;`, `&`, `|` not escaped) or a line continuation. */
+function endsWithOperator(body) {
+  let end = body.length;
+  const operator = end > 0 && ';&|'.includes(body[end - 1]);
+  if (operator) end--;
+  let escapes = 0;
+  while (end - escapes > 0 && body[end - escapes - 1] === '\\') escapes++;
+  // `find … -exec x {} \;`: an escaped `;` is an argument. `\\;` is a backslash, then the operator.
+  return operator ? escapes % 2 === 0 : escapes % 2 === 1;
+}
 
 /** @param {import('./types.js').DockerfileModel} model */
 export function editableRun(model, ins) {
@@ -141,7 +191,11 @@ export function applyEdits(model, ops) {
     // `cmd;` runs as `cmd` does: a lone trailing `;` is a style (mastodon ends every RUN so).
     // Not `\;` (an argument: find -exec … \;), not `;;` (the end of a case branch).
     if (/(?:^|[^;\\]);$/.test(body)) body = body.slice(0, -1).trimEnd();
-    if (/[;&|\\]$/.test(body)) throw new EditError(`line ${ins.lineStart}: the command ends with an operator`);
+    if (endsWithOperator(body)) throw new EditError(`line ${ins.lineStart}: the command ends with an operator`);
+    if (s.appends.length > 0 && s.body === null) {
+      const early = endsEarly(ins);
+      if (early !== null) throw new EditError(`line ${ins.lineStart}: the RUN runs ${early}, which may end it before a command added at its end runs`);
+    }
     // A command the RUN already ends with is not appended again (a second --fix before a rebuild).
     const tail = s.body !== null ? [] : ins.commands.map((c) => c.text);
     let appended = 0;
@@ -179,6 +233,10 @@ export function applyEdits(model, ops) {
         continue;
       }
       if (ins.keyword !== 'RUN') throw new EditError(`line ${ins.lineStart}: only RUN instructions can be merged`);
+      if (i < to) {
+        const early = endsEarly(ins);
+        if (early !== null) throw new EditError(`line ${ins.lineStart}: the RUN runs ${early}, which may end it before the steps merged after it run`);
+      }
       members.push(renderRun(i));
     }
     if (members.length === 0) throw new EditError('nothing left to merge');
@@ -291,6 +349,7 @@ export function verify(model, ops, result) {
     const ins = next.instructions[newIndex.get(oldIndex)];
     if (!ins || ins.keyword !== 'RUN' || !Array.isArray(ins.commands)) return 'an edited RUN no longer splits into commands';
     if (commands !== null && ins.commands.length !== commands) return 'an edited RUN does not hold the expected commands';
+    if ((ins.args.match(/\S+/g) ?? []).length > RUN_WORDS_MAX) return `the edited RUN would have more than ${RUN_WORDS_MAX} words, more than --fix writes`;
     return null;
   };
   for (const g of plan.groups) {

@@ -464,9 +464,18 @@ test('rules: a cache a later step reads, or one holding the build\'s own outputs
   const a = alone.one('cache-mount');
   assert.equal(a.level, 'review');
   assert.ok(!/line 3/.test(a.breakage), a.breakage);
-  // A cache mount keeps the files for the next build on this builder: with mvn in view and nothing reading it later, safe.
+  // A cache mount keeps the files for the next build on this builder, not in this image: what
+  // `mvn install` put there is gone from it as much as with rm -rf, so a mount is a review item too.
   const mounted = await advise('FROM base:1\nRUN mvn -B install\n', [['RUN /bin/sh -c mvn -B install', m2]]);
-  assert.equal(mounted.one('cache-mount').level, 'safe');
+  const mount = mounted.one('cache-mount');
+  assert.deepEqual([mount.level, mount.rewrite.replacement], ['review', 'RUN --mount=type=cache,target=/root/.m2/repository \\\n    mvn -B install']);
+  assert.match(mount.breakage, /\/root\/\.m2\/repository also holds what the build itself put there/);
+  // Every mvn goal resolves its plugins from ~/.m2: clean and help:* read it as much as package.
+  for (const goal of ['clean', 'help:effective-pom', '-q clean']) {
+    const later = await advise(`FROM base:1\nRUN mvn -B dependency:go-offline\nRUN mvn ${goal}\n`, [['RUN /bin/sh -c mvn -B dependency:go-offline', m2],
+      [`RUN /bin/sh -c mvn ${goal}`, (b) => b.file('x', 'x')]]);
+    assert.match(later.one('cache-mount').breakage, /The RUN on line 3 resolves packages/, goal);
+  }
   const reread = await advise('FROM base:1\nRUN mvn -B install\nRUN mvn -o -B package\n',
     [['RUN /bin/sh -c mvn -B install', m2], ['RUN /bin/sh -c mvn -o -B package', (b) => b.file('app.jar', 'j')]]);
   assert.equal(reread.one('cache-mount').level, 'review');
@@ -513,4 +522,172 @@ test('rules: remove-compilers purges toolchain packages by name, and nothing whe
   const r = await purge(['gcc-12', 'gccgo-12', 'libgcc-plugin']);
   assert.equal(r.rewrite, null);
   assert.ok(r.evidence.some((e) => /libgcc-plugin is counted for a file under a toolchain directory but is no compiler package by name/.test(e)), r.evidence.join(' / '));
+});
+
+test('rules: a later RUN that runs a program this file does not show is merged as a reader of the index, or blocks its cleanup', async () => {
+  // audit 8 (v-hidden-install): `RUN apt-get update`, then a COPY'd script that runs apt-get install.
+  const update = ['RUN /bin/sh -c apt-get update', (b) => b.file(LISTS, 'L'.repeat(5000))];
+  const copied = ['COPY install.sh /srv/install.sh', (b) => b.file('srv/install.sh', '#!/bin/sh\napt-get install -y hello\n', { mode: 0o755 })];
+  const hidden = await advise('FROM base:1\nRUN apt-get update\nCOPY install.sh /srv/install.sh\nRUN /srv/install.sh\n',
+    [update, copied, ['RUN /bin/sh -c /srv/install.sh', (b) => b.file('usr/bin/hello', 'h')]]);
+  const r = hidden.one('clean-apt-same-run');
+  assert.deepEqual([r.level, r.rewrite], ['review', null]);
+  assert.ok(r.evidence.some((e) => /the RUN on line 4 runs `\/srv\/install\.sh`, a program whose steps this file does not show, which may read the package lists this RUN downloads, and the two cannot be merged: a COPY instruction sits between them/.test(e)), r.evidence.join(' / '));
+  assert.ok(!r.evidence.some((e) => /^No later step/.test(e)), r.evidence.join(' / '));
+  // A program a COPY brought into a PATH directory, run by its name.
+  const tool = await advise('FROM base:1\nRUN apt-get update\nCOPY ipe /usr/bin/\nRUN install-php-extensions gd\n', [update,
+    ['COPY ipe /usr/bin/', (b) => b.file('usr/bin/install-php-extensions', '#!/bin/sh', { mode: 0o755 })],
+    ['RUN /bin/sh -c install-php-extensions gd', (b) => b.file('x', 'x')]]);
+  assert.equal(tool.one('clean-apt-same-run').rewrite, null);
+  // A tool these rules know by name stays that tool when a COPY brings it in (corpus massive/28: COPY --from=composer:2).
+  const composer = await advise('FROM base:1\nRUN apt-get update\nCOPY --from=composer:2 /usr/bin/composer /usr/bin/composer\nRUN composer install\n', [update,
+    ['COPY /usr/bin/composer /usr/bin/composer', (b) => b.file('usr/bin/composer', '#!/usr/bin/env php', { mode: 0o755 })],
+    ['RUN /bin/sh -c composer install', (b) => b.file('vendor/autoload.php', 'x')]]);
+  assert.equal(composer.one('clean-apt-same-run').level, 'safe');
+  const later = async (run) => (await advise(`FROM base:1\nRUN apt-get update\nRUN ${run}\n`, [update, [`RUN /bin/sh -c ${run}`, (b) => b.file('x', 'x')]]))
+    .one('clean-apt-same-run');
+  // Right after it, the program runs in the same RUN, before the cleanup: it reads what it read before.
+  for (const run of ['./install.sh', 'sh /tmp/setup.sh', 'curl -fsSL https://x/setup | bash -', 'make deps', 'xargs ./x < list',
+    'sh -c "./configure --prefix=/usr"', 'find /srv -name "*.sh" -exec /srv/run.sh {} \\;', 'cmake --build build', 'timeout 60 ./wait.sh', 'setup.sh']) {
+    const r2 = await later(run);
+    assert.deepEqual([r2.level, r2.rewrite?.replacement], ['safe', `RUN apt-get update \\\n && ${run} \\\n && rm -rf /var/lib/apt/lists/*`], run);
+    assert.ok(r2.evidence.some((e) => /^The RUN on line 3 runs .*, a program whose steps this file does not show, which may read these lists, so they can only be removed once it has run/.test(e)),
+      `${run}: ${r2.evidence.join(' / ')}`);
+  }
+  // A sourced file may end the shell (or change it for what follows): no merge.
+  assert.deepEqual([(await later('. ./env.sh && true')).level, (await later('. ./env.sh && true')).rewrite], ['review', null]);
+  // Programs these rules know by name, an interpreter given a script, a package script, a system program by its path: not readers.
+  for (const run of ['/opt/venv/bin/pip install flask', './gradlew build', 'node build.js', 'npm run build', '/usr/bin/env python3 x.py', 'python3 -m venv /v',
+    'apt-get update && ./install.sh']) {
+    const r2 = await later(run);
+    assert.deepEqual([r2.level, r2.rewrite.replacement], ['safe', 'RUN apt-get update \\\n && rm -rf /var/lib/apt/lists/*'], run);
+  }
+  // With nothing after it, the evidence says what was looked at and what not.
+  const alone = (await advise('FROM base:1\nRUN apt-get update\n', [update])).one('clean-apt-same-run');
+  assert.ok(alone.evidence.some((e) => /^No later step of this Dockerfile reads the lists: .*Not looked into: a script file the image runs when it starts/.test(e)), alone.evidence.join(' / '));
+});
+
+test('rules: an ONBUILD trigger or a start command that reads the index keeps its cleanup a review item', async () => {
+  const update = ['RUN /bin/sh -c apt-get update', (b) => b.file(LISTS, 'L'.repeat(5000))];
+  // audit 8 (onb-base): the trigger installs in every image built from this one.
+  const onbuild = await advise('FROM base:1\nRUN apt-get update\nONBUILD RUN apt-get install -y hello\n',
+    [update, ['ONBUILD RUN apt-get install -y hello', null]]);
+  const o = onbuild.one('clean-apt-same-run');
+  assert.deepEqual([o.level, o.rewrite], ['review', null]);
+  assert.ok(o.evidence.some((e) => /the ONBUILD on line 3 runs a step in every image built from this stage/.test(e)), o.evidence.join(' / '));
+  assert.ok(!o.evidence.some((e) => /^No later step/.test(e)), 'the evidence does not say nothing reads the lists');
+  // A trigger that runs nothing (a COPY of the child's context) reads nothing.
+  const copy = await advise('FROM base:1\nRUN apt-get update\nONBUILD COPY . /app\n', [update, ['ONBUILD COPY . /app', null]]);
+  assert.equal(copy.one('clean-apt-same-run').level, 'safe');
+  // audit 8 (cmd-reader): the container installs when it starts.
+  const cmd = await advise('FROM base:1\nRUN apt-get update\nCMD ["sh", "-c", "apt-get install -y hello && hello"]\n',
+    [update, ['CMD ["sh" "-c" "apt-get install -y hello && hello"]', null]]);
+  const c = cmd.one('clean-apt-same-run');
+  assert.deepEqual([c.level, c.rewrite], ['review', null]);
+  assert.ok(c.evidence.some((e) => /the CMD on line 3 reads the package lists when the container starts/.test(e)), c.evidence.join(' / '));
+  // A refresh after the RUN leaves the start command nothing of this RUN's to read.
+  const fresh = await advise('FROM base:1\nRUN apt-get update\nRUN apt-get update && apt-get install -y hello\nCMD ["sh", "-c", "apt-get install -y x"]\n',
+    [update, ['RUN /bin/sh -c apt-get update && apt-get install -y hello', (b) => b.file('var/lib/apt/lists/other_Packages', 'M'.repeat(5000)).file('usr/bin/hello', 'h')],
+      ['CMD ["sh" "-c" "apt-get install -y x"]', null]]);
+  const first = fresh.recommendations.find((x) => x.rule === 'clean-apt-same-run' && x.instructions[0] === 1);
+  assert.equal(first.level, 'safe');
+  const plain = await advise('FROM base:1\nRUN apt-get update\nCMD ["/app"]\n', [update, ['CMD ["/app"]', null]]);
+  assert.equal(plain.one('clean-apt-same-run').level, 'safe');
+});
+
+test('rules: a merge whose last step may end the RUN early (exit 0, exec) is refused: the cleanup after it would never run', async () => {
+  // audit 8 (x-exit-reader): the fixed image kept the lists.
+  const install = ['RUN /bin/sh -c apt-get update && apt-get install -y hello', (b) => b.file(LISTS, 'L'.repeat(5000)).file('usr/bin/hello', 'h')];
+  for (const last of ['apt-cache policy hello > /p && exit 0', 'apt-cache policy hello > /p && exec true']) {
+    const { one } = await advise(`FROM base:1\nRUN apt-get update && apt-get install -y hello\nRUN ${last}\n`, [install, [`RUN /bin/sh -c ${last}`, (b) => b.file('p', 'p')]]);
+    const r = one('clean-apt-same-run');
+    assert.deepEqual([r.level, r.rewrite], ['review', null], last);
+    assert.ok(r.evidence.some((e) => /the RUN on line 3 runs (exit|exec), which may end it before/.test(e)), r.evidence.join(' / '));
+  }
+  // Appending to the RUN that ends so is refused as well.
+  const own = await advise('FROM base:1\nRUN apt-get update && apt-get install -y hello && exit 0\n',
+    [['RUN /bin/sh -c apt-get update && apt-get install -y hello && exit 0', install[1]]]);
+  assert.deepEqual([own.one('clean-apt-same-run').level, own.one('clean-apt-same-run').rewrite], ['review', null]);
+  // `|| exit 1` fails the build either way: the cleanup is appended as before.
+  const failing = 'apt-get update && apt-get install -y hello || exit 1';
+  const ok = (await advise(`FROM base:1\nRUN ${failing}\n`, [[`RUN /bin/sh -c ${failing}`, install[1]]])).one('clean-apt-same-run');
+  assert.deepEqual([ok.level, ok.rewrite.replacement], ['safe', `RUN ${failing} \\\n && rm -rf /var/lib/apt/lists/*`]);
+});
+
+test('rules: a cache the start command names, or an ONBUILD after it, keeps cache-mount a review item', async () => {
+  const npm = (b) => b.file('root/.npm/_cacache/content-v2/sha512/aa/x', 'C'.repeat(200_000)).file('app/index.js', 'x');
+  // audit 8 (cmd-path): the start command lists the cache.
+  const listed = await advise('FROM base:1\nRUN npm ci\nCMD ["sh", "-c", "ls /root/.npm/_cacache/content-v2 | wc -l"]\n',
+    [['RUN /bin/sh -c npm ci', npm], ['CMD ["sh" "-c" "ls /root/.npm/_cacache/content-v2 | wc -l"]', null]]);
+  const l = listed.one('cache-mount');
+  assert.equal(l.level, 'review');
+  assert.match(l.breakage, /^The CMD on line 3 reads the cache directory when the container starts/);
+  const trigger = await advise('FROM base:1\nRUN npm ci\nONBUILD RUN npm run build\n', [['RUN /bin/sh -c npm ci', npm], ['ONBUILD RUN npm run build', null]]);
+  assert.match(trigger.one('cache-mount').breakage, /The ONBUILD on line 3 runs a step in every image built from this stage/);
+  // A script a later RUN runs may resolve packages; npm's own scripts never read npm's cache.
+  const script = await advise('FROM base:1\nRUN npm ci\nRUN ./build.sh\n', [['RUN /bin/sh -c npm ci', npm], ['RUN /bin/sh -c ./build.sh', (b) => b.file('app/dist.js', 'd')]]);
+  assert.match(script.one('cache-mount').breakage, /The RUN on line 3 runs `\.\/build\.sh`, a program whose steps this file does not show/);
+  // For go's caches the project's npm scripts count as well (a napi-rs or esbuild build runs go or cargo).
+  const go = (b) => b.file('root/go/pkg/mod/cache/download/x/@v/v1.mod', 'Z'.repeat(200_000));
+  const goLater = async (run) => (await advise(`FROM base:1\nRUN go mod download\nRUN ${run}\n`, [['RUN /bin/sh -c go mod download', go],
+    [`RUN /bin/sh -c ${run}`, (b) => b.file('app/dist.js', 'd')]])).one('cache-mount');
+  assert.match((await goLater('npm run build')).breakage, /runs `npm` \(the project's scripts\)/);
+  assert.match((await goLater('make')).breakage, /runs `make`/);
+  // ccache: a compile through it writes the same output with or without a hit, so make reads nothing of it.
+  const cc = (b) => b.file('root/.ccache/a/b.o', 'O'.repeat(200_000));
+  const ccache = await advise('FROM base:1\nRUN ccache gcc -c x.c\nRUN echo done > /d\n', [['RUN /bin/sh -c ccache gcc -c x.c', cc], ['RUN /bin/sh -c echo done > /d', (b) => b.file('d', 'd')]]);
+  assert.equal(ccache.one('cache-mount').level, 'safe');
+});
+
+test('rules: Node\'s compile cache a later RUN fills again is left where it is, and not counted (npm ci, then npm run build)', async () => {
+  // audit 8 (npm-n1): predicted 1,324,829, realised 419,328: npm run build wrote the compile cache again.
+  const layer = (b) => b.file('root/.npm/_cacache/content-v2/sha512/aa/x', 'C'.repeat(400_000))
+    .file('tmp/node-compile-cache/v22/abc/1', 'N'.repeat(900_000)).file('app/node_modules/a/index.js', 'a');
+  const { one } = await advise('FROM base:1\nRUN npm ci\nRUN npm run build\n', [['RUN /bin/sh -c npm ci', layer],
+    ['RUN /bin/sh -c npm run build', (b) => b.file('tmp/node-compile-cache/v22/abc/2', 'M'.repeat(1000)).file('app/dist.js', 'd')]]);
+  const r = one('cache-mount');
+  assert.equal(r.level, 'safe');
+  assert.deepEqual(r.prediction, { kind: 'exact', bytes: 400_000 });
+  assert.match(r.rewrite.replacement, /--mount=type=cache,target=\/root\/\.npm\b|rm -rf \/root\/\.npm$/);
+  assert.ok(!/node-compile-cache/.test(r.rewrite.replacement), r.rewrite.replacement);
+  assert.ok(r.evidence.some((e) => /^\/tmp\/node-compile-cache stays \(900(\.0)? kB\): the RUN on line 3 fills it again/.test(e)), r.evidence.join(' / '));
+  // With no later RUN of node's tools it goes with the rest.
+  const alone = await advise('FROM base:1\nRUN npm ci\n', [['RUN /bin/sh -c npm ci', layer]]);
+  assert.deepEqual(alone.one('cache-mount').prediction, { kind: 'exact', bytes: 1_300_000 });
+  // Only the compile cache in the layer, and a later RUN refills it: nothing to recommend.
+  const only = await advise('FROM base:1\nRUN npm ci\nRUN npm run build\n', [['RUN /bin/sh -c npm ci', (b) => b.file('tmp/node-compile-cache/v22/a', 'N'.repeat(900_000))],
+    ['RUN /bin/sh -c npm run build', (b) => b.file('app/dist.js', 'd')]]);
+  only.none('cache-mount');
+});
+
+test('rules: a cache under a symbolic link is not rewritten', async () => {
+  const { one } = await advise('FROM base:1\nRUN ln -s /cache /root/.npm\nRUN npm ci\n', [
+    ['RUN /bin/sh -c ln -s /cache /root/.npm', (b) => b.symlink('root/.npm', '/cache')],
+    ['RUN /bin/sh -c npm ci', (b) => b.file('root/.npm/_cacache/content-v2/x', 'C'.repeat(200_000))]]);
+  const r = one('cache-mount');
+  assert.deepEqual([r.level, r.rewrite], ['review', null]);
+  assert.ok(r.evidence.some((e) => /\/root\/\.npm is a symbolic link in the image/.test(e)), r.evidence.join(' / '));
+});
+
+test('rules: `git log clone` is no clone; git\'s global options come before the subcommand', async () => {
+  const dotgit = (b) => b.file('src/.git/objects/pack/p.pack', 'P'.repeat(2_000_000)).file('src/main.c', 'm');
+  const advice = (run) => advise(`FROM base:1\nRUN ${run}\n`, [[`RUN /bin/sh -c ${run}`, dotgit]]);
+  const cloned = (await advice('git -C / -c advice.detachedHead=false clone https://x/r /src')).one('dockerignore-git');
+  assert.match(cloned.title, /Delete the repository metadata after the clone/);
+  assert.equal(cloned.rewrite.replacement, 'RUN git -C / -c advice.detachedHead=false clone https://x/r /src \\\n && rm -rf /src/.git');
+  // No RUN that clones: no RUN to delete it in (and no COPY to keep it out of).
+  for (const run of ['git log clone > /x && cp -r /r /src', 'git --version clone && cp -r /r /src']) (await advice(run)).none('dockerignore-git');
+});
+
+test('rules: copy-chown moves the owner to a COPY only within one stage', async () => {
+  const copied = (b) => b.file('app/a.bin', 'A'.repeat(300_000));
+  const chowned = (b) => b.file('app/a.bin', 'A'.repeat(300_000), { uid: 1000, gid: 1000 });
+  const same = await advise('FROM base:1\nCOPY a.bin /app/\nRUN chown -R 1000:1000 /app\n', [['COPY a.bin /app/', copied], ['RUN /bin/sh -c chown -R 1000:1000 /app', chowned]]);
+  assert.equal(same.one('copy-chown').level, 'safe');
+  // The COPY is in stage `a`; the chown in a stage built from it: --chown on the COPY would change what every user of `a` sees.
+  const across = await advise('FROM base:1 AS a\nCOPY a.bin /app/\nFROM a\nRUN chown -R 1000:1000 /app\n',
+    [['COPY a.bin /app/', copied], ['RUN /bin/sh -c chown -R 1000:1000 /app', chowned]]);
+  const r = across.one('copy-chown');
+  assert.deepEqual([r.level, r.rewrite], ['review', null]);
+  assert.ok(r.evidence.some((e) => /is in another build stage than the chown on line 4/.test(e)), r.evidence.join(' / '));
 });

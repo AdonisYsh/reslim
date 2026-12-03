@@ -254,3 +254,6 @@ Only with `--baseline`: `baselineBytes` (the baseline's `totals.contentBytes`),
 Only with `--fix` or `--fix-output`: `target` (the file written), `applied`
 (recommendation ids), `skipped` (`{ id, reason }` entries) and `changed`
 (`false` when the Dockerfile text came out unchanged: `--fix-output` then still writes `target`, a copy of the Dockerfile, while `--fix` leaves the Dockerfile alone).
+When the fix was refused (`FIX_REFUSED`), `applied` is empty, `changed` is
+false, nothing was written, and each recommendation that would have applied is
+in `skipped` with reason `the fix was not written (FIX_REFUSED)`.

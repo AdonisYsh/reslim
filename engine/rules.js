@@ -47,7 +47,7 @@
 
 import { lineageInstructions, recordedShell, textMismatch } from './align.js';
 import { matchStrategy } from './command-text.js';
-import { editableRun, rewriteOf } from './dockerfile-edit.js';
+import { editableRun, endsEarly, rewriteOf } from './dockerfile-edit.js';
 import { toolchainDpkgName } from './junk.js';
 import { APT_PROGRAMS, analyzeSegment, hasOpt, installCommand, parseArgs, pipArgs, runSegments, tokenize } from './shell-words.js';
 
@@ -78,6 +78,7 @@ export function fmt(bytes) {
   return `${(bytes / 1e9).toFixed(2)} GB`;
 }
 const sum = (xs) => xs.reduce((s, x) => s + x, 0);
+const cap = (s) => `${s[0].toUpperCase()}${s.slice(1)}`;
 const lines = (ins) => (ins.lineStart === ins.lineEnd ? `line ${ins.lineStart}` : `lines ${ins.lineStart}–${ins.lineEnd}`);
 // A path as one shell word. `*` is quoted like any other special character: a file may be named `*`.
 const quote = (path) => (/^[\w@%+=:,./-]+$/.test(path) ? path : `'${path.replace(/'/g, `'\\''`)}'`);
@@ -144,11 +145,6 @@ const subNotIn = (names, spec, bare = false, skip = null) => (an) => {
   if (w === null) return bare;
   return unknownWord(w) || !names.includes(w.text);
 };
-const MVN_IDLE = (an) => {
-  // Goals and phases are the words that are not options (an option's value counts too: reading wins).
-  const goals = an.args.map((w) => w.text).filter((t) => !t.startsWith('-'));
-  return goals.length > 0 && goals.every((g) => g === 'clean' || g.startsWith('help:'));
-};
 const GRADLE_IDLE = new Set(['--version', '-v', '--help', '-h', '-?']);
 // Per tool, the commands that resolve or fetch packages, and so read the tool's cache. A tool not
 // listed here reads it whatever it runs (npx and pnpx fetch what they run, sbt, lein and ant resolve
@@ -156,7 +152,9 @@ const GRADLE_IDLE = new Set(['--version', '-v', '--help', '-h', '-?']);
 //   go: every command that loads packages reads the module graph from go/pkg/mod/cache/download (the
 //   .mod files), vet, list and fmt as much as build; only version, env, help and telemetry do not.
 //   cargo: every command reads Cargo.lock's dependencies (metadata, fmt and tree too) but new, init,
-//   help, version, login and logout. mvn: every phase but clean and help:*. gradle: every task, and a
+//   help, version, login and logout. mvn: every goal and phase (clean and help:* too resolve their
+//   plugins from ~/.m2; goals are the words that are not options, an option's value counts as well:
+//   reading wins). gradle: every task, and a
 //   bare `gradle` too (configuring the build resolves its plugins); only --version and --help do not.
 const NPM_VALUED = { short: 'w', long: ['prefix', 'registry', 'cache', 'userconfig', 'loglevel', 'workspace', 'tag', 'location', 'omit', 'include'] };
 const NPM_FETCH = ['install', 'i', 'in', 'ins', 'inst', 'insta', 'instal', 'isnt', 'isnta', 'isntal', 'isntall', 'add', 'ci', 'clean-install',
@@ -175,8 +173,8 @@ const CACHE_FETCHES = {
   cargo: subNotIn(['new', 'init', 'help', 'version', 'login', 'logout'],
     { short: 'pjFZ', long: ['manifest-path', 'config', 'color', 'target-dir', 'package', 'jobs', 'features', 'bin', 'target', 'profile'] }, false, /^\+/),
   corepack: subNotIn(['enable', 'disable']),
-  mvn: (an) => !MVN_IDLE(an) && an.args.some((w) => !w.text.startsWith('-')),
-  mvnw: (an) => !MVN_IDLE(an) && an.args.some((w) => !w.text.startsWith('-')),
+  mvn: (an) => an.args.some((w) => !w.text.startsWith('-')),
+  mvnw: (an) => an.args.some((w) => !w.text.startsWith('-')),
   gradle: (an) => an.args.length === 0 || !an.args.every((w) => GRADLE_IDLE.has(w.text)),
   gradlew: (an) => an.args.length === 0 || !an.args.every((w) => GRADLE_IDLE.has(w.text)),
 };
@@ -268,10 +266,24 @@ function makeEnv(ctx) {
   const commands = (ins) => segments(ins).flatMap((s) => s.pipeline);
   const programs = (ins) => commands(ins).map((an) => an.programName).filter((p) => p !== null);
   const hasProgram = (ins, names) => programs(ins).some((p) => names.includes(p));
-  const junkIn = (layer, categories) => ctx.junk.filter((j) => j.layers[0] === layer && categories.includes(j.category));
+  // The junk findings of each layer they hold files in, looked up rather than filtered per call.
+  const junkByLayer = new Map();
+  for (const j of ctx.junk) {
+    for (const l of new Set(j.layers)) {
+      if (!junkByLayer.has(l)) junkByLayer.set(l, []);
+      junkByLayer.get(l).push(j);
+    }
+  }
+  const junkIn = (layer, categories) => (junkByLayer.get(layer) ?? []).filter((j) => j.layers[0] === layer && categories.includes(j.category));
   const paths = (finding) => finding.files.map((f) => index.files[f].path);
   const ctxJunkPartial = (layer) => ctx.junk.filter((j) => j.layers[0] === layer && j.category === 'debug-symbols' && j.partial);
-  return { ...ctx, usable, stale, foreign, targetByLayer, layerOf, finalStage, lineage, pos, segments, commands, programs, hasProgram, junkIn, paths, ctxJunkPartial };
+  // What is worked out once per analysis (per RUN, or per question over the whole lineage), by key.
+  const memo = new Map();
+  const once = (key, fn) => {
+    if (!memo.has(key)) memo.set(key, fn());
+    return memo.get(key);
+  };
+  return { ...ctx, usable, stale, foreign, targetByLayer, layerOf, finalStage, lineage, pos, segments, commands, programs, hasProgram, junkIn, junkByLayer, paths, ctxJunkPartial, once };
 }
 
 const claim = (source, f) => ({ source, id: f.id, bytes: f.bytes });
@@ -285,47 +297,101 @@ function* runTargets(env) {
 }
 
 /**
- * The later RUNs of the lineage that still read the package index `ins` left behind.
- * `reads(run)` says what a RUN does with the index: 'needs' it (installs without refreshing it
- * first), 'refreshes' it (and so needs nothing from before, nor do the RUNs after it), or null.
+ * The later steps of the lineage that read the package index `ins` left behind, as `fam` (an
+ * INDEX_FAMILIES entry) tells. A RUN 'needs' it (installs without refreshing it first),
+ * 'refreshes' it (and so needs nothing from before, nor does anything after it), runs a program
+ * whose steps this file does not show ('opaque': it may need it), or does nothing with it. Up to
+ * the first refresh, the RUNs that need or may need it are `readers` (the first and the last,
+ * which a merge reaches: a program run in the merged RUN reads the index as it did in its own,
+ * and the cleanup comes after it). An ONBUILD trigger that fires before the refresh, or (with no
+ * refresh at all) a start command that runs the manager or names the index, is the `blocker`: no
+ * merge reaches it. `opaque(run)`: the program a reader runs unseen, or null.
+ * Each RUN is read once per analysis (indexScan), so this is constant time per call.
+ * @returns {{ readers: object[], blocker: string|null, opaque: (run: object) => string|null }}
  */
-function indexReaders(env, ins, reads) {
-  const out = [];
+function indexReaders(env, ins, fam) {
   const at = env.pos.get(ins.index);
-  if (at === undefined) return out;
-  for (let i = at + 1; i < env.lineage.length; i++) {
-    const other = env.lineage[i];
-    if (other.keyword !== 'RUN') continue;
-    const what = reads(other);
-    if (what === 'needs') out.push(other);
-    else if (what === 'refreshes') break;
+  const scan = indexScan(env, fam);
+  const opaque = (run) => (env.pos.has(run.index) ? scan.program[env.pos.get(run.index)] : null);
+  if (at === undefined) return { readers: [], blocker: null, opaque };
+  const n = env.lineage.length;
+  const stop = scan.stop[at + 1];
+  const first = scan.nextNeed[at + 1];
+  const readers = [];
+  if (first < stop) {
+    readers.push(env.lineage[first]);
+    const last = scan.prevNeed[stop - 1];
+    if (last !== first) readers.push(env.lineage[last]);
   }
-  return out;
+  let blocker = null;
+  const trigger = laterTrigger(env, at, stop);
+  if (trigger !== null) blocker = `the ONBUILD on ${lines(trigger)} runs a step in every image built from this stage, which may read ${fam.what}`;
+  if (blocker === null && stop === n) blocker = startReader(env, fam.key, (text) => fam.words.test(text) || fam.paths.test(text), fam.what);
+  return { readers, blocker, opaque };
 }
+
+const NONE = 0;
+const NEEDS = 1;
+const REFRESHES = 2;
+const OPAQUE = 3;
+const KINDS = { needs: NEEDS, refreshes: REFRESHES, opaque: OPAQUE };
+
+/** indexUse of every lineage step, and the next stop, next reader and previous reader at each position. */
+function indexScan(env, fam) {
+  return env.once(`index-scan:${fam.key}`, () => {
+    const n = env.lineage.length;
+    const kind = new Uint8Array(n);
+    const program = new Array(n).fill(null);
+    for (let i = 0; i < n; i++) {
+      if (env.lineage[i].keyword !== 'RUN') continue;
+      const u = indexUse(env, env.lineage[i], fam);
+      kind[i] = u === null ? NONE : KINDS[u.what];
+      program[i] = u?.program ?? null;
+    }
+    const stop = new Int32Array(n + 1).fill(n);
+    const nextNeed = new Int32Array(n + 1).fill(n);
+    for (let i = n - 1; i >= 0; i--) {
+      stop[i] = kind[i] === REFRESHES ? i : stop[i + 1];
+      nextNeed[i] = kind[i] === NEEDS || kind[i] === OPAQUE ? i : nextNeed[i + 1];
+    }
+    const prevNeed = new Int32Array(n).fill(-1);
+    for (let i = 0; i < n; i++) prevNeed[i] = kind[i] === NEEDS || kind[i] === OPAQUE ? i : i > 0 ? prevNeed[i - 1] : -1;
+    return { kind, program, stop, nextNeed, prevNeed };
+  });
+}
+
+/** "the RUN on line N reads the package lists", or for a RUN that runs a program this file does not show, that it may. */
+const readsIndex = (found, run, what) => (found.opaque(run) === null ? `the RUN on ${lines(run)} reads ${what}`
+  : `the RUN on ${lines(run)} runs ${found.opaque(run)}, a program whose steps this file does not show, which may read ${what}`);
 
 /**
  * How a package index left in the layer of `ins` is taken out: by a cleanup at the end of that
  * RUN, or, when later RUNs install from the same index, by running them all as one RUN with
  * the cleanup at its end.
- * @returns {{ ops: object[]|null, why: string|null, last: object, extra: object[] }}
- *   `extra`: waste the merge removes besides (files one of the merged steps wrote and another replaced or deleted)
+ * @param {{ readers: object[], blocker: string|null, opaque: (run: object) => string|null }} found   indexReaders
+ * @returns {{ ops: object[]|null, why: string|null, last: object, extra: object[], blocked: boolean }}
+ *   `extra`: waste the merge removes besides (files one of the merged steps wrote and another replaced or deleted);
+ *   `blocked`: a step no merge reaches reads the index
  */
-function indexCleanup(env, ins, readers, commands, what, outside = null) {
+function indexCleanup(env, ins, found, commands, what, outside = null) {
+  const { readers } = found;
   const cleanup = (at) => commands.map((command) => ({ op: 'append', ins: at.index, command }));
   const last = readers.length === 0 ? ins : readers[readers.length - 1];
-  // A step of another stage reads it too, and no merge reaches it (outsideReader).
-  if (outside !== null) return { ops: null, why: `${outside}, so ${what} cannot be removed in this RUN`, last, extra: [] };
-  if (readers.length === 0) return { ops: cleanup(ins), why: null, last: ins, extra: [] };
+  // A step no merge reaches reads it too: an opaque program, an ONBUILD trigger, the start
+  // command (indexReaders), or a step of another stage (outsideReader).
+  const blocker = found.blocker ?? outside;
+  if (blocker !== null) return { ops: null, why: `${blocker}, so ${what} cannot be removed in this RUN`, last, extra: [], blocked: true };
+  if (readers.length === 0) return { ops: cleanup(ins), why: null, last: ins, extra: [], blocked: false };
   const merged = mergeOps(env, ins, last);
   if (!merged.ops) {
-    return { ops: null, why: `the RUN on ${lines(readers[0])} reads ${what} this RUN downloads, and the two cannot be merged: ${merged.why}`, last, extra: [] };
+    return { ops: null, why: `${readsIndex(found, readers[0], what)} this RUN downloads, and the two cannot be merged: ${merged.why}`, last, extra: [], blocked: false };
   }
   const from = env.pos.get(ins.index);
   const to = env.pos.get(last.index);
   const inside = (i) => i !== null && env.pos.has(i) && env.pos.get(i) >= from && env.pos.get(i) <= to;
   const extra = env.waste.filter((w) => w.scope === 'user' && w.bytes > 0 && w.storedInstruction !== w.hidingInstruction
     && inside(w.storedInstruction) && inside(w.hidingInstruction));
-  return { ops: [...merged.ops, ...cleanup(last)], why: null, last, extra };
+  return { ops: [...merged.ops, ...cleanup(last)], why: null, last, extra, blocked: false };
 }
 
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -396,45 +462,258 @@ function takesFrom(source, dirs) {
   return dirs.some((d) => p === '' || p === '.' || d === p || d.startsWith(`${p}/`) || p.startsWith(`${d}/`));
 }
 
+/** Every stage's chain of instructions (lineageInstructions), with each instruction's position in it. */
+function stageChains(env) {
+  return env.once('stage-chains', () => env.model.stages.map((stage) => {
+    const chain = lineageInstructions(env.model, stage);
+    return { stage, chain, at: new Map(chain.map((i, k) => [i.index, k])) };
+  }));
+}
+
+/** What every COPY/ADD --from and RUN --mount from= of the Dockerfile takes out of a stage. */
+function allTakes(env) {
+  return env.once('stage-takes', () => env.model.instructions.flatMap((other) => stageTakes(other).map((t) => ({ other, ...t }))));
+}
+
 /**
  * A step outside the final image's own lineage that still reads what `ins` leaves in `dirs`, or null.
  * The RUNs of the other stages built FROM the stage of `ins` (directly or through another) start from
- * the filesystem it leaves; `reads(run)` says what such a RUN does with it, as for indexReaders. A
- * COPY --from or RUN --mount from= of one of those stages (or of the stage of `ins`) takes it out
- * whole. None of them can be merged with `ins`: a cleanup in `ins` changes what they see.
+ * the filesystem it leaves; `use(run)` says what such a RUN does with it, as indexUse does ('needs',
+ * 'refreshes', 'opaque' with the program, or null). Their ONBUILD triggers, and their start commands
+ * when `start(text)` says they read it, count as well. A COPY --from or RUN --mount from= of one of
+ * those stages (or of the stage of `ins`) takes it out whole. None of them can be merged with `ins`:
+ * a cleanup in `ins` changes what they see.
  * Every stage counts, whether or not the final image needs it: `docker build --target` builds it.
  * @returns {string|null} why, for the evidence
  */
-function outsideReader(env, ins, dirs, reads) {
+function outsideReader(env, ins, dirs, use, start = () => false) {
   const { model } = env;
   if (model === null) return null;
-  const own = new Set(env.lineage.map((i) => i.stage));
+  const own = env.once('own-stages', () => new Set(env.lineage.map((i) => i.stage)));
   const descendants = new Set();
-  for (const stage of model.stages) {
-    const chain = lineageInstructions(model, stage);
-    const at = chain.findIndex((i) => i.index === ins.index);
-    if (at < 0) continue;
+  for (const { stage, chain, at: posIn } of stageChains(env)) {
+    const at = posIn.get(ins.index);
+    if (at === undefined) continue;
     descendants.add(stage.index);
     if (own.has(stage.index)) continue;
-    for (const other of chain.slice(at + 1)) {
-      if (other.keyword !== 'RUN') continue;
-      const what = reads(other);
-      if (what === 'refreshes') break;
-      // A RUN of the final lineage is read as a lineage step (indexReaders); here only the other stages'.
-      if (what === 'needs' && !own.has(other.stage)) {
-        return `the RUN on ${lines(other)}, in the stage ${stage.name ?? stage.index} built from this one, reads it`;
-      }
+    const where = `in the stage ${stage.name ?? stage.index} built from this one`;
+    for (let k = at + 1; k < chain.length; k++) {
+      const other = chain[k];
+      // A step of the final lineage is read as a lineage step (indexReaders); here only the other stages'.
+      if (other.keyword === 'RUN') {
+        const u = use(other);
+        if (u?.what === 'refreshes') break;
+        if (own.has(other.stage)) continue;
+        if (u?.what === 'needs') return `the RUN on ${lines(other)}, ${where}, reads it`;
+        if (u?.what === 'opaque') return `the RUN on ${lines(other)}, ${where}, runs ${u.program}, a program whose steps this file does not show, and may read it`;
+      } else if (own.has(other.stage)) continue;
+      else if (other.keyword === 'ONBUILD' && triggerRuns(other)) return `the ONBUILD on ${lines(other)}, ${where}, runs a step in every image built from that stage, which may read it`;
+      else if (START_KEYWORDS.has(other.keyword) && start(startText(other))) return `the ${other.keyword} on ${lines(other)}, ${where}, reads it when the container starts`;
     }
   }
-  for (const other of model.instructions) {
-    for (const { from, source } of stageTakes(other)) {
-      const stage = stageNamed(model, from);
-      if (stage !== null && descendants.has(stage.index) && takesFrom(source, dirs)) {
-        return `the ${other.keyword} on ${lines(other)} takes ${source} from the stage ${stage.name ?? stage.index}, which holds it`;
-      }
+  for (const { other, from, source } of allTakes(env)) {
+    const stage = stageNamed(model, from);
+    if (stage !== null && descendants.has(stage.index) && takesFrom(source, dirs)) {
+      return `the ${other.keyword} on ${lines(other)} takes ${source} from the stage ${stage.name ?? stage.index}, which holds it`;
     }
   }
   return null;
+}
+
+// ---------------------------------------------------------------- steps this file does not show
+
+// Programs whose steps this file cannot see, and which may therefore run apt-get, npm or go
+// themselves: a program a path names (./install.sh, /srv/setup) unless it is a system program
+// (/usr/bin, /usr/local/bin, …) or a tool these rules know by name (/opt/venv/bin/pip, ./gradlew);
+// a program a COPY or ADD of this image brought in (but such a known tool: COPY --from=composer:2),
+// by its path or (in a PATH directory) by its name; a `*.sh` named bare; a shell given a script file or its standard input (`sh x.sh`,
+// `curl … | sh`); a file sourced into the shell (`.`, `source`); and the build drivers that run
+// what a Makefile or build script says (make, ninja, `cmake --build`, `cmake -P`). The same holds
+// for the program a runner starts (xargs, timeout, exec, gosu, find -exec, …) and for the commands
+// of a `sh -c` string. An interpreter given a script (`python x.py`, `node build.js`) counts as the
+// interpreter, which these rules know: such a script fetching packages itself is not looked for.
+// `npm run`, `yarn <script>` and the like run the project's own scripts: opaque only where a
+// family says so (cache-mount, for the caches of go, cargo, Maven, Gradle and Composer).
+const BUILD_DRIVERS = new Set(['make', 'gmake', 'bmake', 'ninja', 'samu']);
+const SYSTEM_PROGRAM = /^\/(?:usr\/(?:local\/)?)?s?bin\/[^/]+$/;
+const KNOWN_PROGRAMS = new Set([...APT_PROGRAMS, 'apk', ...RPM_PROGRAMS, 'pip', 'pip3', 'uv', 'uvx', 'poetry', 'pipenv', 'pipx', 'npm', 'npx',
+  'yarn', 'pnpm', 'pnpx', 'corepack', 'go', 'cargo', 'rustup', 'rustc', 'mvn', 'mvnw', 'gradle', 'gradlew', 'composer', 'gem', 'bundle',
+  'bundler', 'ccache', 'git', 'curl', 'wget', 'tar', 'unzip']);
+const DEFAULT_PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
+// Commands that run the program named by an operand: the options of theirs that take a value, and
+// how many operands come before the program (timeout's duration, gosu's user).
+const RUNNERS = {
+  xargs: [['-a', '-d', '-E', '-e', '-I', '-L', '-l', '-n', '-P', '-s', '--arg-file', '--delimiter', '--eof', '--replace', '--max-lines',
+    '--max-args', '--max-procs', '--max-chars', '--process-slot-var'], 0],
+  timeout: [['-s', '-k', '--signal', '--kill-after'], 1],
+  exec: [['-a'], 0],
+  command: [[], 0],
+  gosu: [[], 1],
+  'su-exec': [[], 1],
+  chroot: [['--userspec', '--groups', '--skip-chdir'], 1],
+  setsid: [[], 0],
+  stdbuf: [['-i', '-o', '-e'], 0],
+  ionice: [['-c', '-n', '-p'], 0],
+  flock: [['-w', '-E', '--timeout', '--conflict-exit-code'], 1],
+  unbuffer: [[], 0],
+  'dumb-init': [[], 0],
+  tini: [[], 0],
+};
+const FIND_EXEC = new Set(['-exec', '-execdir', '-ok', '-okdir']);
+const PACKAGE_SCRIPTS = new Set(['npm', 'npx', 'yarn', 'pnpm', 'pnpx', 'bun', 'bunx']);
+
+/** The command a runner (RUNNERS, find -exec) starts, analyzed as a command of its own, or null. */
+function innerCommand(an) {
+  const name = an.programName;
+  let rest = null;
+  if (name === 'find') {
+    const k = an.args.findIndex((w) => FIND_EXEC.has(w.text));
+    if (k >= 0) {
+      rest = an.args.slice(k + 1);
+      const end = rest.findIndex((w) => w.text === ';' || w.text === '+');
+      if (end >= 0) rest = rest.slice(0, end);
+    }
+  } else if (name !== null && Object.hasOwn(RUNNERS, name)) {
+    if (name === 'command' && an.args.some((w) => w.text === '-v' || w.text === '-V')) return null;
+    const [valued, skip] = RUNNERS[name];
+    let k = 0;
+    while (k < an.args.length && an.args[k].text.startsWith('-') && an.args[k].text !== '-') {
+      if (an.args[k].text === '--') {
+        k++;
+        break;
+      }
+      k += valued.includes(an.args[k].text) ? 2 : 1;
+    }
+    rest = an.args.slice(k + skip);
+  }
+  if (rest === null || rest.length === 0) return null;
+  return analyzeSegment({ words: rest, redirects: [] });
+}
+
+/** The commands of a `sh -c` string: { commands } (analyzed), { broken: true } (unreadable), or null (not one). */
+function shellString(an) {
+  if (an.programName === null || !SHELLS.has(an.programName) || an.programName === 'busybox') return null;
+  const c = an.args.findIndex((w) => /^-[a-z]*c[a-z]*$/.test(w.text));
+  if (c < 0 || !an.args[c + 1]) return null;
+  try {
+    return { commands: tokenize(an.args[c + 1].text).map((seg) => analyzeSegment(seg)) };
+  } catch {
+    return { broken: true };
+  }
+}
+
+/** The executables COPY and ADD steps of this image brought in: their paths, and their names in a PATH directory. */
+function copiedPrograms(env) {
+  return env.once('copied-programs', () => {
+    const pathVar = (env.index.config?.env ?? []).find((e) => String(e).startsWith('PATH='));
+    const dirs = new Set((pathVar ? String(pathVar).slice(5) : DEFAULT_PATH).split(':').map((d) => d.replace(/\/+$/, '')));
+    const paths = new Set();
+    const names = new Set();
+    for (const [layer, ins] of env.targetByLayer) {
+      if (ins.keyword !== 'COPY' && ins.keyword !== 'ADD') continue;
+      const L = env.index.layers[layer];
+      for (let i = L.fileStart; i < L.fileEnd; i++) {
+        const e = env.index.files[i];
+        if (e.type !== 'symlink' && !((e.type === 'file' || e.type === 'hardlink') && (e.mode & 0o111) !== 0)) continue;
+        const at = e.path.lastIndexOf('/');
+        paths.add(`/${e.path}`);
+        if (dirs.has(at < 0 ? '' : `/${e.path.slice(0, at)}`)) names.add(e.path.slice(at + 1));
+      }
+    }
+    return { paths, names };
+  });
+}
+
+/**
+ * The program of the command `an` whose steps this file does not show (see BUILD_DRIVERS), as it
+ * reads in the Dockerfile, or null. `scripts`: a package manager running the project's scripts counts too.
+ */
+function opaqueProgram(env, an, scripts) {
+  if (an.program === null || an.programName === null) return null;
+  const name = an.programName;
+  const text = an.program.text;
+  const operand = an.args.find((w) => !w.text.startsWith('-'))?.text ?? null;
+  if (name === 'source' || name === '.') return `\`${text}${operand === null ? '' : ` ${operand}`}\``;
+  if (SHELLS.has(name) && name !== 'busybox') {
+    if (an.args.some((w) => /^-[a-z]*c[a-z]*$/.test(w.text) || w.text === '--version' || w.text === '--help')) return null;
+    return operand === null || operand === '-' ? `${name} with commands from its standard input` : `\`${name} ${operand}\``;
+  }
+  if (BUILD_DRIVERS.has(name)) return `\`${name}\``;
+  if (name === 'cmake' && an.args.some((w) => w.text === '-P' || w.text === '--build' || w.text.startsWith('--build='))) return '`cmake`';
+  if (scripts && PACKAGE_SCRIPTS.has(name)) return `\`${name}\` (the project's scripts)`;
+  // A tool these rules know by name is that tool wherever it comes from (COPY --from=composer:2 /usr/bin/composer).
+  if (KNOWN_PROGRAMS.has(name) || INTERPRETERS.test(name) || /^(?:pip|python|pypy)[\d.]*$/.test(name)) return null;
+  const copied = copiedPrograms(env);
+  if (text.includes('/')) return copied.paths.has(text) || !SYSTEM_PROGRAM.test(text) ? `\`${text}\`` : null;
+  if (copied.names.has(name) || /\.(?:sh|bash)$/.test(name)) return `\`${text}\``;
+  return null;
+}
+
+/** The opaque program the command `an` runs, itself, through a runner, or in its `sh -c` string, or null. */
+function opaqueIn(env, an, scripts, depth = 0) {
+  const own = opaqueProgram(env, an, scripts);
+  if (own !== null || depth >= 4) return own;
+  const inner = innerCommand(an);
+  if (inner !== null) {
+    const o = opaqueIn(env, inner, scripts, depth + 1);
+    if (o !== null) return o;
+  }
+  const nested = shellString(an);
+  if (nested?.broken) return `\`${an.programName} -c\` with a string this file cannot read`;
+  for (const c of nested?.commands ?? []) {
+    const o = opaqueIn(env, c, scripts, depth + 1);
+    if (o !== null) return o;
+  }
+  return null;
+}
+
+// Instructions whose text the container runs when it starts (HEALTHCHECK: while it runs).
+const START_KEYWORDS = new Set(['CMD', 'ENTRYPOINT', 'HEALTHCHECK']);
+// What an ONBUILD trigger of these kinds does runs no program (a COPY of the child's context, a
+// variable, a label): every other trigger may run anything in the image built from this one.
+const INERT_TRIGGERS = new Set(['COPY', 'ADD', 'ENV', 'ARG', 'LABEL', 'EXPOSE', 'WORKDIR', 'USER', 'VOLUME', 'STOPSIGNAL', 'SHELL', 'MAINTAINER']);
+
+/** The command text of a CMD, ENTRYPOINT or HEALTHCHECK instruction. */
+const startText = (ins) => (ins.form === 'exec' && Array.isArray(ins.argv) ? ins.argv.join(' ') : ins.args ?? '');
+/** True when an ONBUILD's trigger may run a program. */
+const triggerRuns = (ins) => !INERT_TRIGGERS.has((/^\S+/.exec(ins.args ?? '')?.[0] ?? '').toUpperCase());
+
+/**
+ * The ONBUILD of the lineage whose trigger fires after lineage position `at` and no later than
+ * position `stop`, or null. A trigger of a stage fires at the start of the next lineage stage
+ * built from it (position: that stage's first step), or in an image built from the final one
+ * (position: the lineage's end).
+ */
+function laterTrigger(env, at, stop) {
+  const triggers = env.once('onbuild-triggers', () => {
+    const out = [];
+    const n = env.lineage.length;
+    for (let i = 0; i < n; i++) {
+      const ins = env.lineage[i];
+      if (ins.keyword !== 'ONBUILD' || !triggerRuns(ins)) continue;
+      let fire = i + 1;
+      while (fire < n && env.lineage[fire].stage === ins.stage) fire++;
+      out.push({ ins, fire });
+    }
+    return out;
+  });
+  return triggers.find((t) => t.fire > at && t.fire <= stop)?.ins ?? null;
+}
+
+/**
+ * The first start command of the final image that `reads(text)` says reads something, as a reason
+ * ending in what it reads (`what`), or null: a CMD, ENTRYPOINT or HEALTHCHECK of the lineage (in
+ * either form), or the image's own Entrypoint and Cmd (a base image's, when the Dockerfile sets none).
+ * Not seen: a start command that runs a script file which then reads it.
+ */
+function startReader(env, key, reads, what) {
+  return env.once(`start-reader:${key}`, () => {
+    for (const ins of env.lineage) {
+      if (START_KEYWORDS.has(ins.keyword) && reads(startText(ins))) return `the ${ins.keyword} on ${lines(ins)} reads ${what} when the container starts`;
+    }
+    const config = [...(env.index.config?.entrypoint ?? []), ...(env.index.config?.cmd ?? [])].map(String).join(' ');
+    return config !== '' && reads(config) ? `the image's start command (${config.length > 60 ? `${config.slice(0, 57)}…` : config}) reads ${what}` : null;
+  });
 }
 
 // What reads a package manager's index (package lists, repository metadata). Prefer counting a
@@ -460,52 +739,80 @@ const RPM_INDEX_WORDS = programWords(RPM_INDEX_PROGRAMS);
 const RPM_INDEX_PATHS = pathWords(['var/cache/dnf', 'var/cache/yum', 'var/cache/libdnf5', 'var/cache/zypp', 'var/cache/PackageKit']);
 
 /**
- * What a RUN does with a package index, command by command, as indexReaders takes it:
- * `own(an)` decides a command of the manager itself ('refreshes', 'needs', 'none' to read on,
- * or undefined when it is not one); any other command that may run the manager (`words`) or
- * names the index (`paths`, other than to remove it) needs it; so does a heredoc body naming either.
+ * What a RUN does with a package index, command by command, as indexReaders takes it, once per
+ * RUN: `fam.own(an)` decides a command of the manager itself ('refreshes', 'needs', 'none' to read
+ * on, or undefined when it is not one); any other command that may run the manager (`words`) or
+ * names the index (`paths`, other than to remove it) needs it; a command that runs a program
+ * whose steps this file does not show is 'opaque' (opaqueIn); a heredoc body naming the manager or
+ * the index needs it.
+ * @returns {{ what: 'needs'|'refreshes'|'opaque', program?: string }|null}
  */
-function indexUse(env, run, own, words, paths) {
-  for (const an of env.commands(run)) {
-    const decided = own(an);
-    if (decided === 'refreshes' || decided === 'needs') return decided;
-    if (decided === 'none') continue;
-    const text = commandText(an);
-    // A program named by a variable may be the manager.
-    if (an.programName === null && an.program !== null && /\$/.test(an.program.text)) return 'needs';
-    if (words.test(text)) return 'needs';
-    if (an.programName !== 'rm' && paths.test(text)) return 'needs';
-  }
-  const body = heredocText(run);
-  return body !== '' && (words.test(body) || paths.test(body)) ? 'needs' : null;
+function indexUse(env, run, fam) {
+  return env.once(`index-use:${fam.key}:${run.index}`, () => {
+    for (const an of env.commands(run)) {
+      const decided = fam.own(an);
+      if (decided === 'refreshes' || decided === 'needs') return { what: decided };
+      if (decided === 'none') continue;
+      const text = commandText(an);
+      // A program named by a variable may be the manager.
+      if (an.programName === null && an.program !== null && /\$/.test(an.program.text)) return { what: 'needs' };
+      if (fam.words.test(text)) return { what: 'needs' };
+      if (an.programName !== 'rm' && fam.paths.test(text)) return { what: 'needs' };
+      const program = opaqueIn(env, an, false);
+      if (program !== null) return { what: 'opaque', program };
+    }
+    const body = heredocText(run);
+    return body !== '' && (fam.words.test(body) || fam.paths.test(body)) ? { what: 'needs' } : null;
+  });
 }
 
-const aptIndexUse = (env, run) => indexUse(env, run, (an) => {
-  if (an.programName === null || !APT_PROGRAMS.has(an.programName)) return undefined;
-  const sub = parseArgs(an.args).operands[0]?.word.text;
-  // Known residual: an `apt-get update` that cannot reach a repository (an offline build, a mirror
-  // down) warns, keeps the lists it had and exits 0, so the RUNs after it read the old lists after
-  // all. Taken as a refresh, the lists are removed before it: such a build then fails to install.
-  // Counting it as a reader instead would merge every later update into the first RUN; not done.
-  if (sub === 'update') return 'refreshes';
-  // `clean` only empties /var/cache/apt/archives; every other sub-command (remove and autoremove
-  // too) builds apt's cache from the lists.
-  return sub === 'clean' ? 'none' : 'needs';
-}, APT_INDEX_WORDS, APT_INDEX_PATHS);
+const INDEX_FAMILIES = {
+  apt: {
+    key: 'apt',
+    what: 'the package lists',
+    words: APT_INDEX_WORDS,
+    paths: APT_INDEX_PATHS,
+    own: (an) => {
+      if (an.programName === null || !APT_PROGRAMS.has(an.programName)) return undefined;
+      const sub = parseArgs(an.args).operands[0]?.word.text;
+      // Known residual: an `apt-get update` that cannot reach a repository (an offline build, a mirror
+      // down) warns, keeps the lists it had and exits 0, so the RUNs after it read the old lists after
+      // all. Taken as a refresh, the lists are removed before it: such a build then fails to install.
+      // Counting it as a reader instead would merge every later update into the first RUN; not done.
+      if (sub === 'update') return 'refreshes';
+      // `clean` only empties /var/cache/apt/archives; every other sub-command (remove and autoremove
+      // too) builds apt's cache from the lists.
+      return sub === 'clean' ? 'none' : 'needs';
+    },
+  },
+  apk: {
+    key: 'apk',
+    what: 'the index',
+    words: APK_WORDS,
+    paths: APK_INDEX_PATHS,
+    own: (an) => {
+      if (an.programName !== 'apk') return undefined;
+      const parsed = parseArgs(an.args);
+      const sub = parsed.operands[0]?.word.text;
+      if (sub === 'update') return 'refreshes';
+      if (sub !== undefined && APK_INDEX_FREE.has(sub)) return 'none';
+      // --no-cache reads no index from the cache and writes none: the RUNs after it still read the old one.
+      if (hasOpt(parsed, 'no-cache')) return 'none';
+      return hasOpt(parsed, 'update-cache', 'U') ? 'refreshes' : 'needs';
+    },
+  },
+  rpm: {
+    key: 'rpm',
+    what: 'the metadata',
+    words: RPM_INDEX_WORDS,
+    paths: RPM_INDEX_PATHS,
+    own: (an) => (an.programName !== null && RPM_INDEX_PROGRAMS.includes(an.programName) ? 'needs' : undefined),
+  },
+};
 
-const apkIndexUse = (env, run) => indexUse(env, run, (an) => {
-  if (an.programName !== 'apk') return undefined;
-  const parsed = parseArgs(an.args);
-  const sub = parsed.operands[0]?.word.text;
-  if (sub === 'update') return 'refreshes';
-  if (sub !== undefined && APK_INDEX_FREE.has(sub)) return 'none';
-  // --no-cache reads no index from the cache and writes none: the RUNs after it still read the old one.
-  if (hasOpt(parsed, 'no-cache')) return 'none';
-  return hasOpt(parsed, 'update-cache', 'U') ? 'refreshes' : 'needs';
-}, APK_WORDS, APK_INDEX_PATHS);
-
-const rpmIndexUse = (env, run) => indexUse(env, run, (an) => (an.programName !== null && RPM_INDEX_PROGRAMS.includes(an.programName) ? 'needs' : undefined),
-  RPM_INDEX_WORDS, RPM_INDEX_PATHS);
+/** outsideReader for a package index: the RUNs, triggers and start commands of the other stages, as the lineage's. */
+const indexOutside = (env, ins, dirs, fam) => outsideReader(env, ins, dirs, (run) => indexUse(env, run, fam),
+  (text) => fam.words.test(text) || fam.paths.test(text));
 
 // The logs a package manager writes into the RUN that runs it, by manager. A layer's `logs` finding is
 // taken out only when every file in it is one of these: its bytes are one number, claimed whole.
@@ -514,6 +821,8 @@ const PACKAGE_LOGS = {
   apk: /^var\/log\/apk\.log$/,
   rpm: /^var\/log\/(?:dnf[\w.-]*\.log|yum\.log)$/,
 };
+// What no rule can see: a start command that runs a script file, which then reads what was removed.
+const UNSEEN_START = 'Not looked into: a script file the image runs when it starts (a CMD or ENTRYPOINT naming one), which could still read it then.';
 const LOGS_ONLY_NOTE = 'The package manager\'s own history logs are removed, including entries a base image already held; nothing in this Dockerfile reads them.';
 // An instruction that mentions /var/log or one of those files may read them.
 const LOG_WORDS = /var\/log|\b(?:dpkg|alternatives|apk|yum|dnf[\w.-]*|history|term|eipp)\.log\b/;
@@ -576,21 +885,94 @@ function runtimeUses(env, tools) {
   return words.find((w) => tools.includes(w)) ?? null;
 }
 
-/**
- * A later step that may read the cache directories `roots` a RUN leaves (paths relative to /), or
- * null: a later RUN of the lineage, or of another stage built from this one, that runs a tool of
- * the cache (CACHE_READERS; by category for a root of no known marker) or names the directory
- * other than to remove it, or a COPY --from / RUN --mount from= that takes it out of the stage.
- * @returns {string|null} what reads it, for the breakage note
- */
-function laterCacheReader(env, ins, roots, categories) {
+// A path is looked up, not searched for: every string pathWords([s]) would find in a RUN's text, of
+// up to PATH_TOKEN_SEGMENTS segments (the longest cache needle, go/pkg/mod/cache/download, has 5),
+// is a token of that RUN. A needle holding a character that ends a path, or more segments, is
+// searched for with pathWords instead.
+const PATH_TOKEN_SEGMENTS = 6;
+const PATH_BREAK = /[\s;&|()`'"=~*]/;
+// The characters besides `/` after which pathWords lets a path start, and before which it lets one end.
+const PATH_BEFORE = /[\s;&|(`'"=~]/;
+const PATH_AFTER = /[\s;&|)`'"*]/;
+const tokenNeedle = (n) => n !== '' && !PATH_BREAK.test(n) && n.split('/').length <= PATH_TOKEN_SEGMENTS;
+
+/** Adds to `out` the path tokens of `text` (see PATH_TOKEN_SEGMENTS). */
+function addPathTokens(text, out) {
+  const n = text.length;
+  let i = 0;
+  while (i < n) {
+    while (i < n && PATH_BREAK.test(text[i])) i++;
+    let j = i;
+    while (j < n && !PATH_BREAK.test(text[j])) j++;
+    if (j > i) {
+      const startOk = i === 0 || PATH_BEFORE.test(text[i - 1]);
+      const endOk = j === n || PATH_AFTER.test(text[j]);
+      const segs = text.slice(i, j).split('/');
+      for (let a = startOk ? 0 : 1; a < segs.length; a++) {
+        let token = '';
+        for (let b = a; b < segs.length && b - a < PATH_TOKEN_SEGMENTS; b++) {
+          token = b === a ? segs[a] : `${token}/${segs[b]}`;
+          if (b === segs.length - 1 && !endOk) break;
+          if (token !== '') out.add(token);
+        }
+      }
+    }
+    i = j;
+  }
+  return out;
+}
+
+// A heredoc that is the RUN's script is already among its commands; one fed to another program
+// (`python3 <<EOF`) is only text.
+const heredocFed = (run) => (/^\s*<<-?\s*["']?[\w-]+["']?\s*$/.test(run.args ?? '') ? '' : heredocText(run));
+
+/** The path tokens of a RUN, once: of each of its commands but an `rm`, and of a heredoc body fed to a program. */
+function runPathTokens(env, run) {
+  return env.once(`path-tokens:${run.index}`, () => {
+    const out = new Set();
+    for (const an of env.commands(run)) if (an.programName !== 'rm') addPathTokens(commandText(an), out);
+    addPathTokens(heredocFed(run), out);
+    return out;
+  });
+}
+
+/** For each path token, the lineage positions of the RUNs holding it, ascending. */
+function lineagePathIndex(env) {
+  return env.once('lineage-path-index', () => {
+    const index = new Map();
+    env.lineage.forEach((run, i) => {
+      if (run.keyword !== 'RUN') return;
+      for (const t of runPathTokens(env, run)) {
+        if (!index.has(t)) index.set(t, []);
+        index.get(t).push(i);
+      }
+    });
+    return index;
+  });
+}
+
+/** True when a RUN names one of `needles` other than to remove it (pathWords, looked up where it can be). */
+function namesPath(env, run, needles, regex) {
+  const tokens = runPathTokens(env, run);
+  if (needles.some((n) => tokenNeedle(n) && tokens.has(n))) return true;
+  if (needles.every(tokenNeedle)) return false;
+  const body = heredocFed(run);
+  return env.commands(run).some((an) => an.programName !== 'rm' && regex.test(commandText(an))) || (body !== '' && regex.test(body));
+}
+
+/** The cache family readers of a cache's directories (see laterCacheReader). */
+function cacheSpec(roots, categories) {
   const tools = new Set();
   const needles = new Set();
+  let opaque = false;
+  let scripts = false;
   for (const root of roots) {
     const marker = CACHE_MARKERS.find((m) => `/${root}`.endsWith(`/${m}`)) ?? null;
     if (marker === null) {
       needles.add(root);
       for (const c of categories) for (const t of CATEGORY_READERS[c] ?? []) tools.add(t);
+      opaque = true;
+      if (categories.includes('build-cache')) scripts = true;
       continue;
     }
     const segs = marker.split('/');
@@ -598,43 +980,185 @@ function laterCacheReader(env, ins, roots, categories) {
       const prefix = segs.slice(0, i).join('/');
       if (!GENERIC_CACHE_WORDS.has(prefix)) needles.add(prefix);
     }
-    for (const [markers, names] of CACHE_READERS) if (markers.includes(marker)) for (const t of names) tools.add(t);
-  }
-  const words = programWords([...tools]);
-  const paths = pathWords([...needles]);
-  const segmentReads = (an, depth) => {
-    // A program named by a variable may be the tool.
-    if (an.programName === null) return an.program !== null && /[$`]/.test(an.program.text);
-    const text = commandText(an);
-    if (an.programName !== 'rm' && paths.test(text)) return true;
-    if (tools.has(an.programName)) return (CACHE_FETCHES[an.programName] ?? (() => true))(an);
-    // `sh -c '…'`: the commands of the string, each as its own.
-    const c = SHELLS.has(an.programName) ? an.args.findIndex((w) => /^-[a-z]*c[a-z]*$/.test(w.text)) : -1;
-    if (c >= 0 && an.args[c + 1] && depth < 4) {
-      try {
-        return tokenize(an.args[c + 1].text).some((seg) => segmentReads(analyzeSegment(seg), depth + 1));
-      } catch {
-        return true;
-      }
+    const group = CACHE_READERS.findIndex(([markers]) => markers.includes(marker));
+    for (const t of CACHE_READERS[group][1]) tools.add(t);
+    // A compiler behind ccache writes the same output with or without a hit: a Makefile or script
+    // reaching it changes nothing. Every other cache may be read by a program this file does not
+    // show; the caches of go, cargo, Maven, Gradle and Composer also by the project's npm, yarn or
+    // pnpm scripts (a napi-rs or esbuild build runs cargo or go), which never read npm's own cache.
+    if (!CCACHE_MARKERS.includes(marker)) {
+      opaque = true;
+      if (group > 0) scripts = true;
     }
-    // The tool as a word of another command (xargs, find -exec, a wrapper this file does not
-    // know): its sub-command is not known, so it reads.
-    return words.test(text);
+  }
+  const list = [...tools].sort();
+  return {
+    tools,
+    needles: [...needles].sort(),
+    words: list.length > 0 ? programWords(list) : /(?!)/,
+    paths: needles.size > 0 ? pathWords([...needles]) : /(?!)/,
+    opaque,
+    scripts,
+    key: JSON.stringify([list, opaque, scripts]),
   };
-  const reads = (run) => {
-    // A heredoc that is the RUN's script is already among its commands; one fed to another
-    // program (`python3 <<EOF`) is only text.
-    const script = /^\s*<<-?\s*["']?[\w-]+["']?\s*$/.test(run.args ?? '');
-    const body = script ? '' : heredocText(run);
-    const hit = env.commands(run).some((an) => segmentReads(an, 0)) || (body !== '' && (words.test(body) || paths.test(body)));
-    return hit ? 'needs' : null;
-  };
+}
+const CCACHE_MARKERS = ['.cache/ccache', '.ccache'];
+
+/**
+ * What a RUN does with a cache by its tools, once per RUN and family: runs a tool of the cache
+ * to resolve or fetch packages (CACHE_FETCHES), a program named by a variable, the tool as a word
+ * of another command, or a program whose steps this file does not show (opaqueProgram, where the
+ * family counts those).
+ * @returns {{ what: 'needs'|'opaque', program?: string }|null}
+ */
+function cacheToolUse(env, run, spec) {
+  return env.once(`cache-tool:${spec.key}:${run.index}`, () => {
+    const HIT = { what: 'needs' };
+    const segmentReads = (an, depth) => {
+      // A program named by a variable may be the tool.
+      if (an.programName === null) return an.program !== null && /[$`]/.test(an.program.text) ? HIT : null;
+      if (spec.tools.has(an.programName)) return (CACHE_FETCHES[an.programName] ?? (() => true))(an) ? HIT : null;
+      if (depth < 4) {
+        // `sh -c '…'`: the commands of the string, each as its own.
+        const nested = shellString(an);
+        if (nested?.broken) return HIT;
+        if (nested) {
+          for (const c of nested.commands) {
+            const r = segmentReads(c, depth + 1);
+            if (r) return r;
+          }
+          return null;
+        }
+        // The program a runner starts (xargs, find -exec, timeout, …), as its own command.
+        const inner = innerCommand(an);
+        const r = inner === null ? null : segmentReads(inner, depth + 1);
+        if (r) return r;
+      }
+      if (spec.opaque) {
+        const program = opaqueProgram(env, an, spec.scripts);
+        if (program !== null) return { what: 'opaque', program };
+      }
+      // The tool as a word of another command (a wrapper this file does not know): its sub-command
+      // is not known, so it reads.
+      return spec.words.test(commandText(an)) ? HIT : null;
+    };
+    for (const an of env.commands(run)) {
+      const r = segmentReads(an, 0);
+      if (r) return r;
+    }
+    const body = heredocFed(run);
+    return body !== '' && spec.words.test(body) ? HIT : null;
+  });
+}
+
+/** cacheToolUse, or a RUN that names the cache's directories. */
+const cacheUse = (env, run, spec) => cacheToolUse(env, run, spec) ?? (namesPath(env, run, spec.needles, spec.paths) ? { what: 'needs' } : null);
+
+/**
+ * A later step that may read the cache directories `roots` a RUN leaves (paths relative to /), or
+ * null: a later RUN of the lineage, or of another stage built from this one, that runs a tool of
+ * the cache (CACHE_READERS; by category for a root of no known marker), names the directory other
+ * than to remove it, or runs a program whose steps this file does not show; an ONBUILD trigger;
+ * a CMD, ENTRYPOINT or HEALTHCHECK of another stage built from this one that runs the tool or
+ * names the directory; or a COPY --from / RUN --mount from= that takes it out of the stage. (The
+ * final image's own start command is cacheMount's.) Each RUN is read once per analysis: the
+ * first reader after any position is looked up, not searched for.
+ * @returns {string|null} what reads it, for the breakage note
+ */
+function laterCacheReader(env, ins, roots, categories) {
+  const spec = cacheSpec(roots, categories);
   const at = env.pos.get(ins.index);
   if (at !== undefined) {
-    const run = env.lineage.slice(at + 1).find((other) => other.keyword === 'RUN' && reads(other) === 'needs');
-    if (run) return `the RUN on ${lines(run)} resolves packages with the tool or names the directory, and reads what is in it`;
+    const n = env.lineage.length;
+    const scan = env.once(`cache-scan:${spec.key}`, () => {
+      const next = new Int32Array(n + 1).fill(n);
+      const program = new Array(n).fill(null);
+      for (let i = n - 1; i >= 0; i--) {
+        const u = env.lineage[i].keyword === 'RUN' ? cacheToolUse(env, env.lineage[i], spec) : null;
+        next[i] = u === null ? next[i + 1] : i;
+        program[i] = u?.program ?? null;
+      }
+      return { next, program };
+    });
+    let first = scan.next[at + 1];
+    let program = first < n ? scan.program[first] : null;
+    const index = lineagePathIndex(env);
+    for (const needle of spec.needles) {
+      if (!tokenNeedle(needle)) continue;
+      const hits = index.get(needle) ?? [];
+      let lo = 0;
+      let hi = hits.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (hits[mid] > at) hi = mid;
+        else lo = mid + 1;
+      }
+      if (lo < hits.length && hits[lo] < first) {
+        first = hits[lo];
+        program = null;
+      }
+    }
+    if (!spec.needles.every(tokenNeedle)) {
+      for (let i = at + 1; i < first; i++) {
+        if (env.lineage[i].keyword === 'RUN' && namesPath(env, env.lineage[i], spec.needles, spec.paths)) {
+          first = i;
+          program = null;
+          break;
+        }
+      }
+    }
+    if (first < n) {
+      const run = env.lineage[first];
+      return program !== null
+        ? `the RUN on ${lines(run)} runs ${program}, a program whose steps this file does not show, and may read what is in it`
+        : `the RUN on ${lines(run)} resolves packages with the tool or names the directory, and reads what is in it`;
+    }
+    const trigger = laterTrigger(env, at, n);
+    if (trigger !== null) return `the ONBUILD on ${lines(trigger)} runs a step in every image built from this stage, which may read what is in it`;
   }
-  return outsideReader(env, ins, roots, reads);
+  return outsideReader(env, ins, roots, (run) => cacheUse(env, run, spec), (text) => spec.words.test(text) || spec.paths.test(text));
+}
+
+// Caches a later RUN fills again by running a program, whatever this RUN left in them: Node's
+// compile cache (npm, npx, yarn, pnpm and corepack turn it on for themselves; node does when
+// NODE_COMPILE_CACHE is set) and ccache (any compile through it). Taken out of this layer, they are
+// written anew into the later RUN's layer and their bytes stay in the image (npm ci, then npm run
+// build: 905 kB of the 1.3 MB claimed came back), so such a cache is left where it is.
+const REFILLED = [
+  { root: /^tmp\/node-compile-cache$/, words: programWords(['node', 'nodejs', 'npm', 'npx', 'yarn', 'pnpm', 'pnpx', 'corepack']) },
+  { root: /(?:^|\/)\.(?:cache\/)?ccache$/, words: programWords(['ccache', 'gcc', 'cc', 'g++', 'c++', 'clang', 'clang++', 'cmake', ...BUILD_DRIVERS]) },
+];
+
+/** The later lineage RUN that fills the cache directory `root` again (REFILLED), or null. */
+function refilledBy(env, ins, root) {
+  const k = REFILLED.findIndex((r) => r.root.test(root));
+  const at = env.pos.get(ins.index);
+  if (k < 0 || at === undefined) return null;
+  const next = env.once(`refill:${k}`, () => {
+    const n = env.lineage.length;
+    const out = new Int32Array(n + 1).fill(n);
+    for (let i = n - 1; i >= 0; i--) {
+      const run = env.lineage[i];
+      const hit = run.keyword === 'RUN' && (env.commands(run).some((an) => REFILLED[k].words.test(commandText(an))
+        || (an.programName === null && an.program !== null)) || REFILLED[k].words.test(heredocText(run)));
+      out[i] = hit ? i : out[i + 1];
+    }
+    return out;
+  });
+  return next[at + 1] < env.lineage.length ? env.lineage[next[at + 1]] : null;
+}
+
+/** The first of these cache directories (or a directory above one) that is a symbolic link in the image, or null. */
+function linkedRoot(env, roots) {
+  for (const root of roots) {
+    const segs = root.split('/');
+    for (let i = 1; i <= segs.length; i++) {
+      const p = segs.slice(0, i).join('/');
+      const at = env.fs.visible.get(p);
+      if (at !== undefined && env.index.files[at].type === 'symlink') return p;
+    }
+  }
+  return null;
 }
 
 const noState = (env, ins) => env.commands(ins).every((an) => an.programName !== null && !STATEFUL.has(an.programName)
@@ -653,6 +1177,11 @@ function mergeOps(env, first, last) {
   if (last.index - first.index !== span.length - 1) return { why: 'other instructions sit between them' };
   const stateful = span.slice(0, -1).find((ins) => !noState(env, ins));
   if (stateful) return { why: `the RUN on ${lines(stateful)} changes shell state (cd, export, …) that would leak into the next step` };
+  // The last one too: `… && exit 0` (or exec, a trap, …) at its end skips what a merge puts after it (a cleanup).
+  for (const ins of span) {
+    const early = endsEarly(ins);
+    if (early !== null) return { why: `the RUN on ${lines(ins)} runs ${early}, which may end it before the steps after it (or a cleanup added at its end) run` };
+  }
   const relinked = relinkedFile(env, span);
   if (relinked) return { why: `the RUN on ${lines(relinked)} changes a hard-linked file: in its own layer the change leaves the other links as they were, in one RUN it would reach them too` };
   return { ops: [{ op: 'merge', from: first.index, to: last.index }] };
@@ -796,15 +1325,16 @@ function cleanApt(env) {
     const listBytes = sum(found.filter((j) => j.category === 'apt-lists').map((j) => j.bytes));
     const cacheBytes = sum(found.filter((j) => j.category === 'apt-cache').map((j) => j.bytes));
     const index = listBytes + cacheBytes > 0;
-    const readers = !index ? [] : indexReaders(env, ins, (other) => aptIndexUse(env, other));
+    const found2 = !index ? { readers: [], blocker: null, opaque: () => null } : indexReaders(env, ins, INDEX_FAMILIES.apt);
+    const { readers } = found2;
     const logs = packageLogs(env, layer, 'apt', readers.length > 0 ? readers[readers.length - 1] : ins);
     if (!index && logs === null) continue;
     const commands = [];
     if (cacheBytes > 0) commands.push('apt-get clean');
     if (listBytes > 0) commands.push('rm -rf /var/lib/apt/lists/*');
     if (logs !== null) commands.push(logs.command);
-    const fix = indexCleanup(env, ins, readers, commands, 'the package lists',
-      index ? outsideReader(env, ins, ['var/lib/apt/lists', 'var/cache/apt'], (other) => aptIndexUse(env, other)) : null);
+    const fix = indexCleanup(env, ins, found2, commands, 'the package lists',
+      index ? indexOutside(env, ins, ['var/lib/apt/lists', 'var/cache/apt'], INDEX_FAMILIES.apt) : null);
     const span = env.lineage.slice(env.pos.get(ins.index), env.pos.get(fix.last.index) + 1);
     out.push({
       rule: 'clean-apt-same-run',
@@ -826,9 +1356,9 @@ function cleanApt(env) {
       evidence: [
         ...(listBytes > 0 ? [`${fmt(listBytes)} of package lists under /var/lib/apt/lists are stored in this layer.`] : []),
         ...(cacheBytes > 0 ? [`${fmt(cacheBytes)} of downloaded packages under /var/cache/apt are stored in this layer.`] : []),
-        ...(!index ? [] : [readers.length === 0
-          ? 'Nothing later in this Dockerfile reads the lists; a later install must run apt-get update first.'
-          : `The RUN on ${lines(readers[0])} reads these lists, so they can only be removed once it has run: in the same RUN. `
+        ...(!index || (readers.length === 0 && fix.blocked) ? [] : [readers.length === 0
+          ? `No later step of this Dockerfile reads the lists: no RUN runs apt, names them or runs a program whose steps this file does not show (a script, make), there is no ONBUILD trigger, and no CMD, ENTRYPOINT or HEALTHCHECK runs apt. ${UNSEEN_START} An image built from this one must run apt-get update before it installs.`
+          : `${cap(readsIndex(found2, readers[0], 'these lists'))}, so they can only be removed once it has run: in the same RUN. `
             + 'It also stops a cached apt-get update layer from serving an install weeks later.']),
         ...(logs ? logs.evidence : []),
         ...(index && env.alignment.builder === 'buildkit'
@@ -847,13 +1377,14 @@ function cleanApk(env) {
     const found = env.junkIn(layer, ['apk-cache']);
     const dirs = ['/var/cache/apk']; // engine/junk.js: apk-cache is var/cache/apk only (etc/** is never junk)
     const index = sum(found.map((j) => j.bytes)) > 0;
-    const readers = !index ? [] : indexReaders(env, ins, (other) => apkIndexUse(env, other));
+    const found2 = !index ? { readers: [], blocker: null, opaque: () => null } : indexReaders(env, ins, INDEX_FAMILIES.apk);
+    const { readers } = found2;
     const logs = packageLogs(env, layer, 'apk', readers.length > 0 ? readers[readers.length - 1] : ins);
     if (!index && logs === null) continue;
     const commands = index ? [`rm -rf ${dirs.map((d) => `${d}/*`).join(' ')}`] : [];
     if (logs !== null) commands.push(logs.command);
-    const fix = indexCleanup(env, ins, readers, commands, 'the index',
-      index ? outsideReader(env, ins, ['var/cache/apk'], (other) => apkIndexUse(env, other)) : null);
+    const fix = indexCleanup(env, ins, found2, commands, 'the index',
+      index ? indexOutside(env, ins, ['var/cache/apk'], INDEX_FAMILIES.apk) : null);
     const merged = fix.ops !== null && readers.length > 0;
     out.push({
       rule: 'clean-apk-cache',
@@ -875,8 +1406,8 @@ function cleanApk(env) {
         ...(!index ? [] : [
           `${fmt(sum(found.map((j) => j.bytes)))} of apk index files under ${dirs.join(' and ')} are stored in this layer.`,
           readers.length === 0
-            ? 'apk add --no-cache avoids writing the index at all; apk update writes it.'
-            : `The RUN on ${lines(readers[0])} reads this index, so it can only be removed once that has run: in the same RUN.`]),
+            ? `${fix.blocked ? '' : `No later step of this Dockerfile reads the index: no RUN, ONBUILD trigger or start command runs apk or names it, and no RUN runs a program whose steps this file does not show. ${UNSEEN_START} `}apk add --no-cache avoids writing the index at all; apk update writes it.`
+            : `${cap(readsIndex(found2, readers[0], 'this index'))}, so it can only be removed once that has run: in the same RUN.`]),
         ...(logs ? logs.evidence : []),
       ],
       ops: fix.ops,
@@ -934,7 +1465,9 @@ function pipNoCache(env) {
         },
       }]);
     }
-    if (roots !== null) options.push([{ op: 'append', ins: ins.index, command: `rm -rf ${roots.map((r) => quote(`/${r}`)).join(' ')}` }]);
+    // Through a symbolic link above the cache (or in its place) `rm -rf` of the path reaches something else.
+    const linked = roots === null ? null : linkedRoot(env, roots);
+    if (roots !== null && linked === null) options.push([{ op: 'append', ins: ins.index, command: `rm -rf ${roots.map((r) => quote(`/${r}`)).join(' ')}` }]);
     out.push({
       rule: 'pip-no-cache-dir',
       tier: 1,
@@ -951,7 +1484,8 @@ function pipNoCache(env) {
         'The cache is only read by a later pip install, which downloads again without it.',
       ],
       options,
-      why: 'the cache directory could not be derived from the files',
+      why: linked !== null ? `/${linked} is a symbolic link in the image: \`rm -rf\` of the path would act on the link or on what it points to, not on the directory holding these files`
+        : 'the cache directory could not be derived from the files',
     });
   }
   return out;
@@ -963,7 +1497,14 @@ function cacheMount(env) {
     const found = env.junkIn(layer, ['npm-cache', 'build-cache']);
     if (found.length === 0) continue;
     const files = found.flatMap((j) => j.files);
-    const roots = cacheRoots(files.map((f) => env.index.files[f].path));
+    const all = cacheRoots(files.map((f) => env.index.files[f].path));
+    // A cache a later RUN fills again (REFILLED) stays where it is: not claimed, not touched.
+    const refilled = all === null ? [] : all.map((root) => ({ root, by: refilledBy(env, ins, root) })).filter((r) => r.by !== null);
+    const roots = all === null ? null : all.filter((r) => !refilled.some((k) => k.root === r));
+    if (roots !== null && roots.length === 0) continue;
+    const inRefilled = (f) => refilled.some((k) => env.index.files[f].path.startsWith(`${k.root}/`));
+    const keptOf = new Map(found.map((j) => [j.id, sum(j.files.filter((f) => env.index.files[f].type === 'file' && inRefilled(f)).map((f) => env.index.files[f].size))]));
+    const kept = sum([...keptOf.values()]);
     const tools = [...new Set(found.flatMap((j) => CACHE_TOOLS[j.category]))];
     const under = (f) => roots !== null && roots.some((r) => env.index.files[f].path.startsWith(`${r}/`));
     // pnpm and uv link what they install to the file in their store, and identical files of the
@@ -983,19 +1524,27 @@ function cacheMount(env) {
     }
     const mountable = env.alignment.builder === 'buildkit' && env.hasProgram(ins, tools) && relinked === 0
       && files.every((f) => env.index.files[f].uid === 0) && roots !== null && roots.every((r) => /^[\w./-]+$/.test(r));
+    // The directories are named by their path in the layer: through a symbolic link above them (or
+    // one in their place) `rm -rf` or a mount reaches another directory than the one holding the files.
+    const linked = roots === null ? null : linkedRoot(env, roots);
     let ops = null;
-    if (roots !== null) {
+    if (roots !== null && linked === null) {
       ops = mountable
         ? roots.map((r) => ({ op: 'mount', ins: ins.index, value: `type=cache,target=/${r}` }))
         : [{ op: 'append', ins: ins.index, command: `rm -rf ${roots.map((r) => quote(`/${r}`)).join(' ')}` }];
     }
     const used = runtimeUses(env, [...new Set(found.flatMap((j) => CACHE_RUNTIME_TOOLS[j.category] ?? []))]);
+    // A start command that names the directory reads it too (`sh -c 'ls /root/.npm/_cacache'`).
+    const spec = roots === null ? null : cacheSpec(roots, found.map((j) => j.category));
+    const started = spec === null ? null : startReader(env, `cache-path:${spec.needles.join('|')}`, (text) => spec.paths.test(text), 'the cache directory');
     // A later step that runs the tool, or names the directory, may read what this RUN left in it:
     // removed (or kept in a mount, which the later step does not see) it fails or does other work.
     const later = roots === null ? null : laterCacheReader(env, ins, roots, found.map((j) => j.category));
-    const outputs = roots === null || mountable ? [] : roots.filter((r) => OUTPUT_CACHES.some((m) => `/${r}`.endsWith(`/${m}`)));
+    // In a mount as well: the next build on this builder may find them, this image does not hold them.
+    const outputs = roots === null ? [] : roots.filter((r) => OUTPUT_CACHES.some((m) => `/${r}`.endsWith(`/${m}`)));
     const breakage = [
       ...(used ? [`The image starts with \`${used}\`, which reads this cache at run time: without it the first start downloads or compiles again.`] : []),
+      ...(started ? [`${started[0].toUpperCase()}${started.slice(1)}: without what this RUN left there it finds the directory empty or missing.`] : []),
       ...(later ? [`${later[0].toUpperCase()}${later.slice(1)}: without what this RUN left there it downloads or builds again, or fails (offline, or for what only this build produced).`] : []),
       ...(outputs.length > 0 ? [`${outputs.map((r) => `/${r}`).join(', ')} also hold${outputs.length === 1 ? 's' : ''} what the build itself put there (\`mvn install\` artifacts, Gradle's transformed jars and build cache), which no download brings back.`] : []),
     ];
@@ -1009,8 +1558,8 @@ function cacheMount(env) {
     if (ops !== null) {
       const counted = new Set(files);
       const owner = new Map();
-      for (const j of env.junk) {
-        if (found.includes(j) || !j.layers.includes(layer)) continue;
+      for (const j of env.junkByLayer.get(layer) ?? []) {
+        if (found.includes(j)) continue;
         for (const f of j.files) owner.set(f, j);
       }
       const L = env.index.layers[layer];
@@ -1044,20 +1593,23 @@ function cacheMount(env) {
       instructions: [ins.index],
       layers: [layer],
       claims: [...found.map((j) => claim('junk', j)), ...also.map((j) => claim('junk', j)), ...hidden.map((w) => claim('waste', w))],
-      predict: (claims) => ({ kind: 'exact', bytes: sum(claims.map((c) => c.bytes)) + beside }),
+      predict: (claims) => ({ kind: 'exact', bytes: sum(claims.map((c) => c.bytes - (c.source === 'junk' ? keptOf.get(c.id) ?? 0 : 0))) + beside }),
       cache: mountable ? 'improves' : 'none',
       cacheReason: null,
       breakage: breakage.length > 0 ? breakage.join(' ') : null,
       evidence: [
-        `${fmt(sum(found.map((j) => j.bytes)) + beside)} of cache files${roots ? ` under ${roots.map((r) => `/${r}`).join(', ')}` : ''} are stored in this layer.`,
+        `${fmt(sum(found.map((j) => j.bytes)) + beside - kept)} of cache files${roots ? ` under ${roots.map((r) => `/${r}`).join(', ')}` : ''} are stored in this layer.`,
+        ...refilled.map((k) => `/${k.root} stays (${fmt(sum(files.filter((f) => env.index.files[f].type === 'file' && env.index.files[f].path.startsWith(`${k.root}/`)).map((f) => env.index.files[f].size)))}): the RUN on ${lines(k.by)} fills it again, so removed here its bytes would only move into that layer.`),
         ...also.map((j) => `${fmt(j.bytes)} of ${j.category} in the same directories goes with them.`),
         ...hidden.map((w) => `${fmt(w.bytes)} more is deleted by line ${env.model.instructions[w.hidingInstruction]?.lineStart ?? '?'} but still shipped in this layer.`),
         ...(mountable ? ['A cache mount persists between builds on the same builder and is never part of the image.',
           'RUN --mount is a BuildKit feature (docker build since 23.0, buildx); this image was built with BuildKit. A build with another tool (kaniko, an old buildah) may reject it.'] : []),
         ...(relinked > 0 ? [`The installed files are hard-linked to the cache and to each other: in a cache mount (another filesystem) they would be copied one by one, ${fmt(relinked)} more. Removed in the same RUN, they stay linked.`] : []),
+        ...(breakage.length === 0 ? [`No later step of this Dockerfile reads the cache: no RUN resolves packages with its tool, names the directory or runs a program whose steps this file does not show, there is no ONBUILD trigger, and the start command neither runs the tool nor names the directory. ${UNSEEN_START}`] : []),
       ],
       ops,
-      why: split !== null ? `the cache directories also hold part of another finding (${split.category}, for example /${env.index.files[split.files[0]].path}), which the rest of it keeps`
+      why: linked !== null ? `/${linked} is a symbolic link in the image: \`rm -rf\` or a cache mount of the path would act on the link or on what it points to, not on the directory holding these files`
+        : split !== null ? `the cache directories also hold part of another finding (${split.category}, for example /${env.index.files[split.files[0]].path}), which the rest of it keeps`
         : 'the cache directory could not be derived from the files',
     });
   }
@@ -1106,6 +1658,22 @@ function accountsChanged(env, from, to, owner) {
     }
   }
   return null;
+}
+
+// git's global options that take the next word as their value, and those after which git runs no
+// subcommand (git.c handle_options): `git -C /src -c k=v clone …` clones, `git log clone` and
+// `git --version clone` do not. cli/host.mjs gitSubcommand reads them the same way: a change
+// here must be made there as well.
+const GIT_GLOBAL_VALUED = ['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env', '--attr-source', '--exec-path'];
+const GIT_NO_SUBCOMMAND = ['-h', '--help', '-v', '--version', '--html-path', '--man-path', '--info-path'];
+/** The subcommand of the git command `an`: its first word after git's global options, or undefined. */
+function gitSubcommand(an) {
+  let k = 0;
+  while (k < an.args.length && an.args[k].text.startsWith('-')) {
+    if (GIT_NO_SUBCOMMAND.includes(an.args[k].text)) return undefined;
+    k += GIT_GLOBAL_VALUED.includes(an.args[k].text) ? 2 : 1;
+  }
+  return an.args[k]?.text;
 }
 
 function chownFindings(env, storedKeywords) {
@@ -1195,7 +1763,13 @@ function copyChown(env) {
       // COPY; the chown read them as they are at its own RUN. The same owner only when no step
       // from the COPY up to the chown changes them (a `useradd` in between defines the name later).
       const lookup = flag === 'chown' ? accountsChanged(env, [...copyLayers], hLayer, chown.owner) : null;
-      if (stored.some((s) => s.flags?.[flag] !== undefined || s.heredocs.length > 0)) why = `the COPY already sets ${flag === 'chown' ? 'an owner' : 'a mode'}`;
+      // The flag changes the files in the COPY's own stage: every other stage built from it, or
+      // copying from it (COPY --from), would see the new owner (mode) as well, not only the chown's.
+      const elsewhere = stored.find((s) => s.stage !== H.stage) ?? null;
+      if (elsewhere !== null) {
+        why = `the ${elsewhere.keyword} on ${lines(elsewhere)} is in another build stage than the ${flag} on line ${H.lineStart}: COPY --${flag} there would also `
+          + 'change the files every other stage built from that one, or copying from it, sees';
+      } else if (stored.some((s) => s.flags?.[flag] !== undefined || s.heredocs.length > 0)) why = `the COPY already sets ${flag === 'chown' ? 'an owner' : 'a mode'}`;
       else if (flag === 'chown' && !/^[^:]+:[^:]+$/.test(chown.owner)) {
         why = 'the chown names no group: it leaves each file\'s group as it is, and COPY --chown without one sets the group as well';
       } else if (lookup !== null) {
@@ -1300,7 +1874,7 @@ function dockerignoreGit(env) {
         if (last === null || t.index > last.index) last = t;
       }
       if (last !== null && seen >= wanted.size) origin = last;
-      else if (target && target.keyword === 'RUN' && env.commands(target).some((an) => an.programName === 'git' && an.args.some((w) => w.text === 'clone'))) origin = target;
+      else if (target && target.keyword === 'RUN' && env.commands(target).some((an) => an.programName === 'git' && gitSubcommand(an) === 'clone')) origin = target;
     }
     if (origin === null) continue;
     if (!byOrigin.has(origin.index)) byOrigin.set(origin.index, { origin, findings: [] });
@@ -1842,13 +2416,14 @@ function cleanRpm(env) {
     // A later RUN that calls the package manager downloads the metadata again into its own
     // layer: the cache is gone for good only when they run as one RUN that ends by removing it.
     const index = sum(found.map((j) => j.bytes)) > 0;
-    const readers = !index ? [] : indexReaders(env, ins, (other) => rpmIndexUse(env, other));
+    const found2 = !index ? { readers: [], blocker: null, opaque: () => null } : indexReaders(env, ins, INDEX_FAMILIES.rpm);
+    const { readers } = found2;
     const logs = packageLogs(env, layer, 'rpm', readers.length > 0 ? readers[readers.length - 1] : ins);
     if (!index && logs === null) continue;
     const commands = index ? [`rm -rf ${dirs.map((d) => `${d}/*`).join(' ')}`] : [];
     if (logs !== null) commands.push(logs.command);
-    const fix = indexCleanup(env, ins, readers, commands, 'the metadata',
-      index ? outsideReader(env, ins, dirs.map((d) => d.slice(1)), (other) => rpmIndexUse(env, other)) : null);
+    const fix = indexCleanup(env, ins, found2, commands, 'the metadata',
+      index ? indexOutside(env, ins, dirs.map((d) => d.slice(1)), INDEX_FAMILIES.rpm) : null);
     const merged = fix.ops !== null && readers.length > 0;
     out.push({
       rule: 'clean-rpm-cache',
@@ -1870,8 +2445,8 @@ function cleanRpm(env) {
         ...(!index ? [] : [
           `${fmt(sum(found.map((j) => j.bytes)))} of repository metadata and downloaded packages under ${dirs.join(', ')} are stored in this layer.`,
           readers.length === 0
-            ? `${program ?? 'The package manager'} downloads the metadata again when it next needs it.`
-            : `The RUN on ${lines(readers[0])} reads the metadata: removed before it, ${program ?? 'the package manager'} would download it a second time into its own layer, and could answer differently.`]),
+            ? `${program ?? 'The package manager'} downloads the metadata again when it next needs it${fix.blocked ? '.' : `; no later step of this Dockerfile reads it: no RUN, ONBUILD trigger or start command runs it or names the cache, and no RUN runs a program whose steps this file does not show. ${UNSEEN_START}`}`
+            : `${cap(readsIndex(found2, readers[0], 'the metadata'))}: removed before it, ${program ?? 'the package manager'} would download it a second time into its own layer, and could answer differently.`]),
         ...(logs ? logs.evidence : []),
       ],
       ops: fix.ops,

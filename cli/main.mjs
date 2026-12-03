@@ -19,7 +19,7 @@ import { RULE_ORDER, fmt } from '../engine/rules.js';
 import { InputError, enableZstd, gzipSize, isImageReference, makeWorkdir, readTextFile, resolveImage } from './acquire.mjs';
 import { fileSource } from './file-source.mjs';
 import { compare, evaluateGates } from './gates.mjs';
-import { localHost } from './host.mjs';
+import { RefusedEdit, localHost } from './host.mjs';
 import { USAGE, UsageError, readOptions } from './options.mjs';
 import { makePlan, toolVersion } from './plan.mjs';
 import { diffHunks, diffLines, renderGithub, renderMarkdown, renderSarif, renderText } from './render.mjs';
@@ -139,22 +139,31 @@ export async function main(argv, io = { stdout: process.stdout, stderr: process.
   const started = await startup(argv, io);
   if (started.code !== undefined) return started.code;
   const work = await makeWorkdir();
-  // 128 + the signal's number, as a shell reports it: 130 for SIGINT, 143 for SIGTERM.
   const stop = (signal) => {
-    work.cleanup().finally(() => process.exit(signal === 'SIGTERM' ? 143 : 130));
+    work.cleanup().finally(() => process.exit(SIGNAL_EXIT[signal]));
   };
-  process.once('SIGINT', stop);
-  process.once('SIGTERM', stop);
+  const signals = stoppingSignals();
+  for (const signal of signals) process.once(signal, stop);
   try {
     const plan = await makePlan(started.options, { workdir: work.dir });
     return await run(plan, io, localHost(plan));
   } catch (e) {
     return failure(e, io);
   } finally {
-    process.removeListener('SIGINT', stop);
-    process.removeListener('SIGTERM', stop);
+    for (const signal of signals) process.removeListener(signal, stop);
     await work.cleanup();
   }
+}
+
+/**
+ * The exit code of a run a signal stopped: 128 + the signal's number, as a shell reports it (the same on every POSIX
+ * system for these four). SIGHUP comes when the terminal goes, SIGQUIT from Ctrl-\.
+ */
+export const SIGNAL_EXIT = Object.freeze({ SIGHUP: 129, SIGINT: 130, SIGQUIT: 131, SIGTERM: 143 });
+
+/** The signals that stop a run (SIGNAL_EXIT); Windows has no SIGQUIT to listen for. */
+export function stoppingSignals(platform = process.platform) {
+  return /** @type {NodeJS.Signals[]} */ (Object.keys(SIGNAL_EXIT).filter((s) => platform !== 'win32' || s !== 'SIGQUIT'));
 }
 
 /** Whether the parsed file opens with a well-formed FROM (after ARGs only). */
@@ -163,6 +172,34 @@ function hasFrom(model) {
   if (first === undefined) return false;
   const bad = (i) => i.line < first.lineStart && i.code === 'UNKNOWN_INSTRUCTION' || i.line === first.lineStart && i.code === 'FROM_INVALID';
   return !model.issues.some(bad);
+}
+
+/**
+ * Why a file without a well-formed FROM first (`hasFrom`) is not taken for a Dockerfile. Most often there is no FROM
+ * at all; but a line that starts with FROM can be the second line of an instruction, joined to the line before by a
+ * line continuation (`ARG V=1 \` then `FROM alpine`), and then that is what to say.
+ */
+function noFromReason(model) {
+  const lines = model.text.split('\n');
+  const esc = model.escapeChar === '`' ? '`' : '\\';
+  const continued = (k) => lines[k - 1] !== undefined && lines[k - 1].replace(/[ \t]+$/, '').endsWith(esc);
+  // Each instruction's lines: those the model kept, and those it reported and dropped (an unknown instruction, one before FROM).
+  const spans = [
+    ...model.instructions.map((i) => [i.lineStart, i.lineEnd]),
+    ...model.issues.filter((i) => typeof i.raw === 'string' && (i.code === 'UNKNOWN_INSTRUCTION' || i.code === 'INSTRUCTION_BEFORE_FROM'))
+      .map((i) => [i.line, i.line + i.raw.split('\n').length - 1]),
+  ];
+  for (let n = 1; n <= lines.length; n++) {
+    if (!/^\s*from(\s|$)/i.test(lines[n - 1])) continue;
+    const span = spans.find(([start, end]) => start < n && n <= end);
+    if (span === undefined) continue;
+    // The line before it that carries the continuation: comment and empty lines inside one are skipped.
+    let k = n - 1;
+    while (k > span[0] && /^\s*(#|$)/.test(lines[k - 1])) k--;
+    if (!continued(k)) continue;
+    return `no FROM instruction: line ${n} starts with FROM, but the ${esc} that ends line ${k} makes it part of the instruction on line ${span[0]}`;
+  }
+  return 'no FROM instruction';
 }
 
 /**
@@ -181,7 +218,8 @@ export async function run(plan, io, host) {
     const dockerfile = source === null ? null : source.text;
     // A README or a script is no Dockerfile: nothing in it can be matched to the image, so it is not a result to gate on.
     // Docker wants FROM (or ARG) first: a line of prose that happens to start with "from" does not make one.
-    if (dockerfile !== null && !hasFrom(parseDockerfile(dockerfile))) throw new InputError(`${dockerfilePath}: not a Dockerfile (no FROM instruction)`);
+    const parsed = dockerfile === null ? null : parseDockerfile(dockerfile);
+    if (parsed !== null && !hasFrom(parsed)) throw new InputError(`${dockerfilePath}: not a Dockerfile (${noFromReason(parsed)})`);
     const shownDockerfile = plan.dockerfile?.shown ?? 'Dockerfile';
 
     const progress = io.stderr.isTTY && o.format === 'text';
@@ -298,28 +336,57 @@ export async function run(plan, io, host) {
       // written, and the writes check again what was just checked, so the second write can no
       // longer be refused once the first is done (only a file changed on disk meanwhile, or the
       // disk itself, can stop it).
-      if (ignoreText !== null && fixText !== null) {
-        await host.check('fix', fixText);
-        await host.check('dockerignore', ignoreText);
+      let ignoreWritten = false;
+      /** @type {string|null} why the host would not write the fix (`RefusedEdit`) */
+      let refused = null;
+      try {
+        if (ignoreText !== null && fixText !== null) {
+          await host.check('fix', fixText);
+          await host.check('dockerignore', ignoreText);
+        }
+        if (ignoreText !== null) {
+          await host.write('dockerignore', ignoreText);
+          ignoreWritten = true;
+        }
+        if (fixText !== null) await host.write('fix', fixText);
+      } catch (e) {
+        if (!(e instanceof RefusedEdit)) throw e;
+        refused = e.message;
       }
-      if (ignoreText !== null) await host.write('dockerignore', ignoreText);
-      if (fixText !== null) await host.write('fix', fixText);
-      const saved = report.recommendations.filter((r) => fixed.applied.includes(r.id) && r.countsTowardTotal && r.prediction.kind === 'exact')
-        .reduce((s, r) => s + r.prediction.bytes, 0);
-      fixNote = changed || ignoreNote
-        ? `Fixed ${target}: applied ${fixed.applied.join(', ')} (${fmt(saved)} predicted saving; rebuild to take effect)${ignoreNote}.`
-        : `Nothing to fix automatically.${fixText !== null ? ` ${target} is a copy of the Dockerfile.` : ''}`;
-      for (const s of fixed.skipped) fixNote += `\nNot applied: ${s.id} (${s.reason}).`;
-      const edited = report.alignment.editedLines;
-      if (edited.length > 0) {
-        fixNote += `\nLeft alone: ${edited.length === 1 ? 'line' : 'lines'} ${edited.slice(0, 10).join(', ')}${edited.length > 10 ? ', …' : ''}, `
-          + 'edited after this image was built. Rebuild the image and run again.';
+      if (refused !== null) {
+        // The host refused what the rules made of this Dockerfile (or the Dockerfile changed on disk since it was read):
+        // that is not something the image or its checks did wrong, and the analysis itself is whole. So the run finishes,
+        // the files are left as they are, and the exit code stays what the checks say (0 or 1), even though --fix or
+        // --fix-output was asked for: 1 would say a check failed, and 3 that there is no result, and neither is so. What
+        // makes it loud instead: the FIX_REFUSED warning in every report and a line of its own on stderr. A CI step that
+        // needs the fix sees the file unchanged, and the warning says why.
+        const also = ignoreWritten ? ` (${plan.dockerignoreShown ?? plan.dockerignore} was extended before it)` : '';
+        report.warnings.push(makeWarning('cli', WarningCode.FIX_REFUSED, 'warn', `The fix was not written: ${refused}${also}.`, { reason: refused }));
+        io.stderr.write(safeLog(`\nreslim: the fix was not written: ${refused}${also}\n`));
+        report.fix = {
+          target,
+          applied: [],
+          skipped: [...fixed.applied.map((id) => ({ id, reason: 'the fix was not written (FIX_REFUSED)' })), ...fixed.skipped],
+          changed: false,
+        };
+      } else {
+        const saved = report.recommendations.filter((r) => fixed.applied.includes(r.id) && r.countsTowardTotal && r.prediction.kind === 'exact')
+          .reduce((s, r) => s + r.prediction.bytes, 0);
+        fixNote = changed || ignoreNote
+          ? `Fixed ${target}: applied ${fixed.applied.join(', ')} (${fmt(saved)} predicted saving; rebuild to take effect)${ignoreNote}.`
+          : `Nothing to fix automatically.${fixText !== null ? ` ${target} is a copy of the Dockerfile.` : ''}`;
+        for (const s of fixed.skipped) fixNote += `\nNot applied: ${s.id} (${s.reason}).`;
+        const edited = report.alignment.editedLines;
+        if (edited.length > 0) {
+          fixNote += `\nLeft alone: ${edited.length === 1 ? 'line' : 'lines'} ${edited.slice(0, 10).join(', ')}${edited.length > 10 ? ', …' : ''}, `
+            + 'edited after this image was built. Rebuild the image and run again.';
+        }
+        if (changed && o.format === 'text') {
+          const diff = diffHunks(diffLines(result.ctx.model.text, fixed.text));
+          fixNote += `\n${diff.slice(0, FIX_DIFF_LINES).join('\n')}${diff.length > FIX_DIFF_LINES ? `\n … ${diff.length - FIX_DIFF_LINES} more lines` : ''}`;
+        }
+        report.fix = { target, applied: fixed.applied, skipped: fixed.skipped, changed };
       }
-      if (changed && o.format === 'text') {
-        const diff = diffHunks(diffLines(result.ctx.model.text, fixed.text));
-        fixNote += `\n${diff.slice(0, FIX_DIFF_LINES).join('\n')}${diff.length > FIX_DIFF_LINES ? `\n … ${diff.length - FIX_DIFF_LINES} more lines` : ''}`;
-      }
-      report.fix = { target, applied: fixed.applied, skipped: fixed.skipped, changed };
     }
 
     const view = { dockerfile: shownDockerfile, gates, comparison, verbose: Boolean(o.verbose) };

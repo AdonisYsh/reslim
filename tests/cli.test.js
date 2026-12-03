@@ -685,14 +685,14 @@ test('cli: input errors say what to do next (directory as image, missing image, 
   }
 }, { timeoutMs: 60_000 });
 
-test('cli: --fix writes neither the .dockerignore nor the Dockerfile when the host refuses the Dockerfile', async (t) => {
+test('cli: --fix writes neither the .dockerignore nor the Dockerfile when the host refuses the Dockerfile, and the run finishes (FIX_REFUSED)', async (t) => {
   if (!isNode) t.skip('Node only');
   const { mkdtemp, readFile, rm, writeFile } = await import('node:fs/promises');
   const { existsSync } = await import('node:fs');
   const { tmpdir } = await import('node:os');
   const { join } = await import('node:path');
   const { run } = await import('../cli/main.mjs');
-  const { localHost } = await import('../cli/host.mjs');
+  const { RefusedEdit, localHost } = await import('../cli/host.mjs');
   const { makePlan } = await import('../cli/plan.mjs');
   const { readOptions } = await import('../cli/options.mjs');
   const dir = await mkdtemp(join(tmpdir(), 'reslim-test-'));
@@ -700,7 +700,7 @@ test('cli: --fix writes neither the .dockerignore nor the Dockerfile when the ho
     await writeFile(join(dir, 'image.tar'), (await wastefulImage({ git: true })).tar);
     const dockerfile = join(dir, 'Dockerfile');
     await writeFile(dockerfile, DOCKERFILE);
-    const o = readOptions([join(dir, 'image.tar'), '-f', dockerfile, '--fix', '--fix-level', 'review']);
+    const o = readOptions([join(dir, 'image.tar'), '-f', dockerfile, '--fix', '--fix-level', 'review', '--json', join(dir, 'report.json')]);
     const plan = await makePlan(o, { cwd: dir, workdir: dir });
     // The Dockerfile changes on disk once the analysis has read it: the host refuses the fix made from the old one.
     const changed = DOCKERFILE.replace('install -y curl', 'install -y wget');
@@ -719,12 +719,49 @@ test('cli: --fix writes neither the .dockerignore nor the Dockerfile when the ho
       },
     };
     let err = '';
-    const code = await run(plan, { stdout: { write: () => {} }, stderr: { write: (s) => { err += s; } } }, host);
-    assert.equal(code, 3, err);
-    assert.match(err, /refused to write the fixed Dockerfile/);
-    assert.deepEqual(calls, ['check fix'], 'nothing written once a check fails');
+    let out = '';
+    const code = await run(plan, { stdout: { write: (s) => { out += s; } }, stderr: { write: (s) => { err += s; } } }, host);
+    // Not an internal error: the analysis is whole, and the exit code is what the checks say (none here).
+    assert.equal(code, 0, err);
+    assert.doesNotMatch(err, /internal error/);
+    assert.match(err, /^reslim: the fix was not written: refused to write the fixed Dockerfile: it is not a change reslim's fixes make \(/m);
+    assert.deepEqual(calls, ['check fix', 'write json'], 'nothing written once a check fails');
     assert.ok(!existsSync(join(dir, '.dockerignore')), '.dockerignore is not written');
     assert.equal(await readFile(dockerfile, 'utf8'), changed);
+    assert.match(out, /FIX_REFUSED/);
+    assert.doesNotMatch(out, /Fixed /);
+    const report = JSON.parse(await readFile(join(dir, 'report.json'), 'utf8'));
+    const refusal = report.warnings.filter((w) => w.code === 'FIX_REFUSED');
+    assert.equal(refusal.length, 1);
+    assert.equal(refusal[0].severity, 'warn');
+    assert.equal(refusal[0].module, 'cli');
+    assert.match(refusal[0].details.reason, /^refused to write the fixed Dockerfile: /);
+    assert.equal(refusal[0].message, `The fix was not written: ${refusal[0].details.reason}.`);
+    assert.deepEqual(report.fix.applied, []);
+    assert.equal(report.fix.changed, false);
+    assert.ok(report.fix.skipped.some((s) => s.reason === 'the fix was not written (FIX_REFUSED)'), JSON.stringify(report.fix));
+
+    // A check that fails, with --max-size: still the checks' exit code, 1.
+    await writeFile(dockerfile, DOCKERFILE);
+    const strict = await makePlan(readOptions([join(dir, 'image.tar'), '-f', dockerfile, '--fix', '--max-size', '1']), { cwd: dir, workdir: dir });
+    const realStrict = localHost(strict);
+    let strictErr = '';
+    const refuse = { ...realStrict, write: async (kind, text) => {
+      if (kind === 'fix') throw new RefusedEdit('refused to write the fixed Dockerfile: forced');
+      return realStrict.write(kind, text);
+    } };
+    assert.equal(await run(strict, { stdout: { write: () => {} }, stderr: { write: (s) => { strictErr += s; } } }, refuse), 1, strictErr);
+    assert.match(strictErr, /reslim: the fix was not written: refused to write the fixed Dockerfile: forced\n/);
+    assert.equal(await readFile(dockerfile, 'utf8'), DOCKERFILE);
+
+    // A write that fails for any other reason (the disk, permissions) is still an error the run ends on.
+    const broken = { ...realStrict, write: async (kind) => {
+      if (kind === 'fix') throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
+    } };
+    let brokenErr = '';
+    const again = await makePlan(readOptions([join(dir, 'image.tar'), '-f', dockerfile, '--fix']), { cwd: dir, workdir: dir });
+    assert.equal(await run(again, { stdout: { write: () => {} }, stderr: { write: (s) => { brokenErr += s; } } }, { ...localHost(again), write: broken.write }), 3);
+    assert.match(brokenErr, /internal error\n.*EACCES/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -748,5 +785,70 @@ await main(['-'], { stdout: { write: () => {} }, stderr: { write: () => {} } });
     const [code, sig] = await new Promise((resolve) => child.on('close', (c, s) => resolve([c, s])));
     clearTimeout(killer);
     assert.deepEqual([code, sig], [want, null], `${signal}: ${err}`);
+  }
+}, { timeoutMs: 60_000 });
+
+test('cli: a refused fix crosses the process channel as a RefusedEdit; other refusals and failures stay what they were', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { spawn } = await import('node:child_process');
+  const { InputError } = await import('../cli/acquire.mjs');
+  const { RefusedEdit, serve } = await import('../cli/host.mjs');
+  const host = new URL('../cli/host.mjs', import.meta.url).href;
+  // The analysis side: asks for each write, and prints what each one rejected with.
+  const script = `const { RefusedEdit, remoteHost } = await import(${JSON.stringify(host)});
+const { InputError } = await import(${JSON.stringify(new URL('../cli/acquire.mjs', import.meta.url).href)});
+const h = remoteHost();
+for (const kind of ['fix', 'dockerignore', 'json']) {
+  await h.write(kind, 'x').then(() => console.log(kind, 'written'), (e) => console.log(kind, e.name, e instanceof RefusedEdit, e instanceof InputError, e.message));
+}
+process.disconnect();`;
+  const proc = spawn(process.execPath, ['--input-type=module', '-e', script], { stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+  serve(proc, /** @type {any} */ ({
+    write: async (kind) => {
+      if (kind === 'fix') throw new RefusedEdit('refused to write the fixed Dockerfile: forced');
+      if (kind === 'dockerignore') throw new InputError('this run does not write .dockerignore');
+      throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
+    },
+  }));
+  let out = '';
+  let err = '';
+  proc.stdout.on('data', (c) => { out += c; });
+  proc.stderr.on('data', (c) => { err += c; });
+  const code = await new Promise((resolve) => proc.on('close', resolve));
+  assert.equal(code, 0, err);
+  assert.deepEqual(out.trim().split('\n'), [
+    'fix RefusedEdit true false refused to write the fixed Dockerfile: forced',
+    'dockerignore Error false true this run does not write .dockerignore',
+    'json Error false false EACCES: permission denied',
+  ]);
+}, { timeoutMs: 30_000 });
+
+test('cli: a FROM that a line continuation joins to the instruction before it is named in the input error', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { mkdtemp, rm, writeFile } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { main } = await import('../cli/main.mjs');
+  const dir = await mkdtemp(join(tmpdir(), 'reslim-test-'));
+  try {
+    const image = join(dir, 'image.tar');
+    await writeFile(image, (await wastefulImage()).tar);
+    for (const [name, text, why] of [
+      ['arg', 'ARG V=1 \\\nFROM testbase:1\nRUN true\n', 'line 2 starts with FROM, but the \\ that ends line 1 makes it part of the instruction on line 1'],
+      ['comment', 'RUN echo hi \\\n# a note\n\nFROM testbase:1\n', 'line 4 starts with FROM, but the \\ that ends line 1 makes it part of the instruction on line 1'],
+      ['from', 'FROM testbase:1 \\\n  FROM other:2\n', 'line 2 starts with FROM, but the \\ that ends line 1 makes it part of the instruction on line 1'],
+      ['backtick', '# escape=`\nARG V=1 `\nFROM testbase:1\n', 'line 3 starts with FROM, but the ` that ends line 2 makes it part of the instruction on line 2'],
+      // A FROM in a heredoc's body is no continuation: the plain message.
+      ['heredoc', 'RUN <<EOF\nFROM testbase:1\nEOF\n', null],
+    ]) {
+      const file = join(dir, name);
+      await writeFile(file, text);
+      let err = '';
+      const code = await main([image, '-f', file], { stdout: { write: () => {} }, stderr: { write: (s) => { err += s; } } });
+      assert.equal(code, 2, `${name}: ${err}`);
+      assert.ok(err.includes(`${file}: not a Dockerfile (no FROM instruction${why === null ? ')' : `: ${why})`}`), `${name}: ${err}`);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
   }
 }, { timeoutMs: 60_000 });

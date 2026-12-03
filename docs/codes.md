@@ -26,7 +26,7 @@ release (see [Compatibility](json.md#compatibility)).
 | `HISTORY_JSON_INVALID` | The `docker history` listing given as input is not usable. |
 | `BASE_INSPECT_INVALID` | The base image inspect (`--base`) is not the `docker image inspect` output of an image. When the base was found from the Dockerfile's `FROM`, the run goes on without it. |
 | `NO_INPUT` | Neither an image archive nor a history listing was given to the engine. |
-| `IMAGE_TOO_LARGE` | A bound was passed: more than 2,000,000 file entries over all layers (a run takes about 750 bytes of memory per entry, so this keeps it within 2 GB), more than 1000 layers, more than 100,000 members in the outer archive (each member counts, also when a name repeats), outer member names adding up to more than 32 Mi (33,554,432) characters, a file name over 4096 characters, or file names adding up to more than 256 Mi characters. Also a byte total past 2^53 − 1 (9,007,199,254,740,991), where a number stops being exact: the regular files' sizes over the image, the layer tars, the layer blobs, or any total of the report. `details.limit` is the bound. |
+| `IMAGE_TOO_LARGE` | A bound was passed: more than 2,000,000 file entries over all layers (a run takes about 750 bytes of memory per entry, so this keeps it within 2 GB), more than 1000 layers, more than 100,000 members in the outer archive (each member counts, also when a name repeats), outer member names adding up to more than 32 Mi (33,554,432) characters, a file name over 4096 characters, or file names adding up to more than 256 Mi characters (characters here are UTF-16 code units: one outside the Basic Multilingual Plane counts twice). Also a byte total past 2^53 − 1 (9,007,199,254,740,991), where a number stops being exact: the regular files' sizes over the image, the layer tars, the layer blobs, or any total of the report. `details.limit` is the bound. |
 | `WHITEOUT_NAME_INVALID` | A whiteout whose name targets nothing, `.` or `..` (`.wh.`, `.wh..`, `.wh...`). containerd refuses to apply such a layer, so no image built from the archive runs. `details`: `offset`, `name`, `layer`, `blob`. |
 
 Errors that come from the command line, the input files or the sandbox (an
@@ -34,6 +34,14 @@ unreadable file, a Dockerfile that is not one, an unusable `TMPDIR`, a
 `--baseline` that is not a reslim report) are plain messages without a code and
 also exit with 2. Exit code 3 is an internal error, the `--timeout`, or out of
 memory.
+
+These are the codes reslim gives. A Node error code is not one of them, and no
+`reslim: CODE:` line carries one: `ERR_ACCESS_DENIED` (Node's permission model,
+or the lockdown of the analysis process, refused something it tried) ends the
+run as an internal error with exit 3, and
+`Z_BUF_ERROR` (zlib: a gzip'd input that ends too early) is reported as
+`TRUNCATED_TAR` for a layer, and for a gzip'd archive as an input error, "the
+gzip data is corrupt or truncated", exit 2.
 
 ## Warnings
 
@@ -80,6 +88,7 @@ sometimes `details`.
 | `NO_FINAL_STAGE` | The Dockerfile has no `FROM`. |
 | `LAYER_EXPECTATION_MISMATCH` | An instruction was expected to produce (or not produce) a layer and the history says otherwise; the history is kept. |
 | `SHELL_SPLIT_UNCERTAIN` | A `RUN` uses a construct that is not split into commands; it is treated as one unit and no fix edits it. |
+| `FIX_REFUSED` | With `--fix` or `--fix-output`, the fix was not written: the Dockerfile or `.dockerignore` text was refused (it is not a change reslim's fixes make, or the file changed since it was read). Nothing was written; `details.reason` says why. The exit code is still what the checks say. |
 
 ### Base image
 

@@ -119,7 +119,9 @@ export const DEFAULT_READER_OPTIONS = Object.freeze({
   keepTotalLimit: 96 * MiB,
   // A run costs about 750 bytes of peak resident memory per entry (measured with the CLI on
   // Linux x86-64, Node 22: 734 MB for 1,000,000 entries, 1.53 GB for 2,000,000, 2.24 GB for
-  // 3,000,000), about 200 of them the FileEntry itself; this cap keeps a run near 1.5 GB.
+  // 3,000,000; 50-character names), about 200 of them the FileEntry itself. The cost grows with
+  // the path length (1.79 GB for 2,000,000 entries with 130-character paths), so this cap keeps a
+  // run under about 1.8 GB within the path budget below.
   maxEntries: 2_000_000,
   maxLayers: 1000,
   // Linux's PATH_MAX: a longer name cannot be created when the layer is unpacked.

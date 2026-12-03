@@ -1,0 +1,13 @@
+{
+  "summary": "the package lists stay in the image because the start command installs from them: removing them would make the container fail at start, so the advice is a review item with no rewrite",
+  "any": [
+    "clean-apt-same-run"
+  ],
+  "absent": [
+    "base-swap-slim",
+    "base-swap-distroless",
+    "multi-stage-split"
+  ],
+  "minSavingsBytes": 3000000,
+  "maxSavingsBytes": 0
+}

@@ -81,16 +81,23 @@ and the random name stops the path from being guessed.
 
 Operational consequence: an input on a different filesystem from `TMPDIR` is
 copied, not linked, so it takes its size again in disk space. The copy stops
-between 4 MiB chunks when `--timeout`, SIGINT or SIGTERM arrives. A run killed
+between 4 MiB chunks when `--timeout`, SIGINT, SIGTERM, SIGHUP or SIGQUIT arrives. A run killed
 outright (SIGKILL) leaves its directory; each later run removes the
 `TMPDIR/reslim-XXXXXX` directories of the same user, and nothing else. A
 directory whose run has ended (`owner.json` names a process that is gone, on
 the same host and in the same PID namespace) is removed. On Linux a live PID
-counts as the run only if that process started no later than a minute after
-the run began (from /proc); otherwise the PID was reused and the directory is
+counts as the run only if that process's start, in clock ticks since boot, is
+the one `owner.json` recorded for the same boot (from /proc), so a change of
+the wall clock cannot make a live run look gone; for an `owner.json` without
+those (written by an older reslim), only if it started no later than a minute
+after the run began. Otherwise the PID was reused and the directory is
 removed. One from another host or container, or whose owner cannot be checked,
 is removed only 24 hours after its time limit, or after its start when it has
-none.
+none. A `reslim-XXXXXX` directory with nothing in it at all (a run killed
+before it wrote `owner.json`) is removed once it has not changed for 24 hours.
+A sandbox directory of another host or container sharing `TMPDIR` is removed
+by age only (24 hours after its limit or start), so do not share `TMPDIR`
+between hosts for runs longer than that.
 
 The analysis asks the supervisor for the two things it cannot do itself: run
 the container engine on an image reference (checked against the reference
@@ -108,8 +115,9 @@ that is a valid image reference is never read as a file: a file named
 
 **Archives.** An archive whose `manifest.json` and `index.json` describe the
 same image with different layers is refused, as is one whose layer count does
-not match its config. File names are capped at 4096 characters and in total,
-and the member names of the outer archive at 32 Mi (33,554,432) characters. A tar header
+not match its config. File names are capped at 4096 and in total, and the member names of the outer
+archive at 32 Mi (33,554,432), counted in UTF-16 code units (characters outside
+the Basic Multilingual Plane count twice). A tar header
 with a number beyond 2^53, a negative or unsafe size, an inconsistent sparse
 map, or an extension record, sparse map or old-GNU extension chain over 8 MiB
 is refused (`NOT_A_TAR`): a size that was taken as negative could lower the
@@ -125,7 +133,8 @@ entries, about 750 bytes each at peak: more than 2,000,000 entries (about
 Bytes carried by whiteout, opaque, root and AUFS entries count toward the size
 gate. A gzip'd archive may unpack to 1 GiB plus 100 times its size. The run
 ends after `--timeout` seconds (default 900) whatever the input does; the limit
-holds from the start, while inputs are staged and the system probed too.
+holds from the start, while inputs are staged and the system probed too, as do
+SIGINT, SIGTERM, SIGHUP and SIGQUIT (exit 130, 143, 129, 131).
 Report files are written without following a link at the final path (`O_NOFOLLOW`; Windows has none and checks the path just before).
 
 **Output.** Every string from the image or the Dockerfile is escaped before it
@@ -170,6 +179,10 @@ shell, no package manager.
 - Windows is experimental: it runs in CI but is not supported. On Windows the channel between the two processes has
   only a message-count limit, not the size limits it has on Linux and macOS, and
   the requests are not taken one at a time.
+- The host cannot check that a recursive `chown` covers what the flagged
+  `COPY` writes: that needs image data, which only the analysis has. A
+  compromised analysis could at most give a `COPY` right before such a
+  `chown` that `chown`'s owner and mode.
 - `--pull-base` decides from the reference's spelling, without DNS, whether a
   registry is local or private. A registry name whose DNS points at a private
   address is not caught. Name such a base with `--base` only if you mean it.

@@ -468,14 +468,16 @@ function lineageStates(index, model, alignment) {
   {
     let names = [];
     let stageNow;
+    let shellSeen = false; // a SHELL came before this instruction (one pass, not a rescan of seq per RUN)
     for (const ins of seq) {
       if (ins.stage !== stageNow) {
         names = [];
         stageNow = ins.stage;
       }
-      if (ins.keyword === 'ARG') names.push(...argPairs(ins).map(([name]) => name));
+      if (ins.keyword === 'SHELL') shellSeen = true;
+      else if (ins.keyword === 'ARG') for (const [name] of argPairs(ins)) names.push(name); // not push(...): an input-sized argument list overflows the stack
       else if (ins.keyword === 'RUN' && ins.form !== 'exec' && entryOf.has(ins.index)) {
-        const values = historyBuildArgs(entryOf.get(ins.index), names, alignment.baseShell && !seq.slice(0, seq.indexOf(ins)).some((x) => x.keyword === 'SHELL') ? alignment.baseShell : ins.shell);
+        const values = historyBuildArgs(entryOf.get(ins.index), names, alignment.baseShell && !shellSeen ? alignment.baseShell : ins.shell);
         if (!built.has(ins.stage)) built.set(ins.stage, new Map());
         for (const [name, value] of values) built.get(ins.stage).set(name, value);
       }
@@ -574,14 +576,14 @@ const showPath = (path) => (path === '' ? '/' : `/${path}`);
 function targetPass(files, entries, claimed, segs, state, add) {
   const claims = [];
   let cwd = state.cwd;
-  const prefixWords = [];
+  const installPrefix = prefixTracker(state.lookup);
   for (const s of segs) {
     s.pipeline.forEach((an, si) => {
-      prefixWords.push(...an.words);
+      installPrefix.add(an.words);
       collect(an, {
         cwd,
         lookup: state.lookup,
-        prefixWords,
+        installPrefix,
         push: (rule, kind, res, evidence, wordPos) => {
           if (res === null || res === undefined) return;
           claims.push({
@@ -654,12 +656,56 @@ function targetPass(files, entries, claimed, segs, state, add) {
       winner = inWindow[0];
       suffix = ' (mtime)';
     } else {
-      winner = Math.max(...keys);
+      winner = -Infinity;
+      for (const k of keys) if (k > winner) winner = k;
       suffix = ' (order)';
     }
     const c = best(list.filter((x) => cmdKey(x) === winner));
     add(i, c.rule, `${c.evidence}${suffix}`, 'weak', c.command);
   }
+}
+
+/**
+ * The install prefix the words so far set: the last `--prefix=…`, `--prefix …`, `PREFIX=…`, `DESTDIR=…` or
+ * `-DCMAKE_INSTALL_PREFIX=…`, else /usr/local. Each word is added once, in order, and the state is a running value,
+ * so a RUN of many `make install` costs O(words) in all, not O(words) per install. A trailing `--prefix` with no
+ * value yet changes nothing until the next word arrives.
+ */
+function prefixTracker(lookup) {
+  let word = null; // the word holding the current prefix, and the offset where its value starts
+  let from = 0;
+  let awaiting = false; // the last word was a bare `--prefix`
+  let cached = false;
+  let text = '/usr/local';
+  return {
+    add(words) {
+      for (let k = 0; k < words.length; k++) {
+        const w = words[k];
+        if (awaiting) {
+          word = w;
+          from = 0;
+          awaiting = false;
+          cached = false;
+          continue;
+        }
+        const t = w.text;
+        const m = /^--prefix=/.exec(t) ?? /^(?:PREFIX|DESTDIR)=/.exec(t) ?? /^-DCMAKE_INSTALL_PREFIX(?::[A-Za-z]+)?=/.exec(t);
+        if (m) {
+          word = w;
+          from = m[0].length;
+          cached = false;
+        } else if (t === '--prefix') awaiting = true;
+      }
+    },
+    /** The expanded prefix text, or null when it cannot be known. */
+    value() {
+      if (!cached && word !== null) {
+        text = expandWord(word, lookup, from);
+        cached = true;
+      }
+      return text;
+    },
+  };
 }
 
 /** Rules for one analyzed pipeline segment. */
@@ -823,17 +869,7 @@ function collect(an, ctx) {
     return;
   }
   if (isMakeInstall(p, args)) {
-    let prefix = '/usr/local';
-    const words = ctx.prefixWords;
-    for (let k = 0; k < words.length; k++) {
-      const t = words[k].text;
-      const m = /^--prefix=/.exec(t) ?? /^(?:PREFIX|DESTDIR)=/.exec(t) ?? /^-DCMAKE_INSTALL_PREFIX(?::[A-Za-z]+)?=/.exec(t);
-      if (m) prefix = expandWord(words[k], lookup, m[0].length);
-      else if (t === '--prefix' && k + 1 < words.length) {
-        prefix = expandWord(words[k + 1], lookup);
-        k++;
-      }
-    }
+    const prefix = ctx.installPrefix.value();
     if (prefix === null) return;
     const res = resolvePath(prefix, ctx.cwd);
     if (res) claim('make-install', 'dir', res, `${prog} install (prefix ${showPath(res.path)})`, 0);

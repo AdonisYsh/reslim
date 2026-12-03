@@ -57,6 +57,10 @@ function fatal(error) {
 }
 process.on('uncaughtException', fatal);
 process.on('unhandledRejection', fatal);
+// Ctrl-\ sends SIGQUIT to the terminal's whole process group, this process too: by its default it would dump its
+// memory, the image's files among it, to wherever the system keeps core files. It ends as 131 (128 + 3), like the
+// supervisor, which stops the run on the same signal.
+if (process.platform !== 'win32') process.on('SIGQUIT', () => process.exit(131));
 
 /** Node's own modules the analysis loads (cli/ and engine/, from here on); no other can be loaded once `lockdown` has run. */
 const BUILTINS = new Set(['crypto', 'fs', 'fs/promises', 'path', 'stream', 'stream/promises', 'url', 'zlib']);

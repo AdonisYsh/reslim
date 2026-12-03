@@ -3,12 +3,13 @@
 // Its exit code is 0, 1, 2 or 3, and 1 only ever means "a check failed": whatever
 // goes wrong in this process ends as 3, never as Node's own 1.
 
-// A SIGINT or SIGTERM from the first line on ends the run with 130 or 143 (128 + the signal, as a shell reports it), never by
-// the signal itself: the 80 ms or so that loading cli/supervise.mjs below takes is a window in which Node's default would kill
-// the process. Nothing exists to clean up yet. Once supervise() has installed its own handlers (they stop the analysis, remove
-// its temporary directory and end with the same codes) these step aside: they stay installed, so that there is no moment with
-// neither, and do nothing while another listener is there.
-for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143]]) {
+// A SIGINT, SIGTERM, SIGHUP or SIGQUIT from the first line on ends the run with 130, 143, 129 or 131 (128 + the signal, as a
+// shell reports it), never by the signal itself: the 80 ms or so that loading cli/supervise.mjs below takes is a window in
+// which Node's default would kill the process. Nothing exists to clean up yet. Once supervise() has installed its own handlers
+// (they stop the analysis, remove its temporary directory and end with the same codes) these step aside: they stay installed,
+// so that there is no moment with neither, and do nothing while another listener is there. (Windows has no SIGQUIT.)
+for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129], ['SIGQUIT', 131]]) {
+  if (signal === 'SIGQUIT' && process.platform === 'win32') continue;
   process.on(signal, () => {
     if (process.listenerCount(signal) > 1) return;
     process.exit(code);
@@ -73,12 +74,25 @@ const stderr = guarded(process.stderr);
 process.on('uncaughtException', internal);
 process.on('unhandledRejection', internal);
 
+/** Resolves once what was written to `stream` before is out (or the stream is closed: it goes nowhere then). */
+const flushed = (stream) => new Promise((resolve) => {
+  if (stream.destroyed || stream.writableEnded) resolve(undefined);
+  else stream.write('', () => resolve(undefined));
+});
+
+let code = 3;
 try {
   const [{ removeSandboxesSync, supervise }, safeText] = await Promise.all([import('../cli/supervise.mjs'), import('../cli/safe-text.mjs')]);
   safeLog = safeText.safeLog;
   removeSandboxes = removeSandboxesSync;
-  process.exitCode = await supervise(process.argv.slice(2), { stdout, stderr });
+  code = await supervise(process.argv.slice(2), { stdout, stderr });
 } catch (error) {
   stderr.write((safeLog ?? String)(`reslim: internal error\n${error?.stack ?? error}\n`));
-  process.exitCode = 3;
+  code = 3;
 }
+// Ended with process.exit, not by letting the event loop run out: after that, Node closes its signal handles while it tears
+// itself down, the default disposition is back, and a SIGTERM in those milliseconds ends the process by the signal, with no
+// exit code at all. process.exit leaves the handlers above in place to the end. What was written is out first: exit does not
+// wait for a pipe still being written (macOS writes to pipes asynchronously).
+await Promise.all([flushed(process.stdout), flushed(process.stderr)]);
+process.exit(code);

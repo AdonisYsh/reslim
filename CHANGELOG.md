@@ -11,7 +11,8 @@ in a way that breaks existing use is a major version change.
 
 - **CLI flags**: names, meanings and defaults of every option `reslim --help` lists.
 - **Exit codes**: `0` all checks passed; `1` a check failed; `2` usage or input
-  error; `3` the analysis failed; `130` and `143` interrupted (SIGINT and SIGTERM).
+  error; `3` the analysis failed; `129`, `130`, `131` and `143` interrupted
+  (SIGHUP, SIGINT, SIGQUIT and SIGTERM: 128 + the signal).
 - **JSON report**: the `schemaVersion` field. Its value changes when a field is
   removed or changes meaning; fields may be added without a change.
 - **GitHub Action**: the inputs and outputs listed in `action.yml`.
@@ -44,20 +45,31 @@ covered and may change in any release.
   dependencies, Python bytecode, and compilers or a JDK in a run-time image.
   `copy-chown` is safe only when the chown follows the COPY directly (inert
   `ENV`, `LABEL`, `ARG`, `EXPOSE`, `STOPSIGNAL`, `HEALTHCHECK`, `CMD`,
-  `ENTRYPOINT`, `SHELL`, `MAINTAINER` and `ONBUILD` may sit between), else a
-  review item; `clean-apt-same-run`, `clean-apk-cache` and `clean-rpm-cache`
+  `ENTRYPOINT`, `SHELL`, `MAINTAINER` and `ONBUILD` may sit between, and the
+  COPY and the chown are in one stage), else a review item; `clean-apt-same-run`, `clean-apk-cache` and `clean-rpm-cache`
   treat any later command of that package manager (`apt-cache`, `apk search`,
-  `repoquery`, …) or a mention of the index directory as a reader, merge it
-  into the downloading `RUN` when they can, and give no rewrite when another
-  stage reads or copies the index; `cache-mount` gives a review item instead
+  `repoquery`, …), a mention of the index directory, or a program whose steps
+  the Dockerfile does not show (a script, `sh file`, `curl … | sh`, `make`,
+  `ninja`, `cmake --build`) as a reader, merge it into the downloading `RUN`
+  when they can, and give no rewrite when another stage reads or copies the
+  index; an `ONBUILD` trigger or a `CMD`, `ENTRYPOINT` or `HEALTHCHECK` that
+  runs the tool makes the advice a review item. A merge refuses members that
+  may end the shell early (`exit`, `exec`, `return`, `trap`, `eval`, `source`,
+  `.`, `kill $$`); `cache-mount` gives a review item instead
   of removing a cache that a later step resolves packages from, or that holds
-  build output (`~/.m2/repository`, `~/.gradle/caches`); `strip-binaries`
+  build output (`~/.m2/repository`, `~/.gradle/caches`; in a cache mount too),
+  or when the image's start command or an `ONBUILD` trigger may use it; cache
+  roots that are symbolic links in the image get no rewrite; every Maven goal
+  reads `~/.m2`; Node's compile cache and ccache stay in place when a later
+  `RUN` fills them again; `strip-binaries`
   leaves binaries in system directories alone unless the image built them;
   `remove-compilers` purges only toolchain packages by name, else no rewrite;
   `reorder-instructions` places the manifests by their path in
   the build context and names only manifests the COPY brought in; the fix for
   `dockerignore-git` removes a version-control directory (`.git`, `.svn`,
-  `.hg`, `.bzr`) only by its exact name.
+  `.hg`, `.bzr`) only by its exact name; `git log clone` is no clone, and
+  the command a `find -exec … ;` runs is read like a command of its own. An edit
+  never makes a `RUN` longer than 20,000 words (the host's bound).
 - Input from an image reference (through docker or podman), a `docker save`
   archive, or stdin.
 - Checks with `--max-size`, `--max-compressed-size`, `--max-savings` and
@@ -95,6 +107,12 @@ covered and may change in any release.
   - `BASE_PULL_REFUSED`, `BASE_PULL_FAILED` and `BASE_INSPECT_TOO_LARGE`
     warnings when `--pull-base` did not pull the base image or its `image
     inspect` reached the 16 MiB cap.
+  - `FIX_REFUSED` (warning): with `--fix` or `--fix-output`, reslim's own
+    check refused the fixed Dockerfile or `.dockerignore` text (it is not a
+    change its fixes make, or the file changed since it was read). Nothing is
+    written, stderr says `reslim: the fix was not written: <reason>`,
+    `fix.applied` is empty and `fix.changed` false, and the exit code is what
+    the checks say.
   - `ELF_BUDGET_EXCEEDED` ("memory limit"): the ELF budget (64 MiB) estimates
     the retained heap, not the file sizes.
 - Releases run the tests, type check and scanners of `ci.yml` first, create a
@@ -105,21 +123,35 @@ covered and may change in any release.
 - Limits that are documented: the memory use per entry (about 750 bytes of
   peak resident memory, measured on Linux x86-64 with Node 22: 1,000,000
   entries 734 MB, 2,000,000 1.53 GB, 3,000,000 2.24 GB) and the 2,000,000-entry
-  ceiling (`IMAGE_TOO_LARGE`), which keeps a run within 2 GB.
-- `--timeout`, SIGINT and SIGTERM also cover staging the inputs (a copy
-  across filesystems stops between 4 MiB chunks) and the probes; `main()`
-  exits 143 on SIGTERM. An unusable `TMPDIR` ends the run with exit 2.
-  `bin/reslim.mjs` installs its SIGINT and SIGTERM handlers first, so a signal
-  at any point after Node has started (about 30-40 ms) ends the command with
-  130 or 143; before that, Node's own start-up takes it by its default action.
+  ceiling (`IMAGE_TOO_LARGE`), which keeps a run within 2 GB; the cost grows
+  with the length of the paths (2,000,000 files with 130-character paths peak
+  at 1.79 GB). Cache mounts persist on the builder and are shared between
+  builds on it, so a self-hosted builder shared by untrusted pull request
+  builds and trusted builds needs one builder per trust domain.
+- The Dockerfile that builds the container image pins its syntax frontend by
+  version and digest (`# syntax=docker/dockerfile:1.29.0@sha256:…`).
+- The Dockerfile parser's "no FROM instruction" error names a continuation
+  line that swallowed the `FROM`.
+- `--timeout`, SIGINT, SIGTERM, SIGHUP and SIGQUIT also cover staging the
+  inputs (a copy across filesystems stops between 4 MiB chunks) and the probes;
+  `main()` exits with 128 plus the signal (129, 130, 131, 143). An unusable
+  `TMPDIR` ends the run with exit 2. `bin/reslim.mjs` installs its handlers
+  first, so a signal at any point after Node has started (about 30-40 ms), up
+  to the moment the command exits, ends it with that code; before that, Node's
+  own start-up takes it by its default action.
 - Each run removes the `TMPDIR/reslim-XXXXXX` directories a killed run left,
   of the same user: one whose run has ended (`owner.json` names a process that
   is gone, same host and PID namespace) at once; one from another host or
   container, or whose owner cannot be checked, 24 hours after its time limit
   (after its start when it has none). An internal error cleans its own.
-  On Linux a live PID counts as the run only if that process started no later
-  than a minute after the run began (from /proc); otherwise the PID was reused
-  and the directory is removed.
+  On Linux a live PID counts as the run only if that process's start, in clock
+  ticks since boot, is the one `owner.json` recorded for the same boot (from
+  /proc), so a change of the wall clock cannot make a live run look gone; for
+  an `owner.json` without those, only if it started no later than a minute
+  after the run began; otherwise the PID was reused and the directory is
+  removed. A `reslim-XXXXXX` directory with nothing in it at all (a run killed
+  before it wrote `owner.json`) is removed once it has not changed for 24
+  hours.
 
 ### Security
 
@@ -171,16 +203,15 @@ covered and may change in any release.
   beyond ±2^53, negative or unsafe sparse sizes and map entries, and extension
   records, sparse maps and old-GNU extension chains over 8 MiB; its memory for
   them is capped. `IMAGE_TOO_LARGE` also covers outer-archive member names
-  over 32 Mi (33,554,432) characters, more than 100,000 outer-archive members
+  over 32 Mi (33,554,432) UTF-16 code units, more than 100,000 outer-archive members
   (each counted, also when a name repeats), and byte totals past 2^53 − 1 (the
   regular files' sizes, the layer tars, the layer blobs, or any total of the
   report), where a number stops being exact.
-- A PAX global header changes no later entry, as in Go's archive/tar, which
-  Docker and containerd read layers with: a global `size` no longer stops a
-  layer Docker reads with a checksum error, and a global `path` no longer
-  renames every file. Nothing of a global header is kept.
+- A PAX global header changes no entry, as in Go's archive/tar, which Docker
+  and containerd read layers with: a global `size` or `path` is ignored, so
+  reslim reads a layer the way they do. Nothing of a global header is kept.
 - Checks fail closed: a file that is not a Dockerfile is an input error, a
   Dockerfile that matches none of the image cannot pass `--max-savings`, and
-  a flag given twice is an error instead of silently replacing the first.
+  a flag given twice is an error.
 - `--` ends the options, and the Action passes the image after it; the
   Action's reports go only to the workspace or the runner's temp directory.

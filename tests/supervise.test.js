@@ -176,13 +176,21 @@ test('supervise: a signal or --timeout while the system is still being probed en
     // A probe that never answers.
     const stalled = /** @type {any} */ (new Promise(() => {}));
     await withTmpdir(box.dir, async () => {
-      const stderr = sink();
-      const run = supervise([box.path('image.tar')], { stdout: sink(), stderr, wrapper: UNWRAPPED, links: stalled });
-      await new Promise((resolve) => setTimeout(resolve, 100));
-      const sent = Date.now();
-      process.emit('SIGTERM');
-      assert.equal(await run, 143, stderr.text);
-      assert.ok(Date.now() - sent < 1000, `${Date.now() - sent} ms`);
+      // SIGHUP (the terminal gone) and SIGQUIT (Ctrl-\) stop it as SIGTERM does, with 128 + their number; nothing is left.
+      const signals = [['SIGTERM', 143], ['SIGHUP', 129], ...(process.platform === 'win32' ? [] : [['SIGQUIT', 131]])];
+      for (const [signal, code] of signals) {
+        const stderr = sink();
+        const before = process.listenerCount(signal);
+        const run = supervise([box.path('image.tar')], { stdout: sink(), stderr, wrapper: UNWRAPPED, links: stalled });
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        assert.equal((await sandboxesIn(box.dir)).length, 1, `${signal}: the run has made its directory`);
+        const sent = Date.now();
+        process.emit(/** @type {any} */ (signal));
+        assert.equal(await run, code, `${signal}: ${stderr.text}`);
+        assert.ok(Date.now() - sent < 1000, `${signal}: ${Date.now() - sent} ms`);
+        assert.deepEqual(await sandboxesIn(box.dir), [], signal);
+        assert.equal(process.listenerCount(signal), before, `${signal}: supervise's listener is gone`);
+      }
       const timed = sink();
       const begun = Date.now();
       assert.equal(await supervise([box.path('image.tar'), '--timeout', '0.3'], { stdout: sink(), stderr: timed, links: { made: false }, wrapper: stalled }), 3);
@@ -236,10 +244,10 @@ test('supervise: a TMPDIR where no directory can be made is exit 2 (the environm
 
 test('sweep: only a directory of a run that has ended, as a run lays it out, with its owner file, is removed', async (t) => {
   if (!isNode) t.skip('Node only');
-  const { mkdir, readFile, readdir, symlink, writeFile } = await import('node:fs/promises');
+  const { mkdir, readFile, readdir, symlink, utimes, writeFile } = await import('node:fs/promises');
   const { spawnSync } = await import('node:child_process');
   const { join } = await import('node:path');
-  const { OWNER_FILE, REUSE_SLACK_MS, SWEEP_AFTER_MS, makeSandbox, processStart, sweep } = await import('../cli/supervise.mjs');
+  const { OWNER_FILE, REUSE_SLACK_MS, SWEEP_AFTER_MS, makeSandbox, processStart, startTicks, sweep } = await import('../cli/supervise.mjs');
   const box = await tempDir();
   const elsewhere = await tempDir();
   try {
@@ -252,9 +260,16 @@ test('sweep: only a directory of a run that has ended, as a run lays it out, wit
     }
     assert.equal(await processStart(spawnSync(process.execPath, ['-e', '']).pid), null);
     const mine = await makeSandbox(box.dir);
-    const owner = JSON.parse(await readFile(join(mine.base, OWNER_FILE), 'utf8'));
-    assert.equal(owner.pid, process.pid);
-    assert.equal(owner.until, null);
+    const written = JSON.parse(await readFile(join(mine.base, OWNER_FILE), 'utf8'));
+    assert.equal(written.pid, process.pid);
+    assert.equal(written.until, null);
+    // On Linux, when this process started in clock ticks since boot, and which boot: what no wall-clock step moves.
+    const bootId = process.platform === 'linux' ? await readFile('/proc/sys/kernel/random/boot_id', 'utf8').then((t) => t.trim(), () => null) : null;
+    assert.equal(written.ticks, await startTicks(process.pid));
+    assert.equal(written.boot, bootId);
+    if (process.platform === 'linux' && bootId !== null) assert.ok(Number.isSafeInteger(written.ticks), JSON.stringify(written));
+    // The directories laid out below have an owner file as one written before `ticks` and `boot` were: the wall clock decides.
+    const { ticks: _ticks, boot: _boot, ...owner } = written;
     // A PID that is no process's any more.
     const ended = spawnSync(process.execPath, ['-e', '']).pid;
     /** Lays out a directory as a run's, its owner file `says` (null: none), with `extra` entries in it. */
@@ -282,9 +297,34 @@ test('sweep: only a directory of a run that has ended, as a run lays it out, wit
       await lay('reslim-reuse2', { pid: process.ppid, started: parentStart - 600_000, until: null }),
       await lay('reslim-reuse3', { pid: process.ppid, started: parentStart - REUSE_SLACK_MS - 2000, until: now + 60_000 }),
     ];
+    // With `ticks` and `boot`: the same start in ticks of the same boot is the same process, whatever the wall clock says (an
+    // NTP step forward makes the run look as if it started an hour later); another start is another process. Of another boot,
+    // the wall clock decides.
+    const parentTicks = known ? await startTicks(process.ppid) : null;
+    const ticked = parentTicks !== null && bootId !== null && parentStart !== null;
+    if (process.platform === 'linux' && known && bootId !== null) assert.ok(ticked, 'this Linux has /proc: the ticks are compared');
+    const otherBoot = bootId === null ? null : `${bootId.slice(0, -1)}${bootId.endsWith('0') ? '1' : '0'}`;
+    const byTicks = ticked ? {
+      gone: [await lay('reslim-tick02', { pid: process.ppid, started: parentStart, until: null, ticks: parentTicks + 1, boot: bootId })],
+      kept: [
+        await lay('reslim-tick01', { pid: process.ppid, started: parentStart - 3_600_000, until: null, ticks: parentTicks, boot: bootId }),
+        await lay('reslim-tick03', { pid: process.ppid, started: parentStart, until: null, ticks: parentTicks + 1, boot: otherBoot }),
+      ],
+    } : { gone: [], kept: [] };
+    // A run killed between making its directory and writing its owner file leaves it empty: removed once it is old (mtime).
+    const empty = async (name, seconds, entries = []) => {
+      const at = box.path(name);
+      await mkdir(at);
+      for (const e of entries) await writeFile(join(at, e), '');
+      await utimes(at, seconds, seconds);
+      return at;
+    };
+    const oldSeconds = Math.floor(old / 1000);
     const gone = [
       ...(known ? byPid : []),
       ...reused,
+      ...byTicks.gone,
+      await empty('reslim-empty1', oldSeconds),
       await lay('reslim-dead02', { pid: ended, until: old }),
       // Another host's or container's (or one whose namespace is not known) whose time limit ended long ago: its PID says nothing.
       await lay('reslim-stale2', { pid: process.ppid, host: 'elsewhere', started: old }),
@@ -294,6 +334,13 @@ test('sweep: only a directory of a run that has ended, as a run lays it out, wit
     const kept = [
       mine.base,
       ...(known ? [] : byPid),
+      ...byTicks.kept,
+      // Empty, but changed less than SWEEP_AFTER_MS ago (a run between its mkdtemp and its owner file); old, but not empty.
+      await empty('reslim-empty2', Math.floor(now / 1000) - 60),
+      await empty('reslim-empty3', oldSeconds, ['x']),
+      await empty('reslim-empty4', oldSeconds, [OWNER_FILE]),
+      await lay('reslim-badow4', { ticks: -1 }),
+      await lay('reslim-badow5', { boot: 'not a boot id' }),
       await lay('reslim-alive1', { pid: process.ppid }),
       await lay('reslim-alive2', { pid: process.ppid, until: now - 1000 }),
       // A run of this host still going is kept however old: --timeout 0 (no `until`; the later sweep below), or one past its

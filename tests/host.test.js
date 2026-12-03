@@ -232,6 +232,78 @@ test('host: the manifest copy is accepted only as the rule writes it', async (t)
   const ra = rewriteOf(parseDockerfile(add), [{ op: 'lines', lineStart: 3, lineEnd: 5, text: 'ADD package.json ./\n# deps\nRUN npm ci\nADD . .' }]);
   assert.equal(fixRefusal(add, ra.text), null);
   assert.ok(fixRefusal(add, ra.text.replace('ADD package.json', 'ADD app.tar.gz')) !== null, 'ADD unpacks an archive');
+  // Only RUNs between the COPY and the install, as the rule requires: anything else would apply to the moved COPY.
+  const runs = 'FROM node:22\nWORKDIR /app\nCOPY . .\nRUN apt-get update\nRUN npm ci\n';
+  assert.equal(fixRefusal(runs, 'FROM node:22\nWORKDIR /app\nCOPY package.json ./\nRUN apt-get update\nRUN npm ci\nCOPY . .\n'), null);
+  for (const step of ['WORKDIR /srv', 'ENV APP=/srv', 'ARG UID=0', 'USER node', 'LABEL a=b', 'SHELL ["/bin/bash", "-c"]', 'ONBUILD RUN x']) {
+    const o = `FROM node:22\nWORKDIR /app\nCOPY . .\n${step}\nRUN npm ci\n`;
+    assert.ok(fixRefusal(o, `FROM node:22\nWORKDIR /app\nCOPY package.json ./\n${step}\nRUN npm ci\nCOPY . .\n`) !== null, step);
+    const after = `FROM node:22\nWORKDIR /app\nCOPY . .\nRUN apt-get update\n${step}\nRUN npm ci\n`;
+    assert.ok(fixRefusal(after, `FROM node:22\nWORKDIR /app\nCOPY package.json ./\nRUN apt-get update\n${step}\nRUN npm ci\nCOPY . .\n`) !== null, `${step} after a RUN`);
+  }
+  // Manifests in several directories of the context: one COPY per directory, each to that directory below the destination.
+  const web = 'FROM node:22\nCOPY --link . /app\nRUN cd /app/web && npm ci\n';
+  const moved = (copies) => `FROM node:22\n${copies.join('\n')}\nRUN cd /app/web && npm ci\nCOPY --link . /app\n`;
+  assert.equal(fixRefusal(web, moved(['COPY --link web/package.json web/package-lock.json /app/web/'])), null);
+  assert.equal(fixRefusal(web, moved(['COPY --link package.json /app/', 'COPY --link web/package.json web/package-lock.json /app/web/'])), null);
+  assert.equal(fixRefusal(web, moved(['COPY --link a/b/requirements.txt /app/a/b/', 'COPY --link c.txt /app/'])), null);
+  const wrong = {
+    'a file to another directory': ['COPY --link web/package.json /app/'],
+    'a file of the root to a directory': ['COPY --link package.json /app/web/'],
+    'two directories in one COPY': ['COPY --link package.json web/package.json /app/web/'],
+    'one directory twice': ['COPY --link web/package.json /app/web/', 'COPY --link web/package-lock.json /app/web/'],
+    'other flags on one': ['COPY --link package.json /app/', 'COPY web/package.json /app/web/'],
+    'a path out of the context': ['COPY --link web/../../x /app/web/../../'],
+    'a dot directory': ['COPY --link web/./package.json /app/web/./'],
+    'an absolute source': ['COPY --link /etc/web/x /app//etc/web/'],
+    'another destination': ['COPY --link web/package.json /srv/web/'],
+  };
+  for (const [name, copies] of Object.entries(wrong)) assert.ok(fixRefusal(web, moved(copies)) !== null, name);
+  const between = 'FROM node:22\nCOPY --link . /app\nUSER node\nRUN cd /app/web && npm ci\n';
+  assert.ok(fixRefusal(between, 'FROM node:22\nCOPY --link package.json /app/\nCOPY --link web/package.json /app/web/\nUSER node\nRUN cd /app/web && npm ci\nCOPY --link . /app\n') !== null, 'a USER between');
+});
+
+test('host: a COPY gets --chown/--chmod only from the recursive chown right after it, reduced with it', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { fixRefusal } = await host();
+  const ok = (o, n) => assert.equal(fixRefusal(o, n), null, n);
+  const no = (o, n, why) => assert.ok(fixRefusal(o, n) !== null, why);
+  // As the rule writes it: each COPY right before the chown (inert instructions may sit between), the chown reduced.
+  ok('FROM d\nCOPY . /app\nRUN chown -R 1000:1000 /app\n', 'FROM d\nCOPY --chown=1000:1000 . /app\nRUN chown 1000:1000 /app\n');
+  ok('FROM d\nCOPY a /app/a\nENV X=1\nADD b /app/b\nLABEL l=v\nRUN chmod -R 755 /app\n',
+    'FROM d\nCOPY --chmod=755 a /app/a\nENV X=1\nADD --chmod=755 b /app/b\nLABEL l=v\nRUN chmod 755 /app\n');
+  ok('FROM d\nCOPY a /app/a\nCOPY b /app/b\nRUN chown -R 1:1 /app\n', 'FROM d\nCOPY a /app/a\nCOPY --chown=1:1 b /app/b\nRUN chown 1:1 /app\n');
+  ok('FROM d\nCOPY a /app/a\nRUN chown -R 1:1 /app\nRUN apt-get install -y x\n',
+    'FROM d\nCOPY --chown=1:1 a /app/a\nRUN chown 1:1 /app \\\n && apt-get install -y x \\\n && apt-get clean\n');
+  // The owner of a chown elsewhere in the Dockerfile: a COPY the chown does not follow.
+  const far = 'FROM d\nCOPY ./bin/tool /usr/local/bin/tool\nRUN true\nRUN chown -R 1000:1000 /app\n';
+  no(far, far.replace('COPY ./bin', 'COPY --chown=1000:1000 ./bin').replace('chown -R', 'chown'), 'a RUN between');
+  no(far, far.replace('COPY ./bin', 'COPY --chown=1000:1000 ./bin'), 'the chown not reduced');
+  const secret = 'FROM d\nCOPY ./secret.key /etc/app/secret.key\nRUN chmod -R 755 /app\n';
+  no(secret, secret.replace('COPY ./secret', 'COPY --chmod=755 ./secret'), 'the chmod not reduced');
+  for (const step of ['WORKDIR /app', 'USER app', 'RUN id', 'VOLUME /app']) {
+    const o = `FROM d\nCOPY . /app\n${step}\nRUN chown -R 1:1 /app\n`;
+    no(o, `FROM d\nCOPY --chown=1:1 . /app\n${step}\nRUN chown 1:1 /app\n`, step);
+  }
+  const later = 'FROM d\nRUN chown -R 1:1 /app\nCOPY . /app\n';
+  no(later, 'FROM d\nRUN chown 1:1 /app\nCOPY --chown=1:1 . /app\n', 'a COPY after the chown');
+  const other = 'FROM d AS a\nCOPY a /app/a\nFROM d\nRUN chown -R 1:1 /app\n';
+  no(other, 'FROM d AS a\nCOPY --chown=1:1 a /app/a\nFROM d\nRUN chown 1:1 /app\n', 'the chown in a stage not built from the COPY\'s');
+  // Nor in a stage built from the COPY's: other stages may build on or copy from that one.
+  const child = 'FROM d AS a\nCOPY a /app/a\nFROM a\nRUN chown -R 1:1 /app\n';
+  no(child, 'FROM d AS a\nCOPY --chown=1:1 a /app/a\nFROM a\nRUN chown 1:1 /app\n', 'the chown in the next stage');
+  // That chown's owner or mode only, and one flag.
+  const one = 'FROM d\nCOPY . /app\nRUN chown -R 1:1 /app\n';
+  no(one, 'FROM d\nCOPY --chown=0:0 . /app\nRUN chown 1:1 /app\n', 'another owner');
+  no(one, 'FROM d\nCOPY --chmod=1:1 . /app\nRUN chown 1:1 /app\n', 'a chmod for a chown');
+  no(one, 'FROM d\nCOPY --chown=1:1 --chmod=755 . /app\nRUN chown 1:1 /app\n', 'two flags');
+  // Both together: no flag without the reduction, no reduction without the flag, and the flag on every COPY from the first flagged one on.
+  no(one, 'FROM d\nCOPY . /app\nRUN chown 1:1 /app\n', 'reduced with no flag');
+  const two = 'FROM d\nCOPY a /app/a\nCOPY b /app/b\nRUN chown -R 1:1 /app\n';
+  no(two, 'FROM d\nCOPY --chown=1:1 a /app/a\nCOPY b /app/b\nRUN chown 1:1 /app\n', 'a COPY skipped');
+  // Only a recursive chown is reduced.
+  const flat = 'FROM d\nCOPY . /app\nRUN chown -f 1:1 /app\n';
+  no(flat, 'FROM d\nCOPY --chown=1:1 . /app\nRUN chown 1:1 /app\n', 'no -R');
 });
 
 test('host: every edit kind the rules emit is accepted, each inserted flag and each cleanup', async (t) => {
@@ -578,8 +650,9 @@ test('host: a cleanup removes no root, and globs only the directories the rules 
     'find /usr/local/lib/python3.13 -name __pycache__ -type d -prune -exec rm -rf {} +',
     "find '/usr/local/lib/python3.12' -name __pycache__ -type d -prune -exec rm -rf {} +",
     'find /usr/local -name __pycache__ -type d -prune -exec rm -rf {} +',
-    // The packages the RUN's own apt-get install names, as engine/shell-words.js reduces them (no :arch).
-    'apt-get purge -y --auto-remove make libc6-dev', 'apt-get purge -y --auto-remove libc6-dev',
+    // The packages the RUN's own apt-get install names, compared without an :arch on either side
+    // (engine/shell-words.js reduces what an install names to the package).
+    'apt-get purge -y --auto-remove make libc6-dev', 'apt-get purge -y --auto-remove libc6-dev', 'apt-get purge -y --auto-remove libc6-dev:amd64',
     // remove-docs: what one RUN added below a documentation directory.
     'rm -rf /usr/share/locale/* /usr/share/doc/x /usr/share/man/man1/x.1.gz /usr/share/man/man8', "rm -rf '/usr/share/doc/a b'",
     `rm -rf ${Array.from({ length: DOC_OPERANDS }, (_, k) => `/usr/share/doc/p${k}`).join(' ')}`, 'rm -rf /usr/share/doc/x /usr/share/doc/x-y/z',
@@ -608,7 +681,8 @@ test('host: a cleanup removes no root, and globs only the directories the rules 
     'find /etc/python -name __pycache__ -type d -prune -exec rm -rf {} +',
     // purge only what this RUN installs.
     'apt-get purge -y --auto-remove bash', 'apt-get purge -y --auto-remove libc6', 'apt-get purge -y --auto-remove make make',
-    'apt-get purge -y --auto-remove libc6-dev:amd64', 'apt-get purge -y --auto-remove make bash',
+    'apt-get purge -y --auto-remove make bash', 'apt-get purge -y --auto-remove libc6-dev libc6-dev:amd64',
+    'apt-get purge -y --auto-remove libc6-dev:amd64:x', 'apt-get purge -y --auto-remove bash:amd64',
     // purge only the compiler toolchain (engine/junk.js TOOLCHAIN_DPKG): curl is installed by the RUN but no build tool.
     'apt-get purge -y --auto-remove curl', 'apt-get purge -y --auto-remove make curl',
     'rm -rf /', 'rm -rf /*', 'rm -rf /x/*', 'rm -rf /usr/*', 'rm -rf /usr/share/*', 'rm -rf /var/lib/apt/*', 'rm -rf /tmp/*',
@@ -634,7 +708,7 @@ function listAfter(source, prefix) {
 test('host: the cleanup operands are those of engine/rules.js and engine/junk.js', async (t) => {
   if (!isNode) t.skip('Node only');
   const { NEVER_JUNK, TMP_CACHES, VCS_DIRS, IGNORE_LINES, ARCHIVE_SUFFIXES, UNPACKERS, PACKAGE_LOGS, TOOLCHAIN_PACKAGES, VCS_OPERANDS,
-    STRIP_OPERANDS } = await host();
+    STRIP_OPERANDS, GIT_GLOBAL_VALUED, GIT_NO_SUBCOMMAND, INERT } = await host();
   const rules = await readText('engine/rules.js');
   const junk = await readText('engine/junk.js');
   assert.deepEqual([...NEVER_JUNK], listAfter(junk, 'const NEVER = pathMatcher('));
@@ -665,7 +739,13 @@ test('host: the cleanup operands are those of engine/rules.js and engine/junk.js
   assert.deepEqual(listAfter(junk, 'const TOOLCHAIN_PATHS = pathMatcher('), ['usr/local/go/**', 'usr/local/rustup/**', 'usr/local/cargo/**',
     'usr/lib/gcc/**', 'usr/libexec/gcc/**', 'usr/lib/go-*/**'], 'engine/junk.js TOOLCHAIN_PATHS: check TOOLCHAIN_PATH_OWNERS');
   // dockerignore-git removes metadata only in a RUN that clones, at most VCS_OPERANDS directories.
-  assert.ok(rules.includes("target.keyword === 'RUN' && env.commands(target).some((an) => an.programName === 'git' && an.args.some((w) => w.text === 'clone'))"));
+  // ... with clone as git's subcommand, after its global options (engine/rules.js gitSubcommand).
+  assert.ok(rules.includes("target.keyword === 'RUN' && env.commands(target).some((an) => an.programName === 'git' && gitSubcommand(an) === 'clone')"));
+  assert.deepEqual([...GIT_GLOBAL_VALUED], listAfter(rules, 'const GIT_GLOBAL_VALUED = '), 'engine/rules.js GIT_GLOBAL_VALUED');
+  assert.deepEqual([...GIT_NO_SUBCOMMAND], listAfter(rules, 'const GIT_NO_SUBCOMMAND = '), 'engine/rules.js GIT_NO_SUBCOMMAND');
+  assert.ok(rules.includes('k += GIT_GLOBAL_VALUED.includes(an.args[k].text) ? 2 : 1;'));
+  // copy-chown flags only the COPYs with nothing but other re-owned COPYs and inert instructions before the chown.
+  assert.deepEqual([...INERT], listAfter(rules, 'const INERT = new Set('), 'engine/rules.js INERT');
   assert.ok(rules.includes(`dirs.length > 0 && dirs.length <= ${VCS_OPERANDS} ?`), 'engine/rules.js dockerignoreGit');
   // strip-binaries writes `strip` only in a RUN with no go build, for at most STRIP_OPERANDS files.
   assert.ok(rules.includes(`goBuild.length === 0 && paths.length <= ${STRIP_OPERANDS} &&`), 'engine/rules.js stripBinaries');
@@ -687,6 +767,15 @@ test('host: a cleanup that needs a command of its RUN is refused in a RUN withou
   assert.ok(fix('make build', 'rm -rf /app/.git') !== null, 'no clone');
   assert.ok(fix('git init /app && make build', 'rm -rf /app/.git') !== null, 'git, but no clone');
   assert.ok(fix('echo git clone', 'rm -rf /app/.git') !== null, 'clone only as a word of another program');
+  // clone is git's subcommand: the first word after git's global options, not any word of the command.
+  for (const run of ['git log clone', 'git -C clone status', 'git -c clone=1 log clone', 'git --git-dir clone log', 'git --version clone x',
+    'git --help clone', 'git --exec-path clone x']) {
+    assert.ok(fix(run, 'rm -rf /app/.git') !== null, run);
+  }
+  for (const run of ['git -C /src clone https://example.com/r.git app', 'git --no-pager -c a.b=c --git-dir=/x --work-tree /y clone u',
+    '/usr/bin/git --namespace n -P clone u', 'git --exec-path=/x clone u']) {
+    assert.equal(fix(run, 'rm -rf /app/.git'), null, run);
+  }
   assert.ok(fix('make build', 'rm -rf /root/.npm /app/.git') !== null, 'hidden among caches');
   assert.equal(fix('git clone --depth 1 https://example.com/r.git /app && make -C /app', 'rm -rf /app/.git'), null);
   assert.equal(fix('cd /src && git -c advice.detachedHead=false clone https://example.com/r.git && make', 'rm -rf /src/r/.git /opt/x/.svn'), null);
@@ -710,6 +799,12 @@ test('host: a cleanup that needs a command of its RUN is refused in a RUN withou
   assert.equal(fix('apt-get install -y build-essential gcc-12 libssl-dev nginx', 'apt-get purge -y --auto-remove build-essential gcc-12 libssl-dev'), null);
   assert.equal(fix('apt-get install -y gccgo-12 gnat-12', 'apt-get purge -y --auto-remove gccgo-12 gnat-12'), null);
   assert.ok(fix('apt-get install -y build-essential nginx', 'apt-get purge -y --auto-remove build-essential nginx') !== null);
+  // An arch-qualified package is purged by its name, with or without the qualifier.
+  assert.equal(fix('apt-get install -y gcc-12:amd64', 'apt-get purge -y --auto-remove gcc-12:amd64'), null);
+  assert.equal(fix('apt-get install -y gcc-12:amd64', 'apt-get purge -y --auto-remove gcc-12'), null);
+  assert.equal(fix('apt-get install -y gcc-12', 'apt-get purge -y --auto-remove gcc-12:arm64'), null);
+  assert.ok(fix('apt-get install -y gcc-12:amd64', 'apt-get purge -y --auto-remove gcc-12 gcc-12:amd64') !== null, 'twice');
+  assert.ok(fix('apt-get install -y nginx:amd64', 'apt-get purge -y --auto-remove nginx:amd64') !== null, 'nginx is no build tool');
 });
 
 test('host: a .dockerignore gains only the patterns a fix adds', async (t) => {

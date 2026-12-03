@@ -1,9 +1,7 @@
 {
-  "summary": "C program built and run in the image that carries gcc, make and the apt lists",
-  "safe": [
-    "clean-apt-same-run"
-  ],
+  "summary": "C program built and run in the image that carries gcc, make and the apt lists; the later RUN runs make, whose steps (a Makefile may run apt-get) the Dockerfile does not show, behind a COPY no merge crosses: the lists cleanup is a review item",
   "any": [
+    "clean-apt-same-run",
     "multi-stage-split",
     "remove-compilers",
     "no-install-recommends"

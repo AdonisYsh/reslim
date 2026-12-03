@@ -82,19 +82,19 @@
 //   - it ends within `--timeout` seconds (default 900; 0 = no limit),
 //   - its exit code is 0, 1, 2 or 3, and 1 only ever means "a check failed",
 //   - the temporary directory with the spooled archive is removed.
-// The time limit, SIGINT and SIGTERM hold from the start: while the inputs are
+// The time limit, SIGINT, SIGTERM, SIGHUP and SIGQUIT hold from the start: while the inputs are
 // copied and the system is probed too. A supervisor killed outright (SIGKILL)
 // cannot remove its directory; the next run does (`sweep`).
 
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { lstatSync, rmSync } from 'node:fs';
-import { access, constants as fsConstants, lstat, mkdir, mkdtemp, open, opendir, readFile, readdir, readlink, realpath, rm, stat, statfs, writeFile } from 'node:fs/promises';
+import { access, constants as fsConstants, lstat, mkdir, mkdtemp, open, opendir, readFile, readdir, readlink, realpath, rm, rmdir, stat, statfs, writeFile } from 'node:fs/promises';
 import { hostname, constants as osConstants, tmpdir, totalmem } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { GUNZIP_FLOOR, GUNZIP_RATIO, SPOOL_FREE_MARGIN, stopEngines } from './acquire.mjs';
 import { WRITE_LIMITS, localHost, serve } from './host.mjs';
-import { failure, startup } from './main.mjs';
+import { SIGNAL_EXIT, failure, startup, stoppingSignals } from './main.mjs';
 import { DEFAULT_TIMEOUT_SECONDS, parseTimeout } from './options.mjs';
 import { SandboxError, grants, makePlan, stage } from './plan.mjs';
 import { guardLines, safeLog } from './safe-text.mjs';
@@ -134,7 +134,10 @@ const sameDirectory = (info, id) => info.isDirectory() && info.dev === id.dev &&
 // looked at: who owns TMPDIR (another user's, it is theirs to rename in), and the directories above it (one writable by
 // another user without the sticky bit would let that user move TMPDIR itself).
 
-/** The file in a directory from `makeSandbox` that says whose it is: `sweep` removes only a directory that has one. */
+/**
+ * The file in a directory from `makeSandbox` that says whose it is: `sweep` removes only a directory that has one, or one with
+ * nothing in it at all (a run killed before it wrote this) that has not changed for SWEEP_AFTER_MS.
+ */
 export const OWNER_FILE = 'owner.json';
 
 /** @type {Promise<string|null>|undefined} this process's PID namespace (Linux; null elsewhere): a PID names its processes only in there */
@@ -144,12 +147,22 @@ const ownNamespace = () => {
   return pidNamespace;
 };
 
+/** @type {Promise<string|null>|undefined} this boot's id (Linux; null elsewhere): the kernel's, new at every boot */
+let bootIdentity;
+const ownBoot = () => {
+  bootIdentity ??= readFile('/proc/sys/kernel/random/boot_id', 'utf8').then((t) => (BOOT_ID.test(t.trim()) ? t.trim() : null), () => null);
+  return bootIdentity;
+};
+const BOOT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
 /**
  * A new temporary directory for one run, spelled as it really is: `work` in it is the work
  * directory, and `stage` puts the rest there. Its second name is 128 random bits, so that
  * nobody can lay out the same path, links included, anywhere else. OWNER_FILE in it names this
  * process (its PID, and the host and PID namespace that PID means something in), when it was
- * made, and `until`, for `sweep` to tell a directory whose run is over.
+ * made, and `until`, for `sweep` to tell a directory whose run is over; on Linux also when this
+ * process started, in clock ticks since boot (`ticks`, `startTicks`), and the boot that counts
+ * from (`boot`), which no change of the wall clock moves.
  * @param {string} [parent]
  * @param {{ until?: number|null }} [owner]  `until` the time (ms) by which the run ends by its time limit; null for none
  * @returns {Promise<{ base: string, box: string, workdir: string }>}   `base` is what to remove (`removeSandbox`)
@@ -163,7 +176,8 @@ export async function makeSandbox(parent = tmpdir(), { until = null } = {}) {
     if (!info.isDirectory()) throw new Error(`${base}: not the directory just made`);
     // This process's before it says so: a sweep in this process never takes it for an abandoned one.
     live.set(base, { dev: info.dev, ino: info.ino });
-    const owner = { pid: process.pid, host: hostname(), pidns: await ownNamespace(), started: Date.now(), until };
+    const [pidns, ticks, boot] = await Promise.all([ownNamespace(), startTicks(process.pid, true), ownBoot()]);
+    const owner = { pid: process.pid, host: hostname(), pidns, started: Date.now(), until, ticks, boot };
     await writeFile(join(base, OWNER_FILE), JSON.stringify(owner), { flag: 'wx', mode: 0o600 });
     const box = join(base, randomBytes(16).toString('hex'));
     await mkdir(join(box, 'work'), { recursive: true });
@@ -232,8 +246,9 @@ const SANDBOX_ENTRY = (name) => name === OWNER_FILE || name === 'outside' || /^[
 const NO_FOLLOW = (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
 
 /**
- * @typedef {{ pid: number, host: string, pidns: string|null, started: number, until: number|null }} Owner
- * What OWNER_FILE says
+ * @typedef {{ pid: number, host: string, pidns: string|null, started: number, until: number|null, ticks?: number|null,
+ *   boot?: string|null }} Owner
+ * What OWNER_FILE says; `ticks` and `boot` only in one written since they were added (and null where /proc could not say)
  */
 /**
  * What OWNER_FILE at `path` says; null unless it is a small regular file (not a link) of this user's (`uid`) that says it as
@@ -259,7 +274,9 @@ async function readOwner(path, uid) {
     const time = (t) => typeof t === 'number' && Number.isFinite(t);
     const valid = owner !== null && typeof owner === 'object' && Number.isSafeInteger(owner.pid) && owner.pid > 0
       && typeof owner.host === 'string' && (owner.pidns === null || typeof owner.pidns === 'string')
-      && time(owner.started) && (owner.until === null || time(owner.until));
+      && time(owner.started) && (owner.until === null || time(owner.until))
+      && (owner.ticks == null || (Number.isSafeInteger(owner.ticks) && owner.ticks >= 0))
+      && (owner.boot == null || (typeof owner.boot === 'string' && BOOT_ID.test(owner.boot)));
     return valid ? owner : null;
   } catch {
     return null;
@@ -285,14 +302,33 @@ export const REUSE_SLACK_MS = 60_000;
 export async function processStart(pid) {
   if (process.platform !== 'linux') return null;
   try {
-    const [stat, system] = await Promise.all([readFile(`/proc/${pid}/stat`, 'utf8'), readFile('/proc/stat', 'utf8')]);
+    const [ticks, system] = await Promise.all([startTicks(pid), readFile('/proc/stat', 'utf8')]);
+    const boot = Number(/^btime (\d+)$/m.exec(system)?.[1]);
+    return ticks !== null && Number.isSafeInteger(boot) && boot > 0 ? boot * 1000 + ticks * 10 : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * When the process `pid` started, as /proc/<pid>/stat says it (starttime, field 22: clock ticks since boot, which no change of
+ * the wall clock moves); null where that cannot be read (not Linux, no /proc, no such process). `self`: read
+ * /proc/self/stat, and only if it names `pid` (a /proc of another PID namespace would not).
+ * @param {number} pid
+ * @param {boolean} [self]
+ * @returns {Promise<number|null>}
+ */
+export async function startTicks(pid, self = false) {
+  if (process.platform !== 'linux') return null;
+  try {
+    const stat = await readFile(self ? '/proc/self/stat' : `/proc/${pid}/stat`, 'utf8');
+    if (self && Number(stat.slice(0, stat.indexOf(' '))) !== pid) return null;
     // The command's name, in parentheses, may hold spaces and parentheses itself: the fields are counted from the last ')'.
     const close = stat.lastIndexOf(')');
     if (close < 0) return null;
     // After it: field 3 (state) on; starttime is field 22.
     const ticks = Number(stat.slice(close + 2).split(' ')[19]);
-    const boot = Number(/^btime (\d+)$/m.exec(system)?.[1]);
-    return Number.isSafeInteger(ticks) && ticks >= 0 && Number.isSafeInteger(boot) && boot > 0 ? boot * 1000 + ticks * 10 : null;
+    return Number.isSafeInteger(ticks) && ticks >= 0 ? ticks : null;
   } catch {
     return null;
   }
@@ -300,7 +336,9 @@ export async function processStart(pid) {
 
 /**
  * Whether the run that made `base` (its OWNER_FILE `owner`) is over and left it. A run of this host and PID namespace: its
- * process has ended, or its PID is now another process's, one that started after the run did (Linux: `processStart`); a run
+ * process has ended, or its PID is now another process's: one whose start in clock ticks since boot is not the one the owner
+ * file gives for the same boot (Linux: `startTicks`), or, without those (an owner file written before they were added, or no
+ * /proc to read them in, or another boot), one that started after the run did by the wall clock (`processStart`); a run
  * still going is kept however old (`--timeout 0` has no end). Any other (another machine's or container's sharing the
  * directory, or, on Linux, one whose PID namespace is not known, where its PID may name another process): its time limit
  * (its making, without one) ended more than SWEEP_AFTER_MS ago.
@@ -321,8 +359,14 @@ async function abandoned(owner, base, now) {
     // EPERM: alive, another user's.
     if (e?.code === 'ESRCH') return true;
   }
-  // Alive: the run itself, unless that process started after the run wrote its owner file (its PID used again). Where its
-  // start cannot be read, it is taken for the run.
+  // Alive: the run itself, unless that process is not the one that wrote the owner file (its PID used again). In ticks since
+  // this boot, the same start is the same process, whatever the wall clock did meanwhile (an NTP step).
+  if (owner.ticks != null && owner.boot != null && owner.boot === await ownBoot()) {
+    const ticks = await startTicks(owner.pid);
+    if (ticks !== null) return ticks !== owner.ticks;
+  }
+  // By the wall clock: a start after the run wrote its owner file (REUSE_SLACK_MS). Where its start cannot be read, it is
+  // taken for the run.
   const start = await processStart(owner.pid);
   return start !== null && start > owner.started + REUSE_SLACK_MS;
 }
@@ -331,9 +375,9 @@ async function abandoned(owner, base, now) {
  * Removes from `parent` the directories a run killed outright (SIGKILL, an internal error) left: those named as `makeSandbox`
  * names them, directories (not links) of this user's with nothing in them but what a run puts there, whose OWNER_FILE, a file
  * of this user's, names a process of this host and PID namespace that has ended or, for another host's or PID namespace's
- * run, a time limit (its making, without one) that ended more than SWEEP_AFTER_MS ago (`abandoned`). Nothing else is
- * touched, and no link followed: a directory is removed only while it is still the one (device and inode) that all of this
- * was checked in.
+ * run, a time limit (its making, without one) that ended more than SWEEP_AFTER_MS ago (`abandoned`); and those with nothing
+ * in them at all, not even an OWNER_FILE, unchanged for SWEEP_AFTER_MS (`emptyAndOld`). Nothing else is touched, and no
+ * link followed: a directory is removed only while it is still the one (device and inode) that all of this was checked in.
  * @param {string} [parent]
  * @param {number} [now]
  * @returns {Promise<string[]>} what was removed
@@ -355,7 +399,11 @@ export async function sweep(parent = tmpdir(), now = Date.now()) {
       const info = await lstat(at, { bigint: true });
       if (!info.isDirectory() || (uid !== undefined && info.uid !== BigInt(uid))) continue;
       const owner = await readOwner(join(at, OWNER_FILE), uid);
-      if (owner === null || !await abandoned(owner, await realpath(at), now)) continue;
+      if (owner === null) {
+        if (await emptyAndOld(at, info, now)) removed.push(at);
+        continue;
+      }
+      if (!await abandoned(owner, await realpath(at), now)) continue;
       if (!(await readdir(at)).every(SANDBOX_ENTRY)) continue;
       // Still the directory its owner file and its entries were read in (what is left: `sameDirectory`).
       if (!sameDirectory(await lstat(at, { bigint: true }), info)) continue;
@@ -367,6 +415,20 @@ export async function sweep(parent = tmpdir(), now = Date.now()) {
     }
   }
   return removed;
+}
+
+/**
+ * Removes `at` (lstat `info`, a directory of this user's named as `makeSandbox` names one) if a run was killed between
+ * making it and writing its OWNER_FILE: nothing in it at all, not this process's, and not changed for SWEEP_AFTER_MS
+ * (mtime). rmdir removes only an empty directory, whatever was put in it since it was looked at.
+ * @returns {Promise<boolean>} whether it was removed
+ */
+async function emptyAndOld(at, info, now) {
+  if (Number(info.mtimeMs) + SWEEP_AFTER_MS >= now || live.has(await realpath(at))) return false;
+  if ((await readdir(at)).length > 0) return false;
+  if (!sameDirectory(await lstat(at, { bigint: true }), info)) return false;
+  await rmdir(at);
+  return true;
 }
 
 /**
@@ -1519,14 +1581,15 @@ export async function supervise(argv, { stdout = process.stdout, stderr = proces
     halt.abort();
     analysis?.stop(signal);
   };
+  // The analysis is sent SIGINT or SIGTERM as this process was; for SIGHUP and SIGQUIT, SIGTERM (SIGQUIT's default
+  // would dump its core, and either is about this process's terminal, not the analysis's work).
   const forward = (signal) => {
     signalled = signal;
-    end(signal);
+    end(signal === 'SIGINT' ? 'SIGINT' : 'SIGTERM');
   };
-  const onInt = () => forward('SIGINT');
-  const onTerm = () => forward('SIGTERM');
-  process.on('SIGINT', onInt);
-  process.on('SIGTERM', onTerm);
+  /** @type {[NodeJS.Signals, () => void][]} */
+  const onSignal = stoppingSignals().map((signal) => [signal, () => forward(signal)]);
+  for (const [signal, listener] of onSignal) process.on(signal, listener);
   // On SIGUSR1 Node opens its inspector, through which anybody who can reach it runs code in this process; with a listener
   // it does not. Where the analysis process can signal this one (no PID namespace), the lockdown is all that stops it.
   const onUsr1 = () => {};
@@ -1541,7 +1604,7 @@ export async function supervise(argv, { stdout = process.stdout, stderr = proces
   }
   /** The exit code of a run stopped by --timeout or a signal. */
   const stopped = () => {
-    if (!timedOut) return signalled === 'SIGINT' ? 130 : 143;
+    if (!timedOut) return SIGNAL_EXIT[signalled ?? 'SIGTERM'] ?? 143;
     stderr.write(`\nreslim: stopped after ${seconds} s without a result (--timeout); raise --timeout for a large image, or 0 for no limit. `
       + 'Nothing was checked. (A hostile image or Dockerfile built to stall the analysis would also end here.)\n');
     return 3;
@@ -1656,8 +1719,7 @@ export async function supervise(argv, { stdout = process.stdout, stderr = proces
     // Removed before the signal handlers go: a second Ctrl-C while it is removed does not leave it half there.
     if (sandbox !== null) await removeSandbox(sandbox.base);
     await swept;
-    process.removeListener('SIGINT', onInt);
-    process.removeListener('SIGTERM', onTerm);
+    for (const [signal, listener] of onSignal) process.removeListener(signal, listener);
     process.removeListener('SIGUSR1', onUsr1);
   }
 }

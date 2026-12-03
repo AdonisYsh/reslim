@@ -2,7 +2,7 @@
 
 import { test, assert } from './runner.js';
 import { parseDockerfile } from '../engine/dockerfile.js';
-import { applyAll, applyEdits, editableRun, rewriteOf } from '../engine/dockerfile-edit.js';
+import { RUN_WORDS_MAX, applyAll, applyEdits, editableRun, endsEarly, rewriteOf } from '../engine/dockerfile-edit.js';
 
 const D = (text) => parseDockerfile(text);
 const ins = (model, keyword, n = 0) => model.instructions.filter((i) => i.keyword === keyword)[n].index;
@@ -36,9 +36,12 @@ test('dockerfile-edit: RUNs that cannot be edited mechanically are refused', () 
     assert.equal(editableRun(m, run), false, text);
     assert.ok(rewriteOf(m, [{ op: 'append', ins: run.index, command: 'true' }]).error, text);
   }
-  // A lone trailing `;` is dropped (`cmd;` runs as `cmd`); `&`, `\;` and `;;` mean something and are refused.
+  // A lone trailing `;` is dropped (`cmd;` runs as `cmd`); `&`, `|`, `\\;` (a backslash, then `;`) and `;;` mean something and are refused.
   assert.equal(rewriteOf(D('FROM a\nRUN echo hi;\n'), [{ op: 'append', ins: 1, command: 'true' }]).rewrites[0].replacement, 'RUN echo hi \\\n && true');
-  for (const text of ['FROM a\nRUN sleep 1 &\n', 'FROM a\nRUN find / -name x -exec rm {} \\;\n', 'FROM a\nRUN echo hi;;\n']) {
+  // `\;` is find's argument, not an operator: a command is appended after it as after any other (audit 8).
+  assert.equal(rewriteOf(D('FROM a\nRUN find / -name x -exec rm {} \\;\n'), [{ op: 'append', ins: 1, command: 'true' }]).rewrites[0].replacement,
+    'RUN find / -name x -exec rm {} \\; \\\n && true');
+  for (const text of ['FROM a\nRUN sleep 1 &\n', 'FROM a\nRUN echo a\\\\;\n', 'FROM a\nRUN echo hi;;\n', 'FROM a\nRUN echo a |\n']) {
     assert.match(rewriteOf(D(text), [{ op: 'append', ins: 1, command: 'true' }]).error ?? '', /operator|cannot be edited/, text);
   }
 });
@@ -150,9 +153,44 @@ test('dockerfile-edit: a merge keeps each step failing the build, and a RUN that
   assert.deepEqual(again.instructions[1].commands.map((c) => c.program), ['make', 'chown', 'chmod']);
 });
 
-test('dockerfile-edit: a RUN with 200000 continuation lines is rewritten without overflowing the stack', () => {
+test('dockerfile-edit: a RUN with 200000 continuation lines is verified without overflowing the stack, and refused for its words', () => {
   const lines = new Array(200000).fill('    echo x \\').join('\n');
   const m = D(`FROM node\nRUN echo start \\\n${lines}\n    echo end\n`);
   const out = applyAll(m, [{ id: 'R1', ops: [{ op: 'append', ins: 1, command: 'true' }] }]);
-  assert.deepEqual(out.applied, ['R1']);
+  assert.deepEqual(out.applied, []);
+  assert.match(out.skipped[0].reason, new RegExp(`more than ${RUN_WORDS_MAX} words`));
+});
+
+test('dockerfile-edit: no edit writes a RUN of more words than the host lets --fix write (RUN_WORDS_MAX, cli/host.mjs)', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const host = await readFile(new URL('../cli/host.mjs', import.meta.url), 'utf8');
+  assert.equal(Number(/const RUN_WORDS_MAX = ([\d_]+);/.exec(host)?.[1].replace(/_/g, '')), RUN_WORDS_MAX, 'the engine and the host use one bound');
+  // Words as the host counts them: the instruction's args (continuations joined) split on white space.
+  const run = (n) => `RUN echo start \\\n${new Array(n).fill('    echo x \\').join('\n')}\n    echo end`;
+  const under = (RUN_WORDS_MAX - 2 - 2 - 2) / 2; // echo start, n × echo x, echo end, then && true
+  const fits = D(`FROM node\n${run(under)}\n`);
+  assert.equal(rewriteOf(fits, [{ op: 'append', ins: 1, command: 'true' }]).error, undefined);
+  const over = D(`FROM node\n${run(under + 1)}\n`);
+  assert.match(rewriteOf(over, [{ op: 'append', ins: 1, command: 'true' }]).error, /more than 20000 words/);
+  // A merge of two RUNs that are each under the bound but not together.
+  const half = `RUN ${new Array(RUN_WORDS_MAX / 2).fill('a').join(' ')}`;
+  const merged = D(`FROM node\n${half}\n${half}\n`);
+  assert.match(rewriteOf(merged, [{ op: 'merge', from: 1, to: 2 }]).error, /more than 20000 words/);
+});
+
+test('dockerfile-edit: nothing is appended to, or merged after, a RUN that may end early (exit 0, exec, trap, …)', () => {
+  const run = (body) => D(`FROM a\nRUN ${body}\n`).instructions[1];
+  for (const body of ['apt-get update && exit 0', 'make && exit', 'a && exit $rc', 'exec nginx', 'trap "rm -f /x" EXIT && a', 'eval "$CMD"',
+    '. /etc/profile && a', 'source x.sh', 'a && kill $$', 'a && return 0']) {
+    assert.ok(endsEarly(run(body)) !== null, body);
+    assert.match(rewriteOf(D(`FROM a\nRUN ${body}\n`), [{ op: 'append', ins: 1, command: 'rm -rf /x' }]).error ?? '', /may end it before/, body);
+    assert.match(rewriteOf(D(`FROM a\nRUN ${body}\nRUN b\n`), [{ op: 'merge', from: 1, to: 2 }]).error ?? '', /may end it before/, body);
+  }
+  // Inside a compound command too (such a RUN is not edited at all, but the test holds).
+  assert.equal(endsEarly(run('if a; then exit 0; fi')), 'exit');
+  // `exit 1` fails the build with or without what follows; `sh -c 'exit 0'` ends only that shell.
+  for (const body of ['a || exit 1', 'test -f /x || exit 2', 'sh -c "exit 0" && a', 'kill 1 || true', 'echo exit']) {
+    assert.equal(endsEarly(run(body)), null, body);
+    assert.ok(rewriteOf(D(`FROM a\nRUN ${body}\n`), [{ op: 'append', ins: 1, command: 'rm -rf /x' }]).rewrites, body);
+  }
 });

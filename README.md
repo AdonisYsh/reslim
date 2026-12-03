@@ -80,11 +80,11 @@ in its evidence.
 | Rule | Level | What it reports |
 | --- | --- | --- |
 | `merge-create-delete` | safe, else review | Files a step creates and a later step deletes or rewrites: merge the steps into one `RUN`. |
-| `clean-apt-same-run` | safe, else review | apt lists and caches (and apt's own logs) left by a `RUN`: clean them in the same `RUN`. A later `RUN` that runs apt (`apt-cache` too) is merged in before the cleanup, else review. |
+| `clean-apt-same-run` | safe, else review | apt lists and caches (and apt's own logs) left by a `RUN`: clean them in the same `RUN`. A later `RUN` that runs apt, or a program whose steps the Dockerfile does not show, is merged in before the cleanup; an `ONBUILD` trigger or a `CMD`/`ENTRYPOINT`/`HEALTHCHECK` that runs apt makes it review. |
 | `clean-apk-cache` | safe, else review | The apk index and cache left by a `RUN`. |
 | `clean-rpm-cache` | safe, else review | dnf, yum and zypper metadata and caches left by a `RUN`. |
 | `pip-no-cache-dir` | safe, else review | pip's download cache kept in the layer: add `--no-cache-dir`. |
-| `cache-mount` | safe, else review | Build caches of uv, poetry, npm, yarn, pnpm, Go, Cargo, Maven, Gradle, Composer and ccache stored in a layer: a cache mount, or removal in the same `RUN`. Review when the image's own CMD or ENTRYPOINT runs the tool, when a later step resolves packages from the cache or names it, or when the cache holds build output (`~/.m2/repository`, `~/.gradle/caches`). |
+| `cache-mount` | safe, else review | Build caches of uv, poetry, npm, yarn, pnpm, Go, Cargo, Maven, Gradle, Composer and ccache stored in a layer: a cache mount, or removal in the same `RUN`. Review when the image's start command runs the tool or names the cache directory, when a later step resolves packages from the cache, names it, or runs a program whose steps the Dockerfile does not show, when an `ONBUILD` trigger may run, or when the cache holds build output (`~/.m2/repository`, `~/.gradle/caches`; in a cache mount too). Node's compile cache and ccache stay in place when a later `RUN` fills them again. |
 | `copy-chown` | safe, else review | A recursive `chown` or `chmod` that stores a copied tree twice: use `COPY --chown` or `--chmod`. Safe only when the `chown` follows the `COPY` directly (inert `ENV`, `LABEL`, `ARG`, `EXPOSE`, `STOPSIGNAL`, `HEALTHCHECK`, `CMD`, `ENTRYPOINT`, `SHELL`, `MAINTAINER` and `ONBUILD` may sit between); otherwise review. |
 | `chown-before-run` | safe, else review | A recursive `chown` right after the step that created the files: merge it into that `RUN`. |
 | `dockerignore-git` | review | Repository metadata (`.git`) in the image: delete it after a clone in the same `RUN`, or keep it out of the build context with `.dockerignore`. |
@@ -148,12 +148,18 @@ Every option of `reslim --help`:
 Sizes are decimal (`MB` is 1,000,000 bytes), as `docker images` prints them;
 `KiB`, `MiB` and `GiB` are accepted.
 
+If reslim's own check refuses the fixed text (`--fix` or `--fix-output`),
+nothing is written: the report gets a `FIX_REFUSED` warning, stderr says
+`reslim: the fix was not written: <reason>`, `fix.applied` is empty, and the
+exit code is what the checks say.
+
 Exit codes: 0 all checks passed, 1 a check failed, 2 usage or input error
 (including a `TMPDIR` that cannot be used), 3 the analysis itself failed (an
-internal error, the `--timeout` of 900 seconds, out of memory), 130 or 143 when
-interrupted (SIGINT, SIGTERM). A SIGINT or SIGTERM at any point after Node has
-started (about 30-40 ms) ends the command with 130 or 143; before that, Node's
-own start-up takes the signal by its default action. Only 1 means the image is
+internal error, the `--timeout` of 900 seconds, out of memory), 129, 130, 131
+or 143 when interrupted (SIGHUP, SIGINT, SIGQUIT, SIGTERM; 128 + the signal).
+Any of these at any point after Node has started (about 30-40 ms), up to the
+moment the command exits, ends it with that code; before that, Node's own
+start-up takes the signal by its default action. Only 1 means the image is
 over a limit. A run
 that stops with an error names its code on stderr (`reslim: NOT_A_TAR: …`);
 [docs/codes.md](docs/codes.md) lists the error and warning codes.
@@ -181,8 +187,8 @@ release (see the repository's Releases).
 The action runs on the runner's own Node (`runs.using: node24`): it installs
 nothing and uses no other action. `action.yml` lists every input.
 
-The runner's Node must be 24.13 or newer. GitHub's node24 runtime is; a
-self-hosted runner must have it too.
+The runner's Node must be 24.13 or newer: the Action checks the runner's Node
+and stops with a clear error below that.
 
 Pick the event with care. Use `pull_request`. The action comments on both
 `pull_request` and `pull_request_target`. On `pull_request`, a fork pull
@@ -339,23 +345,44 @@ action input).
   with the engine's last error line, when the pull itself failed).
 - **Input sizes**: the Dockerfile and `.dockerignore` up to 1 MiB each, the
   output of `docker image inspect` up to 16 MiB, a baseline report up to
-  256 MiB. File names in an archive are capped at 4096 characters. A gzip'd
+  256 MiB. File names in an archive are capped at 4096 UTF-16 code units (characters
+  outside the Basic Multilingual Plane count twice). A gzip'd
   archive may unpack to 1 GiB plus 100 times its size
   ([SECURITY.md](SECURITY.md)). With `--fix` or `--fix-output`, a
   `.dockerignore` that is a symbolic link, a directory or another non-regular
   file stops the run with exit 2, whether or not a fix would touch it; without
   them `.dockerignore` is not read.
+- **What a safe cleanup cannot see**: removing a package index (apt lists, the
+  apk index, dnf/yum/zypper metadata) or a build cache is safe only if nothing
+  reads it afterwards. reslim checks every later `RUN`, including the programs
+  it runs whose steps the Dockerfile does not show (a script, `sh file`,
+  `curl … | sh`, `make`, `ninja`, `cmake --build`): such a `RUN` is merged into
+  the cleanup when it can be, and otherwise the advice is a review item. It
+  also checks `ONBUILD` triggers and the text of `CMD`, `ENTRYPOINT` and
+  `HEALTHCHECK`. It does not look inside the files those commands run: an image
+  whose start-up script installs packages or reads a build cache would find
+  them gone. Images built `FROM` the result must refresh the index
+  (`apt-get update`) before they install.
+- **Cache mounts**: they persist on the builder and are shared between builds
+  on that builder (BuildKit's design). On a self-hosted builder shared by
+  untrusted pull request builds and trusted builds, a pull request build can
+  leave content in a cache that a trusted build then reads. Use a builder per
+  trust domain, or apply the `cache-mount` rewrite with `--fix-level review`
+  and add `id=` and `sharing=private` yourself.
 - **Memory**: the analysis keeps one record per tar entry, so memory grows with
   the number of files in the image, not with its size: about 750 bytes of peak
   resident memory per entry, of which about 200 are the entry's own record.
   Measured on Linux x86-64 with Node 22 (other platforms and Node versions
   differ): about 284 MB for a real image of 150,000 entries, and for an image of
   empty files with 50-character names 734 MB for 1,000,000 entries, 1.53 GB for
-  2,000,000 and 2.24 GB for 3,000,000. An image of more than 2,000,000 entries
+  2,000,000 and 2.24 GB for 3,000,000. The cost grows with the length of the
+  paths: 2,000,000 files with 130-character paths peaked at 1.79 GB. (The limit
+  on the file names of an image, 256 Mi in all, allows about 134 characters on
+  average at 2,000,000 entries.) An image of more than 2,000,000 entries
   is refused (`IMAGE_TOO_LARGE`), so a run fits in 2 GB; give the job that much
   memory, or a run of a large image ends as an out-of-memory failure (exit 3).
 - **Time**: the run ends after `--timeout` seconds, 900 by default (0 means
-  no limit). The limit, SIGINT and SIGTERM hold from the start of the run, not
+  no limit). The limit, SIGINT, SIGTERM, SIGHUP and SIGQUIT hold from the start of the run, not
   only during the analysis: they also stop the staging of the inputs (a copy
   from another filesystem is cut between 4 MiB chunks) and the probes that
   check what the system allows.
@@ -365,11 +392,16 @@ action input).
   left, in `reslim-XXXXXX` directories of the same user. A directory whose run
   has ended (`owner.json` names a process that is gone, on the same host and
   in the same PID namespace) is removed. On Linux a live PID counts as the run
-  only if that process started no later than a minute after the run began (from
-  /proc); otherwise the PID was reused and the directory is removed. One from
-  another host or container, or whose owner cannot be checked, is removed only
-  24 hours after its time limit, or after its start when it has none. Anything else in `TMPDIR` is
-  left alone.
+  only if that process's start, in clock ticks since boot, is the one
+  `owner.json` recorded for the same boot (from /proc), so a change of the wall
+  clock cannot make a live run look gone; for an `owner.json` without those
+  (written by an older reslim), only if it started no later than a minute after
+  the run began. Otherwise the PID was reused and the directory is removed. One
+  from another host or container, or whose owner cannot be checked, is removed
+  only 24 hours after its time limit, or after its start when it has none. A
+  `reslim-XXXXXX` directory with nothing in it at all (a run killed before it
+  wrote `owner.json`) is removed once it has not changed for 24 hours. Anything
+  else in `TMPDIR` is left alone.
 - **Platforms**: tested on Linux and macOS; Windows is experimental: it runs in CI but is not supported.
 
 ## Security

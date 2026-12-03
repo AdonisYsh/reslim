@@ -58,6 +58,10 @@ export function endsEarly(ins) {
   return earlyEnds.get(ins.commands);
 }
 
+/** True for a command word no expansion can turn into another command: literal, or a program by its path. */
+// (`;`: what the pseudo split leaves of `-exec x {} \;`.)
+export const isPlainName = (name) => /^(?:!|;|\[\[?|\]\]?|[\w.+:@%/-]+)$/.test(name) || (name.includes('/') && /^(?:[\w.+:@%/-]|\$\w+|\$\{\w+\}|`[^`]*`|\$\([^()]*\))+$/.test(name));
+
 const earlyEnds = new WeakMap();
 
 function earlyEnd(texts) {
@@ -79,7 +83,8 @@ function earlyEnd(texts) {
       if (words.length === 0) continue;
       const name = words[0];
       // A command a variable or a substitution names may be any of these; one with a path is a program.
-      if (/[$`]/.test(name) && !name.includes('/')) return name;
+      // So may one the shell builds from a pattern: `{exit,0}` is `exit 0` in bash.
+      if (!isPlainName(name)) return name;
       if (name === 'exit') {
         // The status is the number modulo 256: `exit 256` succeeds.
         if (words.length === 2 && /^\d{1,9}$/.test(words[1]) && Number(words[1]) % 256 !== 0) continue;
@@ -207,8 +212,9 @@ export function applyEdits(model, ops) {
         if (k < data.length && at + text.length > data[k][0]) {
           throw new EditError(`line ${ins.lineStart}: the text to change also occurs inside a quoted string`);
         }
+        // (A window that does not reach back to the start of the RUN does not start a command.)
         // An argument is data as well: `echo pip install x`. The match begins with what separates it.
-        if (!COMMAND_START.test(body.slice(Math.max(0, at - 500), at) + (/^[\s;&|(]/.test(text) ? text[0] : ''))) {
+        if (!COMMAND_START.test((at > 500 ? 'x' : '') + body.slice(Math.max(0, at - 500), at) + (/^[\s;&|(]/.test(text) ? text[0] : ''))) {
           throw new EditError(`line ${ins.lineStart}: the text to change also occurs as an argument`);
         }
         return text.replace(sub.pattern, sub.with);

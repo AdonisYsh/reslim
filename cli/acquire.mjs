@@ -310,6 +310,8 @@ export function engineEnv(env = process.env, platform = process.platform) {
   if (path !== undefined) {
     const p = platform === 'win32' ? win32 : posix;
     out[path] = out[path].split(p.delimiter).filter((d) => p.isAbsolute(d)).join(p.delimiter);
+    // An empty PATH means the working directory as well.
+    if (out[path] === '' && platform !== 'win32') out[path] = '/usr/local/bin:/usr/bin:/bin';
   }
   return out;
 }

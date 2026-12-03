@@ -83,6 +83,8 @@ const DEBUG_FILES = pathMatcher(['usr/lib/debug/**']);
 // Stripping a package's file breaks its checksums and the next upgrade puts the symbols back; and
 // when the layer's package database gives no certain owner, a package's file looks like any other.
 const SYSTEM_BINARY_DIRS = /^(?:usr\/)?(?:s?bin|lib[^/]*)\//;
+// What a build tool downloaded for itself is not a binary the RUN built.
+const TOOL_CACHES = /(?:^|\/)(?:\.gradle|\.m2|\.cache|\.cargo\/registry|go\/pkg\/mod)\//;
 // Attribution rules (engine/attribute.js) that name a file a command of the RUN built: a compiler's
 // or linker's -o, and `make install`.
 const BUILT_RULES = new Set(['output-flag', 'make-install']);
@@ -175,7 +177,7 @@ export function classifyJunk(ctx) {
         // A binary a package manager installed is the distribution's to strip: the next upgrade
         // would put the symbols back, and the package's checksums no longer match meanwhile.
         if (pkg && ['dpkg', 'apk', 'rpm'].includes(pkg.manager)) continue;
-        if (SYSTEM_BINARY_DIRS.test(path) && !built.has(i)) continue;
+        if ((SYSTEM_BINARY_DIRS.test(path) || TOOL_CACHES.test(path)) && !built.has(i)) continue;
         const range = unstrippedRange(e);
         if (range) return { category, packageId: null, range };
       }

@@ -85,8 +85,8 @@ in its evidence.
 | `clean-apt-same-run` | safe, else review | apt lists and caches (and apt's own logs) left by a `RUN`: clean them in the same `RUN`. A later `RUN` that runs apt, or a program whose steps the Dockerfile does not show, is merged in before the cleanup; an `ONBUILD` trigger or a `CMD`/`ENTRYPOINT`/`HEALTHCHECK` that runs apt makes it review. |
 | `clean-apk-cache` | safe, else review | The apk index and cache left by a `RUN`. |
 | `clean-rpm-cache` | safe, else review | dnf, yum and zypper metadata and caches left by a `RUN`. |
-| `pip-no-cache-dir` | safe, else review | pip's download cache kept in the layer: add `--no-cache-dir`. |
-| `cache-mount` | safe, else review | Build caches of uv, poetry, npm, yarn, pnpm, Go, Cargo, Maven, Gradle, Composer and ccache stored in a layer: a cache mount, or removal in the same `RUN`. Review when the image's start command runs the tool or names the cache directory, when a later step resolves packages from the cache, names it, or runs a program whose steps the Dockerfile does not show, when an `ONBUILD` trigger may run, or when the cache holds build output (`~/.m2/repository`, `~/.gradle/caches`; in a cache mount too). Node's compile cache and ccache stay in place when a later `RUN` fills them again. |
+| `pip-no-cache-dir` | safe, else review | The download cache of pip, uv, Poetry or pipx kept in the layer: add pip's `--no-cache-dir`, or remove it in the same `RUN`. |
+| `cache-mount` | safe, else review | Build caches of npm, yarn, pnpm, Go, Cargo, Maven, Gradle, Composer and ccache stored in a layer: a cache mount, or removal in the same `RUN`. Review when the image's start command runs the tool or names the cache directory, when a later step resolves packages from the cache, names it, or runs a program whose steps the Dockerfile does not show, when an `ONBUILD` trigger may run, or when the cache holds build output (`~/.m2/repository`, `~/.gradle/caches`; in a cache mount too). Node's compile cache and ccache stay in place when a later `RUN` fills them again. |
 | `copy-chown` | safe, else review | A recursive `chown` or `chmod` that stores a copied tree twice: use `COPY --chown` or `--chmod`. Safe only when the `chown` follows the `COPY` directly (inert `ENV`, `LABEL`, `ARG`, `EXPOSE`, `STOPSIGNAL`, `HEALTHCHECK`, `CMD`, `ENTRYPOINT`, `SHELL`, `MAINTAINER` and `ONBUILD` may sit between); otherwise review. |
 | `chown-before-run` | safe, else review | A recursive `chown` right after the step that created the files: merge it into that `RUN`. |
 | `dockerignore-git` | review | Repository metadata (`.git`) in the image: delete it after a clone in the same `RUN`, or keep it out of the build context with `.dockerignore`. |
@@ -354,6 +354,10 @@ action input).
   `.dockerignore` that is a symbolic link, a directory or another non-regular
   file stops the run with exit 2, whether or not a fix would touch it; without
   them `.dockerignore` is not read.
+- **Development dependencies**: only packages whose files can be attributed with
+  certainty are counted. Files hard-linked into a cache or another package (uv,
+  esbuild) count where the link's bytes are stored, and an environment shared
+  with the installer itself (Poetry with `virtualenvs.create false`) is left undecided.
 - **What a safe cleanup cannot see**: removing a package index (apt lists, the
   apk index, dnf/yum/zypper metadata) or a build cache is safe only if nothing
   reads it afterwards. reslim checks every later `RUN`, including the programs
@@ -433,10 +437,10 @@ JSON report shows what applied. See [SECURITY.md](SECURITY.md).
 node tests/node.js                  # unit tests: no install step, no network, no docker
 node tools/check-types.mjs          # the JSDoc typedefs still name the keys the code writes
 node tests/node.js --filter tar     # tests whose name contains "tar"
-node tools/corpus.mjs               # 113 real images (needs docker and the network)
+node tools/corpus.mjs               # 115 real images (needs docker and the network)
 ```
 
-`corpus/` holds 113 Dockerfiles in three groups: images that are mostly
+`corpus/` holds 115 Dockerfiles in three groups: images that are mostly
 avoidable bytes, images with one small fault, and images built the way an
 expert would build them. `tools/corpus.mjs` builds each one, runs reslim on
 it and checks that it found what is there and nothing that is not: an image
@@ -447,7 +451,7 @@ content, owner and mode, and that a second run finds nothing left.
 
 The corpus runs weekly and on demand (`.github/workflows/corpus.yml`), and
 is run by hand before a release is tagged. The last full run
-passed 111 of 113 from a warm Docker cache; the other two, whose cached
+passed 113 of 115 from a warm Docker cache; the other two, whose cached
 originals held older packages than a fresh build gets, passed when built fresh. Five
 cases are marked as known limits: what they contain is only avoidable if one
 knows what the image is for.

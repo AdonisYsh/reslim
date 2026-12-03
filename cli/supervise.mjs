@@ -962,14 +962,22 @@ export function stopProbes() {
 // what is left is removing two small directories.
 const PROBES_OVER_MS = 5000;
 
-/** Resolves once no probe is running any more, or after PROBES_OVER_MS. */
-async function probesOver() {
+// How long a run that is done waits for its sweep of what earlier runs left.
+const SWEEP_WAIT_MS = 5000;
+
+/** Resolves once `promise` settles, or after `ms`. */
+async function within(promise, ms) {
   let timer = null;
   const late = new Promise((done) => {
-    timer = setTimeout(done, PROBES_OVER_MS);
+    timer = setTimeout(done, ms);
   });
-  await Promise.race([Promise.all([wrapperProbe.over(), linkProbe.over()]), late]);
+  await Promise.race([promise, late]);
   clearTimeout(timer);
+}
+
+/** Resolves once no probe is running any more, or after PROBES_OVER_MS. */
+async function probesOver() {
+  await within(Promise.all([wrapperProbe.over(), linkProbe.over()]), PROBES_OVER_MS);
 }
 
 /** The message the analysis process sends when run() has returned: `{ op: 'done', code }`. */
@@ -1750,7 +1758,8 @@ export async function supervise(argv, { stdout = process.stdout, stderr = proces
     // A probe stopped by `end` still removes its own directory; nothing sweeps one it leaves half removed.
     if (halt.signal.aborted) await probesOver();
     // A run that was stopped does not wait for the directories of others.
-    if (!halt.signal.aborted) await swept;
+    // Nor does one that is done for long: what is left, the next run's sweep takes.
+    if (!halt.signal.aborted) await within(swept, SWEEP_WAIT_MS);
     for (const [signal, listener] of onSignal) process.removeListener(signal, listener);
     process.removeListener('SIGUSR1', onUsr1);
   }

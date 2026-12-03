@@ -836,7 +836,8 @@ function splitShell(src, byLine) {
       }
       continue;
     }
-    const wordStart = i === 0 || /[\s;&|()]/.test(src[i - 1]);
+    // Not after `)`: what ends with one here is a substitution, and `$(a)#b` is one word.
+    const wordStart = i === 0 || /[\s;&|(]/.test(src[i - 1]);
     if (ch === '#' && wordStart) {
       const end = src.indexOf('\n', i);
       pieces += src.slice(pieceStart, i);

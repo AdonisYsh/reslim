@@ -184,7 +184,7 @@ test('dockerfile-edit: nothing is appended to, or merged after, a RUN that may e
   const run = (body) => D(`FROM a\nRUN ${body}\n`).instructions[1];
   for (const body of ['apt-get update && exit 0', 'make && exit', 'a && exit $rc', 'exec nginx', 'trap "rm -f /x" EXIT && a', 'eval "$CMD"',
     '. /etc/profile && a', 'source x.sh', 'a; command exit 0', 'a; command -- exit 0', 'a; command -p exit', 'a; builtin exit',
-    'c=exit; $c 0', 'a; "$c" 0', 'a; `echo exit`', 'a; command exec b', 'set -n; a', 'set -o noexec; a', 'alias a=exit; a', 'a && exit 256', 'a && exit 0512', 'a && kill $$', 'a && return 0']) {
+    'c=exit; $c 0', 'a; "$c" 0', 'a; `echo exit`', 'a; command exec b', 'set -n; a', 'set -o noexec; a', 'alias a=exit; a', 'a && exit 256', 'a && exit 0512', 'a && {exit,0}', 'a && ex?t 0', 'echo $(a)#; exit 0', 'a && /bin/{x,y}', 'a && kill $$', 'a && return 0']) {
     assert.ok(endsEarly(run(body)) !== null, body);
     assert.match(rewriteOf(D(`FROM a\nRUN ${body}\n`), [{ op: 'append', ins: 1, command: 'rm -rf /x' }]).error ?? '', /may end it before/, body);
     assert.match(rewriteOf(D(`FROM a\nRUN ${body}\nRUN b\n`), [{ op: 'merge', from: 1, to: 2 }]).error ?? '', /may end it before/, body);
@@ -193,7 +193,7 @@ test('dockerfile-edit: nothing is appended to, or merged after, a RUN that may e
   assert.equal(endsEarly(run('if a; then exit 0; fi')), 'exit');
   // `exit 1` fails the build with or without what follows; `sh -c 'exit 0'` ends only that shell.
   for (const body of ['a || exit 1', 'test -f /x || exit 2', 'sh -c "exit 0" && a', 'kill 1 || true', 'echo exit', 'command -v exit', 'a || command exit 1',
-    '$HOME/bin/a b', 'set -eux && a']) {
+    '$HOME/bin/a b', '"$JAVA_HOME/bin/java" -v', '[ -d /x ] || a', './a.sh', 'g++ x', 'set -eux && a']) {
     assert.equal(endsEarly(run(body)), null, body);
     assert.ok(rewriteOf(D(`FROM a\nRUN ${body}\n`), [{ op: 'append', ins: 1, command: 'rm -rf /x' }]).rewrites, body);
   }
@@ -238,5 +238,5 @@ test('dockerfile-edit: a sub changes commands only, never an argument that reads
   for (const body of ['pip install a', 'X=1 pip install a', 'sudo -E pip install a', 'a && \\\n  pip install b', 'a \\\n # note\n && pip install b', 'a;pip install b']) {
     assert.ok(sub(body).rewrites, `${body}: ${sub(body).error}`);
   }
-  for (const body of ['pip install a && echo pip install a', 'echo pip install a', 'a \\; pip install b']) assert.match(sub(body).error ?? '', /as an argument/, body);
+  for (const body of ['pip install a && echo pip install a', 'echo pip install a', `echo ${' '.repeat(600)}pip install a`, 'a \\; pip install b']) assert.match(sub(body).error ?? '', /as an argument/, body);
 });

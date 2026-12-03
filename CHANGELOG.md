@@ -60,7 +60,8 @@ covered and may change in any release.
   runs the tool makes the advice a review item. A merge refuses members that
   may end the shell early (`exit`, `exec`, `return`, `trap`, `eval`, `source`,
   `.`, `kill $$`, also behind `command` or `builtin`, `alias`, `set -n`, or a
-  command a variable names); a RUN with a bash `$'…'` quote is not split or edited; `cache-mount` gives a review item instead
+  command a variable names); a RUN with a bash `$'…'` quote is not split or edited, and only a RUN
+  whose commands are named plainly is merged or appended to; `cache-mount` gives a review item instead
   of removing a cache that a later step resolves packages from, or that holds
   build output (`~/.m2/repository`, `~/.gradle/caches`; in a cache mount too),
   or when the image's start command or an `ONBUILD` trigger may use it; cache

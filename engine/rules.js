@@ -47,7 +47,7 @@
 
 import { lineageInstructions, recordedShell, textMismatch } from './align.js';
 import { matchStrategy } from './command-text.js';
-import { editableRun, endsEarly, rewriteOf } from './dockerfile-edit.js';
+import { editableRun, endsEarly, isPlainName, rewriteOf } from './dockerfile-edit.js';
 import { toolchainDpkgName } from './junk.js';
 import { APT_PROGRAMS, analyzeSegment, hasOpt, installCommand, parseArgs, pipArgs, runSegments, tokenize, unpackedArgs } from './shell-words.js';
 
@@ -86,7 +86,8 @@ const quote = (path) => (/^[\w@%+=:,./-]+$/.test(path) ? path : `'${path.replace
 
 // Commands that leave state behind for the rest of a RUN.
 const STATEFUL = new Set(['cd', 'export', 'set', 'umask', 'pushd', 'popd', 'source', '.', 'alias', 'ulimit', 'trap',
-  'exec', 'exit', 'shopt', 'unset', 'read', 'eval']);
+  'exec', 'exit', 'shopt', 'unset', 'read', 'eval', ':', 'local', 'declare', 'typeset', 'readonly', 'hash', 'getopts', 'shift', 'let',
+  'mapfile', 'readarray', 'enable', 'setopt', 'unsetopt', 'unalias', 'disown', 'newgrp', 'return', 'command', 'builtin', '!']);
 const SHELLS = new Set(['sh', 'bash', 'dash', 'ash', 'zsh', 'busybox']);
 const INTERPRETERS = /^(?:node|nodejs|deno|bun|python[\d.]*|pypy[\d.]*|java|ruby|php[\d.]*|perl|dotnet|mono|lua[\d.]*|Rscript|erl|elixir|tini|dumb-init|gosu|su-exec)$/;
 
@@ -187,6 +188,22 @@ const CACHE_FETCHES = {
 // cache, npm, yarn, pnpm, composer, the wrapper distributions) or are rebuilt from the sources
 // on demand (go's build cache, ccache): rm -rf of those stays a safe rewrite.
 const OUTPUT_CACHES = ['.m2/repository', '.gradle/caches'];
+// Maven goals and phases that put nothing of the project into ~/.m2/repository.
+const MAVEN_DOWNLOADS = new Set(['validate', 'initialize', 'compile', 'test-compile', 'test', 'package', 'verify', 'clean',
+  'dependency:go-offline', 'dependency:resolve', 'dependency:resolve-plugins', 'dependency:copy-dependencies', 'dependency:tree']);
+
+/** True when all a RUN does with Maven is fetch: each mvn runs only such goals, and no step is out of sight. */
+function mavenOnlyFetches(env, ins) {
+  let maven = false;
+  for (const an of env.commands(ins)) {
+    if (an.programName === 'mvn' || an.programName === 'mvnw') {
+      maven = true;
+      const goals = parseArgs(an.args, { short: 'fPpDsgtTlrb', long: ['file', 'activate-profiles', 'projects', 'define', 'settings', 'global-settings', 'threads', 'log-file', 'resume-from', 'builder'] }).operands;
+      if (!goals.every((o) => MAVEN_DOWNLOADS.has(o.word.text))) return false;
+    } else if (an.programName === null || opaqueIn(env, an, true) !== null) return false;
+  }
+  return maven;
+}
 // Marker prefixes too general to say which cache a command means.
 const GENERIC_CACHE_WORDS = new Set(['.cache', '.local', '.local/share', 'go', 'go/pkg']);
 const DOC_ROOTS = ['usr/local/share/locale', 'usr/local/share/doc', 'usr/local/share/info', 'usr/local/share/man',
@@ -421,7 +438,7 @@ const DIR_ONLY = new Set(['rm', 'rmdir', 'mkdir', 'chown', 'chmod', 'chgrp', 'to
   'cd', 'pushd', 'popd', 'useradd', 'adduser', 'usermod', 'groupadd', 'addgroup', 'unzip', 'curl', 'wget', 'git', 'true', ':', 'set',
   'export', 'mount', 'umount', 'df', 'dirname', 'basename', 'readlink', 'realpath', 'pwd', 'unset', 'umask', 'sleep', 'id', 'whoami']);
 // An option with a directory the command writes to or works from.
-const DIR_OPTION = /^--?(?:prefix|root|target|destdir|home|home-dir|output|output-dir|o|d)$/;
+const DIR_OPTION = /^--?(?:prefix|root|target|destdir|home|home-dir|output|output-dir)$/;
 // The directories above a package index, and above the caches of a home directory.
 const INDEX_PARENTS = /^\/(?:var(?:\/(?:lib|cache))?)?$/;
 const CACHE_PARENTS = /^\/(?:(?:root|go|home(?:\/[^/]+)?)(?:\/(?:\.cache|\.local(?:\/share)?|go(?:\/pkg)?|pkg))?)?$/;
@@ -456,6 +473,20 @@ function dirsOf(env, run) {
   });
 }
 
+/** True when a RUN starts in, or changes to, a directory a variable names. */
+const unknownDir = (env, run) => env.once(`unknown-dir:${run.index}`, () => {
+  const stage = env.model.stages[run.stage];
+  return (stage === undefined ? [] : lineageInstructions(env.model, stage)).some((i) => i.index < run.index && i.keyword === 'WORKDIR' && i.args.includes('$'))
+    || env.commands(run).some((an) => (an.programName === 'cd' || an.programName === 'pushd') && an.args.some((w) => /[$`]/.test(w.text)));
+});
+
+// A value that is a directory above, at or in a package index.
+const VAR_DIR = /[=\s"']\/+var(?:\/+(?:lib|cache)(?:\/+(?:apt|apk|dnf|yum|libdnf5|zypp)[^\s"';&|]*)?)?\/*(?=["'\s;&|]|$)/;
+
+/** True when an ENV, an ARG or the RUN itself gives such a directory to a variable (or may). */
+const namesVarDir = (env, run) => env.once('var-dir-values', () => env.model.instructions.some((i) => (i.keyword === 'ENV' || i.keyword === 'ARG') && VAR_DIR.test(i.args)))
+  || env.once(`var-dir:${run.index}`, () => env.commands(run).some((an) => an.assignments.some((w) => VAR_DIR.test(w.text))));
+
 /** A find that only removes or re-owns what it finds. */
 const findOnlyChanges = (an) => {
   const words = an.args.map((w) => w.text);
@@ -477,18 +508,23 @@ function readsParent(env, run, an, parents, any) {
   if (unpackedArgs(an).length > 0) return false;
   if (name === 'find' && findOnlyChanges(an)) return false;
   const dirs = dirsOf(env, run);
-  if (any && dirs.some((d) => d !== '/' && (parents.test(d) || /^\/var\/(?:lib\/apt|cache\/apk)(?:\/|$)/.test(d)))) return true;
+  if (any && env.once(`dirs-inside:${run.index}:${parents.source}`, () => dirs.some((d) => d !== '/' && (parents.test(d) || /^\/var\/(?:lib\/apt|cache\/apk)(?:\/|$)/.test(d)))
+    || (unknownDir(env, run) && namesVarDir(env, run)))) return true;
   const all = an.args.map((w) => w.text);
   if (any && all.some((t) => CODE_INDEX_PARENT.test(t))) return true;
   let words = all.filter((t, i) => (!t.startsWith('-') || /^(?:-C.|--directory=)/.test(t)) && !(i > 0 && DIR_OPTION.test(all[i - 1])));
   if (TREE_TARGET_LAST.has(name) && !all.some((t) => /^(?:-t|--target-directory)/.test(t))) words = words.slice(0, -1);
   return words.some((w) => {
     // A glob stands for what is in the directory before it.
-    const t = w.replace(/^(?:-C|--directory=)/, '').replace(/[^/]*[*?[].*$/s, '.');
-    if (t === '' || /[$`~]/.test(t)) return false;
+    const given = w.replace(/^(?:-C|--directory=)/, '');
+    const glob = given.search(/[*?[]/);
+    const t = glob < 0 ? given : `${given.slice(0, given.lastIndexOf('/', glob) + 1)}.`;
+    if (t === '' || /[`~]/.test(t)) return false;
+    // A variable may hold such a directory, when the Dockerfile gives one anywhere.
+    if (t.includes('$')) return any && namesVarDir(env, run);
     if (t.startsWith('/')) return parents.test(joinDir(null, t) ?? t);
     // A relative path is one word of a directory listing, or `.`.
-    return /^(?:\.{1,2}|\.?\/?(?:var|lib|cache))(?:\/|$)/.test(t) && dirs.some((d) => parents.test(joinDir(d, t)));
+    return /^(?:\.{1,2}|\.?\/?(?:var|lib|cache))(?:\/|$)/.test(t) && env.once(`dirs-word:${run.index}:${parents.source}:${t}`, () => dirs.some((d) => parents.test(joinDir(d, t))));
   });
 }
 
@@ -1248,6 +1284,8 @@ function linkedRoot(env, roots) {
 }
 
 const noState = (env, ins) => env.commands(ins).every((an) => an.programName !== null && !STATEFUL.has(an.programName)
+  // A program by another word than its name (`{cd,/opt}`), and an expansion that assigns (`${x:=1}`, `$((x=1))`).
+  && isPlainName(an.program.text) && !an.words.some((w) => /\$\{\w+:?=|\$\(\(.*=/s.test(w.text)) && !(an.programName === 'printf' && an.args[0]?.text.startsWith('-v'))
   && !(an.program === null && an.assignments.length > 0));
 
 /** Operations merging the lineage RUNs first..last, or the reason there are none. */
@@ -1557,7 +1595,7 @@ function pipNoCache(env) {
     out.push({
       rule: 'pip-no-cache-dir',
       tier: 1,
-      title: `Keep pip's download cache out of the layer (${lines(ins)})`,
+      title: `Keep ${paths.every((p) => /(?:^|\/)(?:\.cache\/pip\/|tmp\/pip-)/.test(p)) ? "pip's download cache" : 'the Python package cache (pip, uv, Poetry or pipx)'} out of the layer (${lines(ins)})`,
       instructions: [ins.index],
       layers: [layer],
       claims: found.map((j) => claim('junk', j)),
@@ -1567,7 +1605,7 @@ function pipNoCache(env) {
       breakage: null,
       evidence: [
         `${fmt(sum(found.map((j) => j.bytes)))} of downloaded and built wheels${roots ? ` under ${roots.map((r) => `/${r}`).join(', ')}` : ''} are stored in this layer.`,
-        'The cache is only read by a later pip install, which downloads again without it.',
+        'The cache is only read by a later install, which downloads again without it.',
       ],
       options,
       why: linked !== null ? `/${linked} is a symbolic link in the image: \`rm -rf\` of the path would act on the link or on what it points to, not on the directory holding these files`
@@ -1627,12 +1665,13 @@ function cacheMount(env) {
     // removed (or kept in a mount, which the later step does not see) it fails or does other work.
     const later = roots === null ? null : laterCacheReader(env, ins, roots, found.map((j) => j.category));
     // In a mount as well: the next build on this builder may find them, this image does not hold them.
-    const outputs = roots === null ? [] : roots.filter((r) => OUTPUT_CACHES.some((m) => `/${r}`.endsWith(`/${m}`)));
+    const outputs = roots === null ? [] : roots.filter((r) => OUTPUT_CACHES.some((m) => `/${r}`.endsWith(`/${m}`))
+      && !(`/${r}`.endsWith('/.m2/repository') && mavenOnlyFetches(env, ins)));
     const breakage = [
       ...(used ? [`The image starts with \`${used}\`, which reads this cache at run time: without it the first start downloads or compiles again.`] : []),
       ...(started ? [`${started[0].toUpperCase()}${started.slice(1)}: without what this RUN left there it finds the directory empty or missing.`] : []),
       ...(later ? [`${later[0].toUpperCase()}${later.slice(1)}: without what this RUN left there it downloads or builds again, or fails (offline, or for what only this build produced).`] : []),
-      ...(outputs.length > 0 ? [`${outputs.map((r) => `/${r}`).join(', ')} also hold${outputs.length === 1 ? 's' : ''} what the build itself put there (\`mvn install\` artifacts, Gradle's transformed jars and build cache), which no download brings back.`] : []),
+      ...(outputs.length > 0 ? [`${outputs.map((r) => `/${r}`).join(', ')} also hold${outputs.length === 1 ? 's' : ''} what the build itself put there (${outputs.some((r) => r.endsWith('repository')) ? '\`mvn install\` artifacts, which no download brings back' : 'Gradle\'s transformed jars and build cache'}): a later step built from them builds them again, or fails.`] : []),
     ];
     // The rewrite takes the whole directories out of the layer: besides the cache files,
     // whatever else this layer left in them (a tool's log files) goes too. A file another
@@ -1779,6 +1818,14 @@ function chownFindings(env, storedKeywords) {
   return [...groups.values()];
 }
 
+/** The absolute path a COPY or ADD writes to, or null when it is not known. */
+function copyDestination(env, ins) {
+  const words = ins.args.trim().split(/\s+/);
+  const dest = words[words.length - 1];
+  if (words.length < 2 || ins.heredocs.length > 0 || ins.args.trim().startsWith('[') || /[$'"\\]/.test(dest)) return null;
+  return joinDir(env.pos.has(ins.index) ? workdirAt(env, ins) : null, dest);
+}
+
 function copyChown(env) {
   return chownFindings(env, ['COPY', 'ADD']).map(({ H, findings }) => {
     const stored = [...new Set(findings.map((w) => w.storedInstruction))].sort((a, b) => a - b).map((i) => env.model.instructions[i]);
@@ -1834,12 +1881,22 @@ function copyChown(env) {
       }
       const result = results.size === 1 ? [...results][0] : null;
       let missed = null;
+      // The directories above what the COPYs name were there before them: a layer lists them, and the
+      // flag leaves them as they are (measured; one the context itself holds it would change).
+      const dests = stored.map((s) => copyDestination(env, s));
+      const above = (e) => e.type === 'dir' && dests.every((d) => d !== null && d.startsWith(`/${e.path}/`));
+      const before = new Map();
+      for (const e of env.index.files) {
+        if (e.layer >= Math.min(...copyLayers)) break;
+        if (e.type === 'dir') before.set(e.path, e);
+      }
+      const kept = (e) => above(e) && before.has(e.path) && given(before.get(e.path)) === given(e);
       if (result !== null) {
         for (const layer of copyLayers) {
           const C = env.index.layers[layer];
           for (let i = C.fileStart; i < C.fileEnd && missed === null; i++) {
             const e = env.index.files[i];
-            if (e.type === 'whiteout' || e.type === 'opaque' || restored.has(e.path)) continue;
+            if (e.type === 'whiteout' || e.type === 'opaque' || restored.has(e.path) || kept(e)) continue;
             if (flag === 'chmod' && e.type !== 'file' && e.type !== 'dir') continue; // a link has no mode of its own
             if (given(e) !== result) missed = e.path;
           }
@@ -2459,6 +2516,9 @@ function pycacheRoots(paths, held) {
   return { roots: kept, why: null };
 }
 
+// Commands that import no Python module.
+const BYTECODE_FREE = new Set([...DIR_ONLY, 'apt-get', 'apt', 'apk', 'cp', 'mv', 'cat', 'tar', 'ls', 'grep', 'sed', 'find', 'npm', 'yarn', 'pnpm', 'node', 'go', 'cargo']);
+
 function removePycache(env) {
   const out = [];
   for (const [layer, ins] of runTargets(env)) {
@@ -2483,6 +2543,10 @@ function removePycache(env) {
     }
     while (common.length > 0 && common[common.length - 1] === '__pycache__') common.pop();
     const where = `/${common.join('/')}`;
+    // A later RUN that runs Python, or a program this file does not know, writes what it imports again.
+    const at = env.pos.get(ins.index);
+    const rewritten = at === undefined ? undefined : env.lineage.slice(at + 1).find((r) => r.keyword === 'RUN'
+      && env.commands(r).some((an) => an.program !== null && !BYTECODE_FREE.has(an.programName)));
     out.push({
       rule: 'remove-pycache',
       tier: 2,
@@ -2490,7 +2554,11 @@ function removePycache(env) {
       instructions: [ins.index],
       layers: [layer],
       claims: found.map((j) => claim('junk', j)),
-      predict: exact,
+      predict: rewritten === undefined ? exact : (claims, find) => {
+        const p = exact(claims, find);
+        return p.kind !== 'exact' ? p : { kind: 'range', min: 0, max: p.bytes,
+          basis: `the bytecode, measured; the RUN on ${lines(rewritten)} may import some of it and write that part again` };
+      },
       cache: 'none',
       cacheReason: null,
       breakage: 'Python recompiles each module it imports at every container start (slower start, more CPU), and again on every start when the directory is not writable by the run-time user.',

@@ -714,10 +714,10 @@ test('rules: a later step that reads a package index by a relative path or a dir
     return r === undefined ? 'none' : r.level === 'safe' && !r.rewrite.replacement.includes(later) ? 'before' : 'after';
   };
   for (const later of ['tar -C /var/lib -cf /opt/x apt/lists', 'tar -C /var/lib -cf /opt/x .', 'cp -a /var /opt/x', 'cd /var/lib && tar cf /opt/x *',
-    'tar -cf /opt/x /', 'rsync -a /var/lib/ /opt/x', 'cd /var/lib && grep -rl x', 'grep -rl x /var/lib > /opt/x', 'find /var -type f > /opt/x',
+    'cp -d /var/lib -r /opt/x', 'X=/var/lib; cp -r $X /opt/x', 'D=/var/lib/apt; cd $D && cat lists/*', 'echo $(true)#; apt-get install -y git', 'tar -cf /opt/x /', 'rsync -a /var/lib/ /opt/x', 'cd /var/lib && grep -rl x', 'grep -rl x /var/lib > /opt/x', 'find /var -type f > /opt/x',
     'cd /var/lib/apt && du -s > /opt/x', 'sha256sum /var/lib/*/*', 'python3 -c "import os; print(os.listdir(\'/var/lib\'))"', 'du -s /', 'find / -name x -exec cat {} +']) assert.notEqual(await level(later), 'before', later);
   for (const later of ['tar -C / -xzf /a.tgz', 'cp /a /var/lib', 'cd / && echo a', 'cp -r /var/www /opt/x', 'find / -name "*.pyc" -delete',
-    'chown -R app /var', 'mkdir -p /var/lib', 'cmake --install /src --prefix /', 'ls /var/lib', 'find /var/log -type f']) assert.equal(await level(later), 'before', later);
+    'chown -R app /var', 'cp -r $HOME/x /opt/x', 'cd $HOME && cat x', 'mkdir -p /var/lib', 'cmake --install /src --prefix /', 'ls /var/lib', 'find /var/log -type f']) assert.equal(await level(later), 'before', later);
 });
 
 test('rules: many small safe savings of one rule are reported when they are large together, and a few are not', async () => {
@@ -742,4 +742,34 @@ test('rules: pip install as an argument is never rewritten; the cache is removed
 test('rules: the history of an image may repeat a COPY flag', async () => {
   const { historyCopyFlags } = await import('../engine/command-text.js');
   assert.equal(historyCopyFlags('COPY --chown=a --chown=b a.txt /app/ # buildkit').flags.chown, 'b');
+});
+
+test('rules: no RUN that may leave state behind is merged with what follows it, however its command is written', async () => {
+  const level = async (first) => {
+    const a = `${first} && apt-get update && apt-get install -y curl`;
+    const { one } = await advise(`FROM base:1\nRUN ${a}\nRUN apt-get install -y git && touch marker\n`, [
+      [`RUN /bin/sh -c ${a}`, (b) => b.file('var/lib/apt/lists/x', 'L'.repeat(40000)).file('usr/bin/curl', 'x')],
+      ['RUN /bin/sh -c apt-get install -y git && touch marker', (b) => b.file('usr/bin/git', 'x')]]);
+    return one('clean-apt-same-run').level;
+  };
+  for (const s of ['command cd /opt', 'builtin umask 077', '! cd /opt', '{cd,/opt}', ': ${X:=1}', 'echo $((x=1))', 'printf -v x y', 'declare -x a=b']) assert.equal(await level(s), 'review', s);
+  for (const s of ['echo a', 'mkdir -p /opt/x', '[ -d /opt ]', '/usr/bin/id']) assert.equal(await level(s), 'safe', s);
+});
+
+test('rules: a working directory named by a variable may be the package index, when the Dockerfile gives such a path', async () => {
+  const level = async (value) => {
+    const { one } = await advise(`FROM base:1\nRUN apt-get update && apt-get install -y curl\nENV X=${value}\nWORKDIR $X\nRUN cat lists/*\n`, [
+      ['RUN /bin/sh -c apt-get update && apt-get install -y curl', (b) => b.file('var/lib/apt/lists/x', 'L'.repeat(40000)).file('usr/bin/curl', 'x')],
+      [`ENV X=${value}`, null], [`WORKDIR ${value}`, null], ['RUN /bin/sh -c cat lists/*', null]]);
+    return one('clean-apt-same-run').level;
+  };
+  assert.equal(await level('/var/lib/apt'), 'review');
+  assert.equal(await level('/srv/app'), 'safe');
+});
+
+test('rules: ~/.m2/repository is a download cache when the RUN only fetches and packages, and holds output when it may install', async () => {
+  const level = async (cmd) => (await advise(`FROM base:1\nRUN ${cmd}\n`, [[`RUN /bin/sh -c ${cmd}`,
+    (b) => b.file('root/.m2/repository/org/a/1.0/a-1.0.bin', 'J'.repeat(40000)).file('usr/bin/mvn', 'x').file('app/t.jar', 'x')]])).one('cache-mount').level;
+  for (const cmd of ['mvn package', 'mvn -B -q -DskipTests clean package', 'mvn dependency:go-offline']) assert.equal(await level(cmd), 'safe', cmd);
+  for (const cmd of ['mvn install', 'mvn clean deploy', 'mvn install:install-file -Dfile=a', 'mvn package && ./x.sh', 'mvn -f pom.xml install']) assert.equal(await level(cmd), 'review', cmd);
 });

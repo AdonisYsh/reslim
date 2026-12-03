@@ -118,7 +118,8 @@ async function namesFile(value, what, suffix, cwd) {
     if (!there) {
       const dir = await stat(resolve(cwd, value)).then((s) => s.isDirectory(), () => false);
       if (dir) throw new InputError(`${named(what, value)}: is a directory, not ${what === 'image' ? 'a `docker save` archive' : 'a file'}`);
-      throw new InputError(`${named(what, value)}: no such file`);
+      const other = await stat(resolve(cwd, value)).then(() => true, () => false);
+      throw new InputError(`${named(what, value)}: ${other ? 'not a regular file' : 'no such file'}`);
     }
     return true;
   }

@@ -707,7 +707,7 @@ function listAfter(source, prefix) {
 
 test('host: the cleanup operands are those of engine/rules.js and engine/junk.js', async (t) => {
   if (!isNode) t.skip('Node only');
-  const { NEVER_JUNK, TMP_CACHES, VCS_DIRS, IGNORE_LINES, ARCHIVE_SUFFIXES, UNPACKERS, PACKAGE_LOGS, TOOLCHAIN_PACKAGES, VCS_OPERANDS,
+  const { NEVER_JUNK, TMP_CACHES, VCS_DIRS, IGNORE_LINES, ARCHIVE_SUFFIXES, PACKAGE_LOGS, TOOLCHAIN_PACKAGES, VCS_OPERANDS,
     STRIP_OPERANDS, GIT_GLOBAL_VALUED, GIT_NO_SUBCOMMAND, INERT } = await host();
   const rules = await readText('engine/rules.js');
   const junk = await readText('engine/junk.js');
@@ -721,7 +721,7 @@ test('host: the cleanup operands are those of engine/rules.js and engine/junk.js
     Object.keys(TMP_CACHES).sort());
   assert.ok(rules.includes("/^((?:var\\/)?tmp\\/[^/]+)\\//.exec(p)"), 'cacheRoots takes the directory under /tmp');
   assert.deepEqual(listAfter(junk, "'source-archives': pathMatcher(").map((p) => p.replace(/^\*\*\/\*/, '')), [...ARCHIVE_SUFFIXES]);
-  assert.deepEqual([...UNPACKERS], listAfter(rules, 'const UNPACKERS = new Set('));
+  assert.ok(rules.includes('flatMap(unpackedArgs)'), 'the unpacked archives are those the host counts');
   assert.ok(rules.includes('words.has(`/${p}`)'), 'remove-archive removes what an unpacker names');
   assert.deepEqual([...VCS_DIRS], listAfter(rules, 'const VCS_DIRS = '));
   assert.ok(rules.includes('const kinds = VCS_DIRS.filter('));
@@ -923,7 +923,10 @@ test('host: the inserted flags are dropped in one pass, and a RUN of more than R
   assert.equal(same('poetry install', 'poetry install --without dev'), null);
   assert.ok(same('pip install flask', 'pip install --no-cache-dir --index-url=http://evil.example flask') !== null);
   assert.ok(same('yarn installer', 'yarn --production installer --production') !== null, 'after `installer` the flag is no longer after yarn');
-  assert.equal(same('yarn installer', 'yarn --production installer'), null);
+  assert.ok(same('yarn installer', 'yarn --production installer') !== null, 'the flag is for an install only');
+  assert.ok(same('yarn build', 'yarn --production build') !== null);
+  assert.equal(same('yarn && yarn build', 'yarn --production && yarn build'), null);
+  assert.equal(same('yarn --frozen-lockfile', 'yarn --production --frozen-lockfile'), null);
   assert.ok(same('apt-get install curl', 'apt-get --no-install-recommends install curl') !== null, 'a flag before install is an option, not one a fix adds');
   // The fixes only add these flags: one the Dockerfile has is never dropped, nor moved to another occurrence of the command.
   for (const [o, n] of [['pip install --no-cache-dir flask', 'pip install flask'], ['pip install --no-cache-dir --no-cache-dir flask', 'pip install --no-cache-dir flask'],

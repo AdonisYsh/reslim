@@ -2,8 +2,9 @@
 // stands guard over it.
 //
 // The image and the Dockerfile are somebody else's data, often a pull
-// request's. This process parses neither (it copies them, unread, for the
-// analysis). It reads the command line, decides
+// request's. This process never parses the image, and copies both unread for
+// the analysis. It parses the Dockerfile only to check what the analysis asks
+// for (cli/host.mjs: a base image to inspect, a fix to write). It reads the command line, decides
 // from it what the run may touch (cli/plan.mjs), and starts the analysis with
 // exactly that:
 //   - Node's permission model, over one new temporary directory whose path
@@ -823,14 +824,23 @@ export async function probeIsolation({ bwrap = SYSTEM_BIN.map((d) => `${d}/bwrap
 function once(run) {
   /** @type {{ promise: Promise<T>, controller: AbortController, settled: boolean }|null} */
   let current = null;
+  /** The runs not yet over, stopped ones included: each removes its own directory as it ends. */
+  const running = new Set();
   return {
+    /** Resolves once every run so far is over. */
+    async over() {
+      await Promise.allSettled([...running]);
+    },
     get() {
       if (current === null) {
         const controller = new AbortController();
         const entry = { promise: run(controller.signal), controller, settled: false };
+        running.add(entry.promise);
         entry.promise.then(() => {
           entry.settled = true;
+          running.delete(entry.promise);
         }, () => {
+          running.delete(entry.promise);
           if (current === entry) current = null;
         });
         current = entry;
@@ -942,6 +952,20 @@ export function linkSafety() {
 export function stopProbes() {
   wrapperProbe.stop();
   linkProbe.stop();
+}
+
+// How long a run that was stopped waits for its probes to be over: their processes are killed, so
+// what is left is removing two small directories.
+const PROBES_OVER_MS = 5000;
+
+/** Resolves once no probe is running any more, or after PROBES_OVER_MS. */
+async function probesOver() {
+  let timer = null;
+  const late = new Promise((done) => {
+    timer = setTimeout(done, PROBES_OVER_MS);
+  });
+  await Promise.race([Promise.all([wrapperProbe.over(), linkProbe.over()]), late]);
+  clearTimeout(timer);
 }
 
 /** The message the analysis process sends when run() has returned: `{ op: 'done', code }`. */
@@ -1718,6 +1742,8 @@ export async function supervise(argv, { stdout = process.stdout, stderr = proces
     unwatch?.();
     // Removed before the signal handlers go: a second Ctrl-C while it is removed does not leave it half there.
     if (sandbox !== null) await removeSandbox(sandbox.base);
+    // A probe stopped by `end` still removes its own directory; nothing sweeps one it leaves half removed.
+    if (halt.signal.aborted) await probesOver();
     await swept;
     for (const [signal, listener] of onSignal) process.removeListener(signal, listener);
     process.removeListener('SIGUSR1', onUsr1);

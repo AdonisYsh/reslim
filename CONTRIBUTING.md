@@ -10,7 +10,7 @@ You need Node 22.22, 24.13, 25.3 or newer.
 node tests/node.js                  # unit tests: no install, no network, no Docker
 node tests/node.js --filter tar     # only tests whose name contains "tar"
 node tools/check-types.mjs          # JSDoc typedefs in engine/types.js against the keys the engine writes (drift check)
-node tools/corpus.mjs               # 101 real images: needs Docker and the network, slow
+node tools/corpus.mjs               # 111 real images: needs Docker and the network, slow
 ```
 
 On NixOS, prefix the commands with `nix-shell -p nodejs_22 --run`, for example:
@@ -31,7 +31,7 @@ under "Supply chain".
 ## Pull requests
 
 - Keep a pull request to one change, with a test that fails without it.
-- Add a line under `## [Unreleased]` in [CHANGELOG.md](CHANGELOG.md).
+- Add a line under the topmost version heading in [CHANGELOG.md](CHANGELOG.md).
 - Make sure the tests and the typedef drift check (`tools/check-types.mjs`) pass.
 
 ## Security issues

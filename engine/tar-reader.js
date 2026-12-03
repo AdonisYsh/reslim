@@ -491,7 +491,7 @@ async function readSparse10Map(src, headerOffset) {
     for (let i = 0; i < BLOCK && numbers.length < needed; i++) {
       if (b[i] === 0x0a) {
         const n = Number(line);
-        if (line === '' || !Number.isSafeInteger(n) || n < 0) throw badSparse(headerOffset);
+        if (!/^[0-9]+$/.test(line) || !Number.isSafeInteger(n)) throw badSparse(headerOffset);
         numbers.push(n);
         if (numbers.length === 1) {
           // 2 × n more lines of at least two bytes each ("0\n") must fit within the bound.
@@ -517,6 +517,8 @@ function pairs(flat, headerOffset) {
   if (flat.length % 2 !== 0) throw badSparse(headerOffset);
   const out = [];
   for (let i = 0; i < flat.length; i += 2) {
+    // Decimal digits only: Number() also takes '0x1', '1e0' and ' 1'.
+    if (!/^[0-9]+$/.test(String(flat[i])) || !/^[0-9]+$/.test(String(flat[i + 1]))) throw badSparse(headerOffset);
     const off = Number(flat[i]);
     const len = Number(flat[i + 1]);
     if (!Number.isSafeInteger(off) || !Number.isSafeInteger(len) || off < 0 || len < 0) throw badSparse(headerOffset);

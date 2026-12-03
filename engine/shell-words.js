@@ -313,6 +313,59 @@ export function runSegments(ins) {
   return tokenize(text, { pseudo: true }).map((s, i) => ({ command: null, position: i, pipeline: [analyzeSegment(s, true)] }));
 }
 
+// ---------------------------------------------------------------- archives
+
+/** The programs that unpack or install an archive their arguments name (unpackedArgs). */
+export const UNPACKERS = Object.freeze(['tar', 'bsdtar', 'unzip', 'gunzip', 'dpkg', 'rpm', 'apk', 'pip', 'pip3', 'gem', 'unxz', '7z']);
+
+/** True when a tar command line extracts, and does not create, append to, compare or list. */
+function tarExtracts(args) {
+  let extracts = false;
+  for (let i = 0; i < args.length; i++) {
+    const t = args[i];
+    if (t === '--') break;
+    if (t.startsWith('--')) {
+      if (/^--(?:create|append|update|catenate|concatenate|delete|list|diff|compare)$/.test(t)) return false;
+      if (t === '--extract' || t === '--get') extracts = true;
+      continue;
+    }
+    // A first word of letters is an old-style bundle (`tar xzf`). A letter that takes a value ends it.
+    const bundle = t.startsWith('-') ? t.slice(1) : i === 0 && /^[A-Za-z]+$/.test(t) ? t : '';
+    const letters = /^[^fCbTXIKNVgHLF]*/.exec(bundle)[0];
+    if (/[cruAtd]/.test(letters)) return false;
+    // An old-style bundle keeps its letters after one that takes a value: `tar fx a.tar`.
+    if (letters.includes('x') || (!t.startsWith('-') && bundle.includes('x') && !/[cruAtd]/.test(bundle))) extracts = true;
+  }
+  return extracts;
+}
+
+/**
+ * The arguments of a command that unpacks or installs archives, or none: one that creates, lists
+ * or downloads them (`tar -czf`, `unzip -l`, `pip download`) has not used them up.
+ * @param {ReturnType<typeof analyzeSegment>} an
+ * @returns {string[]}
+ */
+export function unpackedArgs(an) {
+  const args = an.args.map((w) => w.text);
+  const first = args.find((t) => !t.startsWith('-'));
+  const short = (letters) => args.some((t) => new RegExp(`^-[A-Za-z]*[${letters}]`).test(t) && !t.startsWith('--'));
+  const uses = {
+    tar: () => tarExtracts(args),
+    bsdtar: () => tarExtracts(args),
+    unzip: () => !short('ltvZz'),
+    gunzip: () => !short('lt') && !args.includes('--list') && !args.includes('--test'),
+    unxz: () => !short('lt') && !args.includes('--list') && !args.includes('--test'),
+    dpkg: () => args.some((t) => ['-i', '--install', '-x', '--extract', '-X', '--vextract', '--unpack'].includes(t)),
+    rpm: () => !short('qVe') && (short('iUF') || args.some((t) => ['--install', '--upgrade', '--freshen'].includes(t))),
+    apk: () => first === 'add',
+    pip: () => first === 'install',
+    pip3: () => first === 'install',
+    gem: () => first === 'install',
+    '7z': () => args[0] === 'x' || args[0] === 'e',
+  };
+  return UNPACKERS.includes(an.programName) && uses[an.programName]() ? args : [];
+}
+
 // ---------------------------------------------------------------- options
 
 /**

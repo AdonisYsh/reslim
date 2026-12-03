@@ -392,12 +392,14 @@ test('rules: a later RUN that reads the apt lists with any apt program, or by pa
   const after = async (later) => (await advise(df(later), [install, [`RUN /bin/sh -c ${later}`, (b) => b.file('policy.txt', 'p')]])).one('clean-apt-same-run');
   // audit a4: `apt-cache policy` answers from the lists (priority 500 with them, 100 without).
   for (const later of ['apt-cache policy hello > /policy.txt', 'apt-mark hold hello > /policy.txt', 'sh -c \'apt-cache show hello\' > /policy.txt',
-    'cat /var/lib/apt/lists/*Packages > /policy.txt', 'aptitude search hello > /policy.txt', '$APT show hello > /policy.txt']) {
+    'cat /var/lib/apt/lists/*Packages > /policy.txt', 'aptitude search hello > /policy.txt']) {
     const r = await after(later);
     assert.equal(r.level, 'safe', later);
     assert.equal(r.rewrite.replacement, `RUN apt-get update && apt-get install -y hello \\\n && ${later} \\\n && rm -rf /var/lib/apt/lists/*`, later);
     assert.ok(r.evidence.some((e) => /^The RUN on line 3 reads these lists/.test(e)), r.evidence.join(' / '));
   }
+  // A variable may name the manager, so it reads; it may also name `exit`, so nothing goes after it.
+  assert.deepEqual([(await after('$APT show hello > /policy.txt')).level, (await after('$APT show hello > /policy.txt')).rewrite], ['review', null]);
   // dpkg reads /var/lib/dpkg, apt-config only configuration, rm reads nothing: the cleanup stays in the first RUN.
   for (const later of ['dpkg-query -W > /policy.txt', 'apt-config dump > /policy.txt', 'echo deb file:/r ./ > /etc/apt/sources.list.d/l.list']) {
     assert.equal((await after(later)).rewrite.replacement, 'RUN apt-get update && apt-get install -y hello \\\n && rm -rf /var/lib/apt/lists/*', later);
@@ -690,4 +692,40 @@ test('rules: copy-chown moves the owner to a COPY only within one stage', async 
   const r = across.one('copy-chown');
   assert.deepEqual([r.level, r.rewrite], ['review', null]);
   assert.ok(r.evidence.some((e) => /is in another build stage than the chown on line 4/.test(e)), r.evidence.join(' / '));
+});
+
+test('rules: an archive the RUN creates, lists or downloads is not one it unpacked', async () => {
+  for (const cmd of ['tar -czf /srv/site.tar.gz /src', 'tar czf /srv/site.tar.gz /src', 'tar --create -f /srv/site.tar.gz /src', 'tar -tzf /srv/site.tar.gz']) {
+    const { none } = await advise(`FROM base:1\nRUN ${cmd}\n`, [[`RUN /bin/sh -c ${cmd}`, (b) => b.file('srv/site.tar.gz', 'Z'.repeat(3000))]]);
+    none('remove-archive');
+  }
+  for (const cmd of ['tar xzf /srv/site.tar.gz', 'tar -C /o -x -f /srv/site.tar.gz', 'tar --extract --file /srv/site.tar.gz']) {
+    const { one } = await advise(`FROM base:1\nRUN ${cmd}\n`, [[`RUN /bin/sh -c ${cmd}`, (b) => b.file('srv/site.tar.gz', 'Z'.repeat(3000))]]);
+    one('remove-archive');
+  }
+});
+
+test('rules: a later step that reads a package index by a relative path or a directory above it is a reader', async () => {
+  const lists = (b) => b.file('var/lib/apt/lists/deb.debian.org_dists_InRelease', 'L'.repeat(4000)).file('usr/bin/curl', 'x');
+  const level = async (later) => {
+    const { recommendations } = await advise(`FROM base:1\nRUN apt-get update && apt-get install -y curl\nRUN ${later}\n`, [
+      ['RUN /bin/sh -c apt-get update && apt-get install -y curl', lists], [`RUN /bin/sh -c ${later}`, (b) => b.file('opt/x', 'x')]]);
+    const r = recommendations.find((x) => x.rule === 'clean-apt-same-run');
+    return r === undefined ? 'none' : r.level === 'safe' && !r.rewrite.replacement.includes(later) ? 'before' : 'after';
+  };
+  for (const later of ['tar -C /var/lib -cf /opt/x apt/lists', 'tar -C /var/lib -cf /opt/x .', 'cp -a /var /opt/x', 'cd /var/lib && tar cf /opt/x *',
+    'tar -cf /opt/x /', 'rsync -a /var/lib/ /opt/x']) assert.notEqual(await level(later), 'before', later);
+  for (const later of ['tar -C / -xzf /a.tgz', 'cp /a /var/lib', 'cd / && echo a', 'cp -r /var/www /opt/x']) assert.equal(await level(later), 'before', later);
+});
+
+test('rules: many small safe savings of one rule are reported when they are large together, and a few are not', async () => {
+  const build = async (n) => {
+    const runs = Array.from({ length: n }, (_, i) => `apt-get update && apt-get install -y p${i}`);
+    const { recommendations } = await advise(`FROM base:1\nRUN make-big\n${runs.map((r) => `RUN ${r}\n`).join('')}`, [
+      ['RUN /bin/sh -c make-big', (b) => b.file('big', 'B'.repeat(3_000_000))],
+      ...runs.map((r, i) => [`RUN /bin/sh -c ${r}`, (b) => b.file(`var/lib/apt/lists/l${i}`, 'L'.repeat(5000)).file(`usr/bin/p${i}`, 'x')])]);
+    return recommendations.filter((r) => r.rule === 'clean-apt-same-run' && r.level === 'safe').length;
+  };
+  assert.equal(await build(40), 40);
+  assert.equal(await build(2), 0);
 });

@@ -49,7 +49,7 @@ import { lineageInstructions, recordedShell, textMismatch } from './align.js';
 import { matchStrategy } from './command-text.js';
 import { editableRun, endsEarly, rewriteOf } from './dockerfile-edit.js';
 import { toolchainDpkgName } from './junk.js';
-import { APT_PROGRAMS, analyzeSegment, hasOpt, installCommand, parseArgs, pipArgs, runSegments, tokenize } from './shell-words.js';
+import { APT_PROGRAMS, analyzeSegment, hasOpt, installCommand, parseArgs, pipArgs, runSegments, tokenize, unpackedArgs } from './shell-words.js';
 
 export const RULE_ORDER = ['merge-create-delete', 'clean-apt-same-run', 'clean-apk-cache', 'clean-rpm-cache', 'pip-no-cache-dir',
   'cache-mount', 'copy-chown', 'chown-before-run', 'dockerignore-git', 'no-install-recommends', 'remove-docs',
@@ -57,7 +57,8 @@ export const RULE_ORDER = ['merge-create-delete', 'clean-apt-same-run', 'clean-a
   'base-swap-slim', 'base-swap-jre', 'base-swap-distroless', 'reorder-instructions'];
 // Below these a recommendation is not worth the line it takes in a review: a safe one under
 // SAFE_FLOOR bytes, one with a trade-off under REVIEW_FLOOR, unless it is still SMALL_SHARE of
-// a small image. The bytes stay in the report's totals.
+// a small image. A safe one counts with the other small ones of its rule: `--fix` applies them together.
+// The bytes stay in the report's totals.
 const SAFE_FLOOR = 16 * 1024;
 const REVIEW_FLOOR = 1_000_000;
 const SMALL_SHARE = 0.01;
@@ -411,6 +412,25 @@ function pathWords(paths) {
   return new RegExp(`(?:^|[\\s;&|(\`'"/=~])(?:${paths.map(escapeRe).join('|')})(?=$|[/\\s;&|)\`'"*])`);
 }
 
+// Commands that take a whole directory with what is under it. The last operand of some is where it goes.
+const TREE_READERS = new Set(['tar', 'bsdtar', 'cp', 'mv', 'rsync', 'zip', '7z', 'cpio', 'mksquashfs', 'cd', 'pushd']);
+const TREE_TARGET_LAST = new Set(['cp', 'mv', 'rsync']);
+// The directories above a package index, and above the caches of a home directory.
+const INDEX_PARENTS = /^\/+(?:var(?:\/(?:lib|cache))?)?(?:\/+[.*]?|\*)?$/;
+const CACHE_PARENTS = /^(?:\/+|\/+(?:root|go|home(?:\/[^/]+)?)(?:\/(?:\.cache|\.local(?:\/share)?|go(?:\/pkg)?|pkg))?)(?:\/+[.*]?|\*)?$/;
+
+/** True when a command reads a whole directory `parents` names: what is removed under it would be missing. */
+function readsParent(an, parents) {
+  if (!TREE_READERS.has(an.programName)) return false;
+  // An unpacking command writes the directory it names.
+  if (unpackedArgs(an).length > 0) return false;
+  let words = an.args.map((w) => w.text).filter((t) => !t.startsWith('-') || t.startsWith('-C') || t.startsWith('--directory='));
+  if (TREE_TARGET_LAST.has(an.programName) && !an.args.some((w) => /^(?:-t|--target-directory)/.test(w.text))) words = words.slice(0, -1);
+  // `cd /` is everywhere, and says nothing of what follows it.
+  if (an.programName === 'cd' || an.programName === 'pushd') words = words.filter((t) => !/^\/+$/.test(t));
+  return words.some((t) => parents.test(t.replace(/^(?:-C|--directory=)/, '')));
+}
+
 /** The text of an analyzed command, its redirections included. */
 const commandText = (an) => [...an.words, ...an.redirects.map((r) => r.word)].map((w) => w.text).join(' ');
 
@@ -725,18 +745,18 @@ function startReader(env, key, reads, what) {
 //   /var/lib/dpkg, never the lists.
 const APT_INDEX_WORDS = programWords(['apt', 'aptitude', 'add-apt-repository', 'unattended-upgrade', 'unattended-upgrades', 'gdebi', 'mk-build-deps', 'synaptic'],
   'apt-(?!(?:key|config|ftparchive|extracttemplates|sortpkgs)(?=$|[\\s;&|)`\'"]))[\\w.+-]+');
-const APT_INDEX_PATHS = pathWords(['var/lib/apt/lists', 'var/cache/apt']);
+const APT_INDEX_PATHS = pathWords(['var/lib/apt', 'apt/lists', 'cache/apt']);
 //   apk: every applet reads /var/cache/apk (add, info, search, policy, list, fetch, dot, version, …)
 //   except these, which read only the installed database or the files given.
 const APK_INDEX_FREE = new Set(['del', 'audit', 'verify', 'manifest']);
 const APK_WORDS = programWords(['apk']);
-const APK_INDEX_PATHS = pathWords(['var/cache/apk']);
+const APK_INDEX_PATHS = pathWords(['cache/apk', 'apk']);
 //   rpm: dnf, yum, microdnf, zypper and the dnf/yum utilities read the metadata cache; rpm itself
 //   reads only its database and the files given.
 const RPM_INDEX_PROGRAMS = ['dnf', 'dnf5', 'dnf-3', 'yum', 'microdnf', 'zypper', 'tdnf', 'repoquery', 'yumdownloader', 'yum-builddep',
   'yum-config-manager', 'dnf-builddep', 'debuginfo-install', 'package-cleanup'];
 const RPM_INDEX_WORDS = programWords(RPM_INDEX_PROGRAMS);
-const RPM_INDEX_PATHS = pathWords(['var/cache/dnf', 'var/cache/yum', 'var/cache/libdnf5', 'var/cache/zypp', 'var/cache/PackageKit']);
+const RPM_INDEX_PATHS = pathWords(['cache/dnf', 'cache/yum', 'cache/libdnf5', 'cache/zypp', 'cache/PackageKit', 'dnf', 'yum', 'libdnf5', 'zypp']);
 
 /**
  * What a RUN does with a package index, command by command, as indexReaders takes it, once per
@@ -757,7 +777,7 @@ function indexUse(env, run, fam) {
       // A program named by a variable may be the manager.
       if (an.programName === null && an.program !== null && /\$/.test(an.program.text)) return { what: 'needs' };
       if (fam.words.test(text)) return { what: 'needs' };
-      if (an.programName !== 'rm' && fam.paths.test(text)) return { what: 'needs' };
+      if (an.programName !== 'rm' && (fam.paths.test(text) || readsParent(an, INDEX_PARENTS))) return { what: 'needs' };
       const program = opaqueIn(env, an, false);
       if (program !== null) return { what: 'opaque', program };
     }
@@ -1052,7 +1072,8 @@ function cacheToolUse(env, run, spec) {
 }
 
 /** cacheToolUse, or a RUN that names the cache's directories. */
-const cacheUse = (env, run, spec) => cacheToolUse(env, run, spec) ?? (namesPath(env, run, spec.needles, spec.paths) ? { what: 'needs' } : null);
+const cacheUse = (env, run, spec) => cacheToolUse(env, run, spec)
+  ?? (namesPath(env, run, spec.needles, spec.paths) || env.commands(run).some((an) => an.programName !== 'cd' && readsParent(an, CACHE_PARENTS)) ? { what: 'needs' } : null);
 
 /**
  * A later step that may read the cache directories `roots` a RUN leaves (paths relative to /), or
@@ -2456,15 +2477,13 @@ function cleanRpm(env) {
   return out;
 }
 
-const UNPACKERS = new Set(['tar', 'bsdtar', 'unzip', 'gunzip', 'dpkg', 'rpm', 'apk', 'pip', 'pip3', 'gem', 'unxz', '7z']);
-
 /** An archive that a RUN unpacks or installs from, and leaves beside the result. */
 function removeArchive(env) {
   const out = [];
   for (const [layer, ins] of runTargets(env)) {
     const found = env.junkIn(layer, ['source-archives']);
     if (found.length === 0) continue;
-    const words = new Set(env.commands(ins).filter((an) => UNPACKERS.has(an.programName)).flatMap((an) => an.args.map((w) => w.text)));
+    const words = new Set(env.commands(ins).flatMap(unpackedArgs));
     if (words.size === 0) continue;
     const named = [];
     const claims = [];
@@ -2864,7 +2883,8 @@ function reorderInstructions(env) {
           predict: () => ({ kind: 'none', reason: 'changes build caching, not image size' }),
           cache: 'improves',
           cacheReason: null,
-          breakage: 'Install scripts that read other files (postinstall hooks, local path dependencies, workspaces) fail before the full COPY.',
+          breakage: 'Install scripts that read other files (postinstall hooks, local path dependencies, workspaces) fail before the full COPY. '
+            + 'A directory the install writes (node_modules) that is also in the build context is copied over the installed one: exclude it in .dockerignore.',
           evidence: [`Line ${X.lineStart} copies the whole build context before the dependency install, so every source edit re-runs the install.`],
           ops,
           why,
@@ -2913,12 +2933,16 @@ export function runRules(ctx, options = {}) {
   const imageBytes = sum(ctx.index.layers.map((l) => l.contentBytes));
   const drafts = [];
   for (const rule of RULES) {
-    for (const d of rule(env)) {
-      if (ignore.has(d.rule)) continue;
-      d.prediction = d.predict(d.claims, find);
+    const found = rule(env).filter((d) => !ignore.has(d.rule));
+    for (const d of found) d.prediction = d.predict(d.claims, find);
+    const small = (d, bytes) => d.claims.length > 0 && bytes < SMALL_SHARE * imageBytes
+      && bytes < (d.floor ?? (d.tier === 2 ? REVIEW_FLOOR : d.tier === 1 ? SAFE_FLOOR : 0));
+    // Many small safe savings of one rule may be a large one together: the small ones are judged as one.
+    const smallBytes = new Map();
+    for (const d of found) if (d.tier === 1 && small(d, bound(d.prediction))) smallBytes.set(d.rule, (smallBytes.get(d.rule) ?? 0) + bound(d.prediction));
+    for (const d of found) {
       if (d.claims.length > 0 && bound(d.prediction) === 0) continue; // saves nothing: noise
-      const floor = d.floor ?? (d.tier === 2 ? REVIEW_FLOOR : d.tier === 1 ? SAFE_FLOOR : 0);
-      if (d.claims.length > 0 && bound(d.prediction) < floor && bound(d.prediction) < SMALL_SHARE * imageBytes) continue;
+      if (small(d, bound(d.prediction)) && (d.tier !== 1 || small(d, smallBytes.get(d.rule)))) continue;
       // The first option whose rewrite verifies wins.
       let rewrites = null;
       let failure = d.why;

@@ -658,6 +658,10 @@ test('cli: input errors say what to do next (directory as image, missing image, 
     const gone = await run([join(dir, 'gone.tar')]);
     assert.equal(gone.code, 2);
     assert.match(gone.err, /gone\.tar: no such file/);
+    if (process.platform !== 'win32') {
+      const dev = await run(['/dev/null']);
+      assert.deepEqual([dev.code, /\/dev\/null: not a regular file/.test(dev.err)], [2, true], dev.err);
+    }
 
     // An image the engine does not have.
     const bin = join(dir, 'bin');

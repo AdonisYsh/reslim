@@ -50,7 +50,9 @@ registry's compressed size, which is shown as "compressed".
 Every recommendation has one of three levels:
 
 - **safe**: a rewrite that leaves the built image's files and its run-time
-  behaviour as they are, apart from the bytes removed. Images built on top of
+  behaviour as they are, apart from the bytes removed (package indexes, caches
+  and a package manager's own logs, including what the base image held of those
+  logs). Images built on top of
   it may need to refresh what was cleaned (for example `apt-get update` before
   `apt-get install`). The number is measured in the layer tars, not estimated,
   and `--fix` applies it. It counts file bytes: the 512-byte tar header of
@@ -431,10 +433,10 @@ JSON report shows what applied. See [SECURITY.md](SECURITY.md).
 node tests/node.js                  # unit tests: no install step, no network, no docker
 node tools/check-types.mjs          # the JSDoc typedefs still name the keys the code writes
 node tests/node.js --filter tar     # tests whose name contains "tar"
-node tools/corpus.mjs               # 101 real images (needs docker and the network)
+node tools/corpus.mjs               # 111 real images (needs docker and the network)
 ```
 
-`corpus/` holds 101 Dockerfiles in three groups: images that are mostly
+`corpus/` holds 111 Dockerfiles in three groups: images that are mostly
 avoidable bytes, images with one small fault, and images built the way an
 expert would build them. `tools/corpus.mjs` builds each one, runs reslim on
 it and checks that it found what is there and nothing that is not: an image
@@ -444,7 +446,9 @@ by the predicted number of bytes, that every remaining file has the same
 content, owner and mode, and that a second run finds nothing left.
 
 The corpus runs weekly and on demand (`.github/workflows/corpus.yml`), and
-is run by hand before a release is tagged. The last full run passed 101 of 101. Five
+is run by hand before a release is tagged. The last full run
+passed 109 of 111 from a warm Docker cache; the other two, whose cached
+originals held older packages than a fresh build gets, passed when built fresh. Five
 cases are marked as known limits: what they contain is only avoidable if one
 knows what the image is for.
 

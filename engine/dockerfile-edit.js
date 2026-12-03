@@ -70,12 +70,22 @@ function earlyEnd(texts) {
     }
     for (const seg of segments) {
       const an = analyzeSegment(seg, true);
-      const name = an.program?.text ?? null;
-      if (name === null) continue;
+      let words = an.program === null ? [] : [an.program, ...an.args].map((w) => w.text);
+      // `command exit 0` and `builtin exit 0` are `exit 0`; `command -v x` only looks x up.
+      while (words[0] === 'command' || words[0] === 'builtin') {
+        words = words.slice(1);
+        while (words[0] === '-p' || words[0] === '--') words = words.slice(1);
+      }
+      if (words.length === 0) continue;
+      const name = words[0];
+      // A command a variable or a substitution names may be any of these; one with a path is a program.
+      if (/[$`]/.test(name) && !name.includes('/')) return name;
       if (name === 'exit') {
-        if (an.args.length === 1 && /^0*[1-9]\d*$/.test(an.args[0].text)) continue;
+        if (words.length === 2 && /^0*[1-9]\d*$/.test(words[1])) continue;
         return 'exit';
       }
+      // Under `set -n` nothing more runs; an alias may stand for any of these.
+      if (name === 'alias' || (name === 'set' && words.some((t) => /^-[A-Za-z]*n/.test(t) || t === 'noexec'))) return name;
       if (['exec', 'return', 'logout', 'trap', 'eval', 'source', '.'].includes(name)) return name;
       if (name === 'kill' && an.args.some((w) => /\$(?:\$|\{\$\}|\{?PPID\b)/.test(w.text))) return 'kill $$';
     }
@@ -183,11 +193,13 @@ export function applyEdits(model, ops) {
     for (const sub of s.subs) {
       // Only a command is rewritten. The same words inside a quoted string or a here-document
       // are data (a script being written out, an argument of `sh -c`): the edit is refused.
-      const data = quotedRanges(body);
+      const data = quotedRanges(body); // in order, as the matches are
+      let k = 0;
       const next = body.replace(sub.pattern, (...m) => {
         const at = m[m.length - 2];
         const text = m[0];
-        if (data.some(([from, to]) => at < to && at + text.length > from)) {
+        while (k < data.length && data[k][1] <= at) k++;
+        if (k < data.length && at + text.length > data[k][0]) {
           throw new EditError(`line ${ins.lineStart}: the text to change also occurs inside a quoted string`);
         }
         return text.replace(sub.pattern, sub.with);
@@ -326,7 +338,9 @@ export function applyEdits(model, ops) {
     line = c.lineEnd + 1;
   }
   for (; line <= lines.length; line++) out.push(lines[line - 1]);
+  // What whole lines turn into is not checked edit by edit, so they go alone.
   plan.free = lineOps.length > 0;
+  if (plan.free && (lineOps.length > 1 || state.size > 0 || merges.length > 0)) throw new EditError('a change of whole lines cannot be combined with another');
   return { text: out.join('\n'), changes, dockerignore, plan };
 }
 
@@ -345,7 +359,9 @@ export function verify(model, ops, result) {
   const errors = (m) => m.issues.filter((i) => i.severity === 'error').length;
   if (errors(next) > errors(model)) return 'the edited Dockerfile has a parse error';
   const { plan } = result;
-  if (plan.free) return null; // whole-line replacements are checked by their own rule
+  // Whole lines are checked by their own rule, and alone (applyEdits); they must still split.
+  const unsplit = (m) => m.instructions.filter((i) => i.keyword === 'RUN' && i.form === 'shell' && i.commands === null).length;
+  if (plan.free) return unsplit(next) > unsplit(model) ? 'an edited RUN no longer splits into commands' : null;
   const newIndex = new Map();
   const absorbed = new Map();
   for (const g of plan.groups) for (const m of g.members) if (m !== g.first) absorbed.set(m, g.first);

@@ -646,3 +646,15 @@ test('tar-reader: PAX global headers are metadata, as in Go; invalid PAX values 
   assert.deepEqual(pax.slice(0, 20).map((w) => w.details.key), Array(20).fill('mtime'));
   assert.deepEqual(pax[20].details, { unlisted: 10 });
 });
+
+test('tar-reader: a PAX 1.0 sparse map number that is not decimal digits is refused', async () => {
+  const consume = async (bytes) => { for await (const e of readTar(new Blob([bytes]).stream())) await collect(e.body); };
+  for (const count of ['0x1', '1e0', ' 1', '+1']) {
+    const map = new TextEncoder().encode(`${count}\n0\n4\n`);
+    const body = concatBytes([padded(map), new TextEncoder().encode('data')]);
+    await assert.rejects(consume(concatBytes([sparse10Head(body.length, 4), padded(body), new Uint8Array(1024)])), { code: 'NOT_A_TAR' }, count);
+  }
+  const map = new TextEncoder().encode('1\n0\n4\n');
+  const body = concatBytes([padded(map), new TextEncoder().encode('data')]);
+  await consume(concatBytes([sparse10Head(body.length, 4), padded(body), new Uint8Array(1024)]));
+});

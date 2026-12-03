@@ -133,7 +133,9 @@ test('dockerfile-edit: two edits on the same lines are refused, the input model 
   const m = D('FROM a\nRUN a\nRUN b\n');
   const before = m.text;
   assert.throws(() => applyEdits(m, [{ op: 'lines', lineStart: 2, lineEnd: 3, text: 'RUN c' }, { op: 'append', ins: 1, command: 'x' }]),
-    { message: /same lines/ });
+    { message: /same lines|whole lines/ });
+  assert.throws(() => applyEdits(m, [{ op: 'lines', lineStart: 3, lineEnd: 3, text: 'RUN c' }, { op: 'append', ins: 1, command: 'x' }]), { message: /whole lines/ });
+  assert.match(rewriteOf(m, [{ op: 'lines', lineStart: 3, lineEnd: 3, text: 'RUN npm ci &&& (' }]).error, /no longer splits/);
   assert.equal(m.text, before);
 });
 
@@ -181,7 +183,8 @@ test('dockerfile-edit: no edit writes a RUN of more words than the host lets --f
 test('dockerfile-edit: nothing is appended to, or merged after, a RUN that may end early (exit 0, exec, trap, …)', () => {
   const run = (body) => D(`FROM a\nRUN ${body}\n`).instructions[1];
   for (const body of ['apt-get update && exit 0', 'make && exit', 'a && exit $rc', 'exec nginx', 'trap "rm -f /x" EXIT && a', 'eval "$CMD"',
-    '. /etc/profile && a', 'source x.sh', 'a && kill $$', 'a && return 0']) {
+    '. /etc/profile && a', 'source x.sh', 'a; command exit 0', 'a; command -- exit 0', 'a; command -p exit', 'a; builtin exit',
+    'c=exit; $c 0', 'a; "$c" 0', 'a; `echo exit`', 'a; command exec b', 'set -n; a', 'set -o noexec; a', 'alias a=exit; a', 'a && kill $$', 'a && return 0']) {
     assert.ok(endsEarly(run(body)) !== null, body);
     assert.match(rewriteOf(D(`FROM a\nRUN ${body}\n`), [{ op: 'append', ins: 1, command: 'rm -rf /x' }]).error ?? '', /may end it before/, body);
     assert.match(rewriteOf(D(`FROM a\nRUN ${body}\nRUN b\n`), [{ op: 'merge', from: 1, to: 2 }]).error ?? '', /may end it before/, body);
@@ -189,7 +192,8 @@ test('dockerfile-edit: nothing is appended to, or merged after, a RUN that may e
   // Inside a compound command too (such a RUN is not edited at all, but the test holds).
   assert.equal(endsEarly(run('if a; then exit 0; fi')), 'exit');
   // `exit 1` fails the build with or without what follows; `sh -c 'exit 0'` ends only that shell.
-  for (const body of ['a || exit 1', 'test -f /x || exit 2', 'sh -c "exit 0" && a', 'kill 1 || true', 'echo exit']) {
+  for (const body of ['a || exit 1', 'test -f /x || exit 2', 'sh -c "exit 0" && a', 'kill 1 || true', 'echo exit', 'command -v exit', 'a || command exit 1',
+    '$HOME/bin/a b', 'set -eux && a']) {
     assert.equal(endsEarly(run(body)), null, body);
     assert.ok(rewriteOf(D(`FROM a\nRUN ${body}\n`), [{ op: 'append', ins: 1, command: 'rm -rf /x' }]).rewrites, body);
   }

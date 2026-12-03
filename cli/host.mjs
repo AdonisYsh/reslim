@@ -28,7 +28,7 @@ import { lstat, open } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parseDockerfile } from '../engine/dockerfile.js';
 import { nameMatcher, pathMatcher } from '../engine/path-glob.js';
-import { installCommand, runSegments } from '../engine/shell-words.js';
+import { installCommand, runSegments, unpackedArgs } from '../engine/shell-words.js';
 import { InputError, findEngine, inspectBase, isImageReference, readTextFile, saveImage, writeFileAtomic } from './acquire.mjs';
 
 /**
@@ -284,14 +284,16 @@ const INSERTED = [
   [String.raw`poetry[ \t]+install`, '--without dev'],
   [String.raw`pdm[ \t]+install`, '--prod'],
 ].map(([command, flag, tail]) => {
+  // As DEV_SUBS: only where nothing but the tail, an option or the end of the command follows.
+  const end = tail === undefined ? '' : String.raw`(?=[ \t\\]*(?:$|&&|;|\|\||--))`;
   const flags = String.raw`(?:[ \t]+${flag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=[ \t\\]|$))`;
   return {
     flag,
     strip: tail === undefined
       ? [new RegExp(String.raw`((?:^|[\s;&|(])${command})${flags}+`, 'g'), '$1']
-      : [new RegExp(String.raw`((?:^|[\s;&|(])${command})${flags}*(?:([ \t]+${tail})${flags}*)?`, 'g'), '$1$2'],
+      : [new RegExp(String.raw`((?:^|[\s;&|(])${command})${flags}*(?:([ \t]+${tail})${flags}*)?${end}`, 'g'), '$1$2'],
     // Every occurrence of the command, with the run of its flags that follows it (none or more).
-    each: new RegExp(String.raw`(?:^|[\s;&|(])${command}${flags}*${tail === undefined ? '' : String.raw`(?:[ \t]+${tail}${flags}*)?`}`, 'g'),
+    each: new RegExp(String.raw`(?:^|[\s;&|(])${command}${flags}*${tail === undefined ? '' : String.raw`(?:[ \t]+${tail}${flags}*)?`}${end}`, 'g'),
   };
 });
 const INSERTED_FLAGS = INSERTED.map((x) => x.strip);
@@ -381,12 +383,10 @@ export const VCS_DIRS = Object.freeze(['.git', '.svn', '.hg', '.bzr']);
 /** The lines a fix adds to .dockerignore, and nothing else. */
 export const IGNORE_LINES = Object.freeze(VCS_DIRS.map((k) => `**/${k}`));
 
-// The archives engine/junk.js finds ('source-archives'), and the programs engine/rules.js
-// removeArchive reads their names from (UNPACKERS): a fix removes an archive only when an argument
-// of one of these in the same RUN names it. A change there must be made here as well.
+// The archives engine/junk.js finds ('source-archives'), which a fix removes only when a command
+// of the same RUN that unpacks it (unpackedArgs, shared with engine/rules.js) names it. A change there must be made here as well.
 export const ARCHIVE_SUFFIXES = Object.freeze(['.tar', '.tar.gz', '.tgz', '.tar.xz', '.txz', '.tar.bz2', '.tbz2', '.tar.zst',
   '.deb', '.rpm', '.apk', '.whl', '.gem', '.crate']);
-export const UNPACKERS = Object.freeze(['tar', 'bsdtar', 'unzip', 'gunzip', 'dpkg', 'rpm', 'apk', 'pip', 'pip3', 'gem', 'unxz', '7z']);
 const isArchive = (path) => ARCHIVE_SUFFIXES.some((s) => path.endsWith(s));
 
 // The directories right under / (and the other usual ones): `strip` of a directory is no binary.
@@ -519,7 +519,7 @@ const toolchainPackage = nameMatcher([...TOOLCHAIN_PACKAGES, ...TOOLCHAIN_PATH_O
 function unpacked(o) {
   const out = new Set();
   for (const s of runSegments(o)) {
-    for (const an of s.pipeline) if (UNPACKERS.includes(an.programName)) for (const w of an.args) out.add(w.text);
+    for (const an of s.pipeline) for (const t of unpackedArgs(an)) out.add(t);
   }
   return out;
 }
@@ -797,7 +797,9 @@ function chownRunsOf(model) {
  * data to check that against: a COPY of /etc/app/key right before `chmod -R 755 /app` may take
  * --chmod=755 here. Getting there needs a compromised analysis, and the flag can then only carry
  * the owner or mode of the recursive chown/chmod right after the COPY in its stage, the one the
- * same fix reduces: an owner or mode that chown already gives the files it names.
+ * same fix reduces: an owner or mode that chown already gives the files it names. The reduced chown
+ * also no longer reaches files under its targets that the COPY did not write, which the rule rules
+ * out from the image and the host cannot.
  */
 function flagged(o, n, chowns) {
   if ((o.keyword !== 'COPY' && o.keyword !== 'ADD') || n.keyword !== o.keyword) return null;

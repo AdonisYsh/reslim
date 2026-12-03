@@ -198,6 +198,13 @@ test('supervise: a signal or --timeout while the system is still being probed en
       assert.ok(Date.now() - begun < 2000, `${Date.now() - begun} ms`);
       assert.deepEqual(await sandboxesIn(box.dir), []);
     });
+    // The real probes, stopped by --timeout: the run waits for them to remove what they made.
+    await withTmpdir(box.dir, async () => {
+      for (const limit of ['0.01', '0.03', '0.05']) {
+        assert.equal(await supervise([box.path('image.tar'), '--timeout', limit], { stdout: sink(), stderr: sink() }), 3, limit);
+        assert.deepEqual(await sandboxesIn(box.dir), [], limit);
+      }
+    });
     // The probes themselves stop, their processes killed: they reject (what they saw then says nothing), and leave nothing.
     const controller = new AbortController();
     const probing = probeLinks({ parent: box.dir, options: () => ['-e', 'setInterval(() => {}, 1000)', '--'], ms: 60_000, signal: controller.signal });

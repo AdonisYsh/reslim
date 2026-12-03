@@ -38,6 +38,8 @@ covered and may change in any release.
   entry is not counted) and can be applied to the Dockerfile with `--fix`;
   every rewrite is re-parsed and checked before it is written, and one that
   cannot be verified is a review item.
+- A safe saving under 16 KiB and under 1% of the image is left out, unless the
+  small ones of its rule are over either together.
 - Rules for package-manager indexes and caches (apt, apk, dnf/yum/zypper,
   pip, uv, poetry, npm, yarn, pnpm, Go, Cargo, Maven, Gradle, Composer,
   ccache), `.git` in the image, archives left beside what was unpacked from
@@ -48,14 +50,17 @@ covered and may change in any release.
   `ENTRYPOINT`, `SHELL`, `MAINTAINER` and `ONBUILD` may sit between, and the
   COPY and the chown are in one stage), else a review item; `clean-apt-same-run`, `clean-apk-cache` and `clean-rpm-cache`
   treat any later command of that package manager (`apt-cache`, `apk search`,
-  `repoquery`, …), a mention of the index directory, or a program whose steps
+  `repoquery`, …), a mention of the index directory
+  (by a relative path too), a command that copies or archives a directory above
+  it, or a program whose steps
   the Dockerfile does not show (a script, `sh file`, `curl … | sh`, `make`,
   `ninja`, `cmake --build`) as a reader, merge it into the downloading `RUN`
   when they can, and give no rewrite when another stage reads or copies the
   index; an `ONBUILD` trigger or a `CMD`, `ENTRYPOINT` or `HEALTHCHECK` that
   runs the tool makes the advice a review item. A merge refuses members that
   may end the shell early (`exit`, `exec`, `return`, `trap`, `eval`, `source`,
-  `.`, `kill $$`); `cache-mount` gives a review item instead
+  `.`, `kill $$`, also behind `command` or `builtin`, `alias`, `set -n`, or a
+  command a variable names); `cache-mount` gives a review item instead
   of removing a cache that a later step resolves packages from, or that holds
   build output (`~/.m2/repository`, `~/.gradle/caches`; in a cache mount too),
   or when the image's start command or an `ONBUILD` trigger may use it; cache

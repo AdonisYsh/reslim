@@ -181,8 +181,12 @@ shell, no package manager.
   the requests are not taken one at a time.
 - The host cannot check that a recursive `chown` covers what the flagged
   `COPY` writes: that needs image data, which only the analysis has. A
-  compromised analysis could at most give a `COPY` right before such a
-  `chown` that `chown`'s owner and mode.
+  compromised analysis could give a `COPY` right before such a `chown` that
+  `chown`'s owner and mode, and make the `chown` not recursive, so files under
+  its targets that the `COPY` did not write keep their owner.
+- The report a `workflow_run` job posts (`.github/workflows/pr-report.yml`) was
+  written by the pull request's own run. reslim escapes what it prints, but that
+  run can replace the file: the comment may hold any Markdown its author chose.
 - `--pull-base` decides from the reference's spelling, without DNS, whether a
   registry is local or private. A registry name whose DNS points at a private
   address is not caught. Name such a base with `--base` only if you mean it.

@@ -1,7 +1,7 @@
 // engine/dockerfile-edit.js: edit operations, their verification and joint application.
 
 import { test, assert } from './runner.js';
-import { parseDockerfile } from '../engine/dockerfile.js';
+import { parseDockerfile, SplitCache } from '../engine/dockerfile.js';
 import { RUN_WORDS_MAX, applyAll, applyEdits, editableRun, endsEarly, rewriteOf } from '../engine/dockerfile-edit.js';
 
 const D = (text) => parseDockerfile(text);
@@ -193,4 +193,32 @@ test('dockerfile-edit: nothing is appended to, or merged after, a RUN that may e
     assert.equal(endsEarly(run(body)), null, body);
     assert.ok(rewriteOf(D(`FROM a\nRUN ${body}\n`), [{ op: 'append', ins: 1, command: 'rm -rf /x' }]).rewrites, body);
   }
+});
+
+test('dockerfile-edit: a parse with kept shell splits equals one without, across edits, shells and heredocs', () => {
+  const pieces = ['RUN a && b; c', 'RUN a && ; b', 'RUN <<EOF\na && b\nc\nEOF', 'RUN a && b \\\n # note\n | c', 'RUN if x; then y; fi',
+    'SHELL ["powershell", "-c"]', 'SHELL ["/bin/bash", "-c"]', 'RUN cat <<EOF >f && a\nx && y\nEOF', 'RUN a\\\n && b', 'FROM alpine AS s',
+    'RUN echo "<<EOF" && b', 'RUN ["a", "b"]', 'COPY <<E /x\na && b\nE', 'RUN a "unterminated', 'ONBUILD RUN a && b',
+    'RUN <<EOF\na && b', 'RUN __proto__ && constructor'];
+  const splits = new SplitCache();
+  let seed = 7;
+  const next = (n) => (seed = (seed * 1103515245 + 12345) % 2147483648) % n;
+  const rest = [];
+  for (let k = 0; k < 400; k++) {
+    if (rest.length > 12) rest.splice(next(rest.length), 2);
+    rest.splice(next(rest.length + 1), 0, pieces[next(pieces.length)]);
+    const text = ['FROM debian', ...rest].join('\n');
+    assert.deepEqual(parseDockerfile(text, splits), parseDockerfile(text));
+  }
+});
+
+test('dockerfile-edit: kept shell splits are those of the last parse only, and no parse changes another', () => {
+  const splits = new SplitCache();
+  const one = parseDockerfile('FROM a\nRUN x && y\nRUN p && q\n', splits);
+  const two = parseDockerfile('FROM a\nRUN x && y\n', splits);
+  assert.equal(splits.last.size, 1);
+  assert.equal(splits.now.size, 0);
+  two.instructions[1].commands[0].text = 'changed';
+  assert.equal(one.instructions[1].commands[0].text, 'x');
+  assert.equal(parseDockerfile('FROM a\nRUN x && y\n', splits).instructions[1].commands[0].text, 'x');
 });

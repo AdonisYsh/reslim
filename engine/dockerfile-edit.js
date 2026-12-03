@@ -32,7 +32,7 @@
 // original commands plus one per append). This is what catches an append that
 // lands inside a trailing `# comment`, or a merge that changes the splitting.
 
-import { parseDockerfile } from './dockerfile.js';
+import { parseDockerfile, SplitCache } from './dockerfile.js';
 import { analyzeSegment, tokenize } from './shell-words.js';
 
 export class EditError extends Error {}
@@ -52,7 +52,15 @@ export const RUN_WORDS_MAX = 20_000;
  * @returns {string|null} the command's name
  */
 export function endsEarly(ins) {
-  const texts = Array.isArray(ins.commands) ? ins.commands.map((c) => c.text) : [ins.args ?? ''];
+  if (!Array.isArray(ins.commands)) return earlyEnd([ins.args ?? '']);
+  // Asked again for each combination of edits (applyAll); the parsed commands do not change.
+  if (!earlyEnds.has(ins.commands)) earlyEnds.set(ins.commands, earlyEnd(ins.commands.map((c) => c.text)));
+  return earlyEnds.get(ins.commands);
+}
+
+const earlyEnds = new WeakMap();
+
+function earlyEnd(texts) {
   for (const text of texts) {
     let segments;
     try {
@@ -322,12 +330,18 @@ export function applyEdits(model, ops) {
   return { text: out.join('\n'), changes, dockerignore, plan };
 }
 
+// The shell splits kept between the verifications of one model's edits: one edit changes a few
+// RUNs of a file that may hold thousands.
+const splitsOf = new WeakMap();
+
 /**
  * Re-parses the edited text and checks it against what the edits meant.
  * @returns {string|null} the reason it failed, or null
  */
 export function verify(model, ops, result) {
-  const next = parseDockerfile(result.text);
+  let splits = splitsOf.get(model);
+  if (splits === undefined) splitsOf.set(model, splits = new SplitCache());
+  const next = parseDockerfile(result.text, splits);
   const errors = (m) => m.issues.filter((i) => i.severity === 'error').length;
   if (errors(next) > errors(model)) return 'the edited Dockerfile has a parse error';
   const { plan } = result;

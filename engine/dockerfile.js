@@ -96,23 +96,51 @@ const SPLIT_BAIL_WORDS = new Set(['if', 'case', 'for', 'while', 'until', 'functi
 const PROGRAM_NULL_WORDS = new Set(['!', 'time', 'coproc', '[[']);
 
 /**
+ * The shell splits of one parse, for the next parse of nearly the same text (the verification of
+ * each edit parses the whole edited file). A split depends on the script alone, so a parse with
+ * this cache gives what one without it gives. It holds what the last parse used and nothing else.
+ */
+export class SplitCache {
+  constructor() {
+    this.last = new Map();
+    this.now = new Map();
+  }
+
+  split(script, byLine) {
+    const key = `${byLine ? 'l' : 'o'}${script}`;
+    const found = this.now.get(key) ?? this.last.get(key) ?? splitCommands(script, byLine);
+    this.now.set(key, found);
+    return found;
+  }
+
+  /** Ends a parse: what it did not use is dropped. */
+  turn() {
+    this.last = this.now;
+    this.now = new Map();
+  }
+}
+
+/**
  * @param {string} text
+ * @param {SplitCache|null} [splits]  splits kept from an earlier parse
  * @returns {import('./types.js').DockerfileModel}
  */
-export function parseDockerfile(text) {
+export function parseDockerfile(text, splits = null) {
   const src = text.startsWith('\uFEFF') ? text.slice(1) : text;
   const lines = src === '' ? [] : src.split('\n').map((l) => (l.endsWith('\r') ? l.slice(0, -1) : l));
   if (src.endsWith('\n')) lines.pop();
 
-  const p = new Parser(text, lines);
+  const p = new Parser(text, lines, splits);
   p.readDirectives();
   p.readInstructions();
+  splits?.turn();
   return p.finish();
 }
 
 class Parser {
-  constructor(text, lines) {
+  constructor(text, lines, splits) {
     this.text = text;
+    this.splits = splits;
     this.lines = lines;
     this.escapeChar = null;
     this.escape = '\\';
@@ -290,6 +318,7 @@ class Parser {
 
   readHeredocs(line, lineStart, next, out, problems) {
     const { lines } = this;
+    if (!line.includes('<<')) return next;
     for (const word of rawWords(line)) {
       const m = HEREDOC_WORD.exec(word);
       if (!m || m[3] === '') continue;
@@ -442,7 +471,7 @@ class Parser {
       }
     }
 
-    const result = splitShell(script, byLine);
+    const result = this.splits === null ? splitCommands(script, byLine) : this.splits.split(script, byLine);
     if (result.bail) {
       uncertain(result.bail);
       return;
@@ -455,7 +484,7 @@ class Parser {
       index,
       text: c.text,
       joiner: index === 0 ? null : c.joiner,
-      program: programOf(c.text),
+      program: c.program,
     }));
   }
 
@@ -689,6 +718,13 @@ const WORD_AHEAD = /[^\s;&|()<>'"`\\$]+/y;
 const SUBSTITUTION_WORD_START = /[\s;&|()`]/;
 // `case WORD in`: a plain word "case" (e.g. `echo case`) is not the construct.
 const CASE_START = /^case\s+\S+\s+in(?=[\s;)`]|$)/;
+
+/** splitShell with the program of each command. */
+function splitCommands(script, byLine) {
+  const result = splitShell(script, byLine);
+  if (!result.bail) for (const c of result.commands) c.program = programOf(c.text);
+  return result;
+}
 
 /**
  * Splits a POSIX shell script into commands.

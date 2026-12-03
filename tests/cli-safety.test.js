@@ -1115,19 +1115,20 @@ test('cli: the work directory of the in-process main() is one sweep() never take
   if (!isNode) t.skip('Node only');
   const { mkdir, mkdtemp, rm, stat, writeFile } = await import('node:fs/promises');
   const { tmpdir } = await import('node:os');
-  const { join } = await import('node:path');
+  const { basename, dirname, join } = await import('node:path');
   const { makeWorkdir } = await import('../cli/acquire.mjs');
   const { sweep } = await import('../cli/supervise.mjs');
   const parent = await mkdtemp(join(tmpdir(), 'reslim-test-'));
   const saved = process.env.TMPDIR;
   try {
+    // Windows takes its temporary directory from TEMP and TMP, not TMPDIR: the directory's own parent is swept below.
     process.env.TMPDIR = parent;
     const work = await makeWorkdir();
-    assert.equal(work.dir.startsWith(join(parent, 'reslim-main-')), true, work.dir);
+    assert.equal(basename(work.dir).startsWith('reslim-main-'), true, work.dir);
     // Not a name sweep() goes by, so that even an owner file for a dead process in it does not get it removed.
     await mkdir(join(work.dir, 'work'));
     await writeFile(join(work.dir, 'owner.json'), JSON.stringify({ pid: 2 ** 22 + 1, host: 'x', pidns: null, started: 0, until: 1 }));
-    assert.deepEqual(await sweep(parent, Date.now() + 10 ** 9), []);
+    assert.equal((await sweep(dirname(work.dir), Date.now() + 10 ** 9)).includes(work.dir), false);
     assert.ok((await stat(work.dir)).isDirectory());
     await work.cleanup();
     await assert.rejects(() => stat(work.dir), /ENOENT/);

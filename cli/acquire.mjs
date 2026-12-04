@@ -12,7 +12,7 @@
 
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { constants as fsConstants, createReadStream, createWriteStream } from 'node:fs';
+import { createReadStream, createWriteStream } from 'node:fs';
 import { lstat, mkdtemp, open, readFile, readdir, realpath, rename, rm, stat, statfs, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, posix, win32 } from 'node:path';
@@ -703,21 +703,12 @@ export async function writeFileAtomic(target, text, { follow = true } = {}) {
     fh = await open(tmp, 'wx', mode);
   } catch (e) {
     if (!['EACCES', 'EPERM', 'EROFS'].includes(e.code)) throw e;
-    await unchanged();
-    // O_NOFOLLOW is not there on Windows: there the check just made is the only one.
-    const direct = await open(real, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | (fsConstants.O_NOFOLLOW ?? 0), mode)
-      .catch((err) => {
-        throw err?.code === 'ELOOP' ? refuse('it has become a symbolic link') : err;
-      });
-    try {
-      await direct.writeFile(text);
-      await direct.sync();
-    } finally {
-      await direct.close();
-    }
-    return;
+    // Written in place instead, a run stopped mid-write would leave part of the file.
+    throw refuse(`no new file can be made in ${dir} (${e.code}): the file is written beside itself and renamed over, so that a stopped run never leaves part of it`);
   }
   try {
+    // The mode the file had, whatever the umask takes off at creation (group write).
+    await fh.chmod(mode);
     await fh.writeFile(text);
     await fh.sync();
     await fh.close();

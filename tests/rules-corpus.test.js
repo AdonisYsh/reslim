@@ -562,11 +562,13 @@ test('rules: a later RUN that runs a program this file does not show is merged a
   for (const run of ['/opt/venv/bin/pip install flask', './gradlew build', 'node build.js', 'npm run build', '/usr/bin/env python3 x.py', 'python3 -m venv /v',
     'apt-get update && ./install.sh']) {
     const r2 = await later(run);
-    assert.deepEqual([r2.level, r2.rewrite.replacement], ['safe', 'RUN apt-get update \\\n && rm -rf /var/lib/apt/lists/*'], run);
+    // A later refresh downloads the lists again into its own layer: it ends with the cleanup too.
+    const again = run.startsWith('apt-get update') ? `\nRUN ${run} \\\n && rm -rf /var/lib/apt/lists/*` : '';
+    assert.deepEqual([r2.level, r2.rewrite.replacement], ['safe', `RUN apt-get update \\\n && rm -rf /var/lib/apt/lists/*${again}`], run);
   }
   // With nothing after it, the evidence says what was looked at and what not.
   const alone = (await advise('FROM base:1\nRUN apt-get update\n', [update])).one('clean-apt-same-run');
-  assert.ok(alone.evidence.some((e) => /^No later step of this Dockerfile reads the lists: .*Not looked into: a script file the image runs when it starts/.test(e)), alone.evidence.join(' / '));
+  assert.ok(alone.evidence.some((e) => /^No later step of this Dockerfile reads the lists: .*The script a CMD or ENTRYPOINT names was read when the image holds it as text; not looked into: what it runs in turn/.test(e)), alone.evidence.join(' / '));
 });
 
 test('rules: an ONBUILD trigger or a start command that reads the index keeps its cleanup a review item', async () => {
@@ -591,8 +593,18 @@ test('rules: an ONBUILD trigger or a start command that reads the index keeps it
   const fresh = await advise('FROM base:1\nRUN apt-get update\nRUN apt-get update && apt-get install -y hello\nCMD ["sh", "-c", "apt-get install -y x"]\n',
     [update, ['RUN /bin/sh -c apt-get update && apt-get install -y hello', (b) => b.file('var/lib/apt/lists/other_Packages', 'M'.repeat(5000)).file('usr/bin/hello', 'h')],
       ['CMD ["sh" "-c" "apt-get install -y x"]', null]]);
+  // audit 14 (apt-refresh-later): but that refresh downloads the lists again into its own layer, and
+  // the start command reads those: removed from the first RUN alone, the bytes only move.
   const first = fresh.recommendations.find((x) => x.rule === 'clean-apt-same-run' && x.instructions[0] === 1);
-  assert.equal(first.level, 'safe');
+  assert.equal(first.level, 'review');
+  assert.ok(first.evidence.some((e) => /the RUN on line 3 downloads the package lists again into its own layer/.test(e)), first.evidence.join(' / '));
+  // With nothing reading after it, the refresh ends with the cleanup as well.
+  const twice = await advise('FROM base:1\nRUN apt-get update && apt-get install -y jq\nRUN apt-get update && apt-get install -y tree\n',
+    [['RUN /bin/sh -c apt-get update && apt-get install -y jq', (b) => b.file(LISTS, 'L'.repeat(5000)).file('usr/bin/jq', 'j')],
+      ['RUN /bin/sh -c apt-get update && apt-get install -y tree', (b) => b.file('usr/bin/tree', 't')]]);
+  const t = twice.one('clean-apt-same-run');
+  assert.deepEqual([t.level, t.rewrite.replacement], ['safe',
+    'RUN apt-get update && apt-get install -y jq \\\n && rm -rf /var/lib/apt/lists/*\nRUN apt-get update && apt-get install -y tree \\\n && rm -rf /var/lib/apt/lists/*']);
   const plain = await advise('FROM base:1\nRUN apt-get update\nCMD ["/app"]\n', [update, ['CMD ["/app"]', null]]);
   assert.equal(plain.one('clean-apt-same-run').level, 'safe');
 });
@@ -776,7 +788,7 @@ test('rules: ~/.m2/repository is a download cache when the RUN only fetches and 
   const bound = await advise('FROM base:1\nRUN mvn package\n', [['RUN /bin/sh -c mvn package', (b) => b.file('root/.m2/repository/org/a/1.0/a-1.0.bin', 'J'.repeat(40000))
     .file('root/.m2/repository/org/a/maven-metadata-local.xml', 'x').file('usr/bin/mvn', 'x')]]);
   assert.equal(bound.one('cache-mount').level, 'review');
-  for (const cmd of ['mvn install', 'mvn clean deploy', 'mvn install:install-file -Dfile=a', 'mvn package && ./x.sh', 'mvn package && timeout 9 mvn install', "mvn package && bash -c 'mvn install'", 'mvn package && echo . | xargs mvn install', 'MAVEN_ARGS=install mvn package', 'mvn package && cp target/a.jar /root/.m2/repository/a.jar', 'mvn package && tee x < y', 'mvn -f pom.xml install']) assert.equal(await level(cmd), 'review', cmd);
+  for (const cmd of ['mvn install', 'mvn clean deploy', 'mvn install:install-file -Dfile=a', 'mvn package && ./x.sh', 'mvn package && timeout 9 mvn install', "mvn package && bash -c 'mvn install'", 'mvn package && echo . | xargs mvn install', 'MAVEN_ARGS=install mvn package', 'mvn package && cp target/a.jar /root/.m2/repository/a.jar', 'mvn package && tee x < y', 'mvn package && echo x > /root/.m2/repository/org/a/1.0/a-1.0.pom', 'mvn package && cd /root/.m2/repository && echo x > a', 'mvn package && java -cp /opt/i.jar Installer', 'mvn -f pom.xml install']) assert.equal(await level(cmd), 'review', cmd);
 });
 
 test('rules: a package cache a COPY brings in, and Bundler\'s gems, are review findings without a rewrite', async () => {
@@ -784,4 +796,81 @@ test('rules: a package cache a COPY brings in, and Bundler\'s gems, are review f
   assert.deepEqual([copied.one('cache-mount').level, copied.one('cache-mount').rewrite, copied.one('cache-mount').prediction.bytes], ['review', null, 2_000_000]);
   const gems = await advise('FROM base:1\nRUN bundle install\n', [['RUN /bin/sh -c bundle install', (b) => b.file('usr/local/bundle/cache/rack-3.0.gem', 'G'.repeat(2_000_000)).file('usr/local/bundle/gems/rack-3.0/a.rb', 'x')]]);
   assert.deepEqual([gems.one('cache-mount').level, gems.one('cache-mount').rewrite], ['review', null]);
+});
+
+test('rules: copy-chown is not safe when the copied files include a setuid or setgid one', async () => {
+  for (const mode of [0o4755, 0o2755, 0o755]) {
+    const copied = (b) => b.file('app/a.bin', 'A'.repeat(300_000), { mode });
+    const chowned = (b) => b.file('app/a.bin', 'A'.repeat(300_000), { uid: 1000, gid: 1000, mode: mode & 0o777 });
+    const r = (await advise('FROM base:1\nCOPY a.bin /app/a.bin\nRUN chown -R 1000:1000 /app\n',
+      [['COPY a.bin /app/a.bin', copied], ['RUN /bin/sh -c chown -R 1000:1000 /app', chowned]])).one('copy-chown');
+    assert.equal(r.level, mode === 0o755 ? 'safe' : 'review', mode.toString(8));
+  }
+});
+
+test('rules: a cache directory an earlier layer already filled is neither mounted over nor removed as safe (audit 14)', async () => {
+  // base-held-npm-offline: a mount hides the cache the install reads offline.
+  const held = (b) => b.file('root/.npm/_cacache/content-v2/sha512/00/base', 'B'.repeat(1000));
+  const npm = (b) => b.file('root/.npm/_cacache/content-v2/sha512/aa/x', 'C'.repeat(200_000)).file('app/index.js', 'x');
+  const offline = await advise('FROM base:1\nCOPY cache /root/.npm/_cacache\nRUN npm install --offline left-pad\n',
+    [['COPY cache /root/.npm/_cacache', held], ['RUN /bin/sh -c npm install --offline left-pad', npm]]);
+  const m = offline.one('cache-mount');
+  assert.equal(m.level, 'review');
+  assert.match(m.breakage, /^\/root\/\.npm(?:\/_cacache)? already holds files of an earlier layer/);
+  // Without them the same RUN is safe.
+  const own = await advise('FROM base:1\nRUN npm install --offline left-pad\n', [['RUN /bin/sh -c npm install --offline left-pad', npm]]);
+  assert.equal(own.one('cache-mount').level, 'safe');
+  // base-held-pip-cache-r: `rm -rf` of the pip cache would take the earlier layer's file too.
+  const pipHeld = (b) => b.file('root/.cache/pip/base-held.bin', 'B'.repeat(1000));
+  const cache = (b) => b.file('root/.cache/pip/http-v2/0/d/0da2.body', 'C'.repeat(4000)).file('usr/lib/python3/site-packages/click/__init__.py', 'x');
+  const path = await advise('FROM base:1\nCOPY seed /root/.cache/pip\nRUN pip install /pkg\n',
+    [['COPY seed /root/.cache/pip', pipHeld], ['RUN /bin/sh -c pip install /pkg', cache]]);
+  const p = path.one('pip-no-cache-dir');
+  assert.deepEqual([p.level, p.rewrite], ['review', null]);
+  assert.ok(p.evidence.some((e) => /already holds files of an earlier layer/.test(e)), p.evidence.join(' / '));
+  // The option itself takes nothing away: still safe there.
+  const plain = await advise('FROM base:1\nCOPY seed /root/.cache/pip\nRUN pip install click\n',
+    [['COPY seed /root/.cache/pip', pipHeld], ['RUN /bin/sh -c pip install click', cache]]);
+  assert.deepEqual([plain.one('pip-no-cache-dir').level, plain.one('pip-no-cache-dir').rewrite.replacement], ['safe', 'RUN pip install --no-cache-dir click']);
+});
+
+test('rules: a pip install that built a wheel from source gets the cache removed, not --no-cache-dir (audit 14, pip-sdist-build)', async () => {
+  const built = (b) => b.file('root/.cache/pip/http-v2/0/d/0da2.body', 'C'.repeat(4000)).file('root/.cache/pip/wheels/ab/cd/six-1.17.0-py2.py3-none-any.whl', 'W'.repeat(3000))
+    .file('usr/lib/python3/site-packages/six.py', 'x');
+  const r = (await advise('FROM base:1\nRUN pip install --no-binary :all: six\n', [['RUN /bin/sh -c pip install --no-binary :all: six', built]])).one('pip-no-cache-dir');
+  assert.deepEqual([r.level, r.rewrite.replacement], ['safe', 'RUN pip install --no-binary :all: six \\\n && rm -rf /root/.cache/pip']);
+});
+
+test('rules: a start script the image holds is read for what it runs (audit 14, apt-entrypoint)', async () => {
+  const update = ['RUN /bin/sh -c apt-get update', (b) => b.file(LISTS, 'L'.repeat(5000))];
+  const withScript = async (text) => (await advise('FROM base:1\nRUN apt-get update\nCOPY entrypoint.sh /entrypoint.sh\nENTRYPOINT ["/entrypoint.sh"]\n',
+    [update, ['COPY entrypoint.sh /entrypoint.sh', (b) => b.file('entrypoint.sh', text, { mode: 0o755 })], ['ENTRYPOINT ["/entrypoint.sh"]', null]],
+    { config: { Entrypoint: ['/entrypoint.sh'], Cmd: null } })).one('clean-apt-same-run');
+  const reads = await withScript('#!/bin/sh\nset -e\napt-cache policy jq\nexec "$@"\n');
+  assert.deepEqual([reads.level, reads.rewrite], ['review', null]);
+  assert.ok(reads.evidence.some((e) => /the start script \/entrypoint\.sh reads the package lists when the container starts/.test(e)), reads.evidence.join(' / '));
+  assert.equal((await withScript('#!/bin/sh\nexec "$@"\n')).level, 'safe');
+  // A program (not text) is not read.
+  assert.equal((await withScript('\x7fELF\x00\x00apt-get')).level, 'safe');
+});
+
+test('rules: a later RUN that reaches the cache by a pattern, or runs inside it, reads it (audit 14 fuzz F1)', async () => {
+  const npm = (b) => b.file('root/.npm/_cacache/content-v2/sha512/aa/x', 'C'.repeat(200_000)).file('app/index.js', 'x');
+  const level = async (between, run) => (await advise(`FROM base:1\nRUN npm ci\n${between}RUN ${run}\n`,
+    [['RUN /bin/sh -c npm ci', npm], ...(between === '' ? [] : [[between.trim(), null]]), [`RUN /bin/sh -c ${run}`, (b) => b.file('app/dist.js', 'd')]])).one('cache-mount').level;
+  for (const run of ['ls /root/.n*/_cacache', 'cd /root/.n* && ls _cacache', 'cat /root/.npm/_cacache/index-v5/*/*', 'ls /root/[.]npm', 'du -s ~/.n*', 'cd ~/.npm && ls _cacache']) {
+    assert.equal(await level('', run), 'review', run);
+  }
+  assert.equal(await level('WORKDIR /root/.npm\n', 'ls _cacache'), 'review', 'WORKDIR inside the cache');
+  // A pattern elsewhere reads nothing of it.
+  for (const run of ['chmod +x /usr/local/bin/*', 'ls /app/*.js', 'rm -rf /root/.n*']) assert.equal(await level('', run), 'safe', run);
+});
+
+test('rules: an rm the RUN\'s user cannot finish in every directory of the cache is not proposed (audit 14 fuzz F7)', async () => {
+  const cache = (dirUid) => (b) => b.dir('home/app/', { uid: 1000, gid: 1000 }).dir('home/app/.npm/', { uid: 1000, gid: 1000 })
+    .dir('home/app/.npm/_cacache/', { uid: dirUid, gid: dirUid, mode: 0o755 })
+    .file('home/app/.npm/_cacache/x', 'C'.repeat(200_000), { uid: 1000, gid: 1000 });
+  const r = async (dirUid) => (await advise('FROM base:1\nUSER app\nRUN npm ci\n', [['USER app', null], ['RUN /bin/sh -c npm ci', cache(dirUid)]])).one('cache-mount');
+  assert.notEqual((await r(1000)).rewrite, null);
+  assert.equal((await r(0)).rewrite, null);
 });

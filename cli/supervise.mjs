@@ -96,7 +96,7 @@ import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { GUNZIP_FLOOR, GUNZIP_RATIO, SPOOL_FREE_MARGIN, stopEngines } from './acquire.mjs';
 import { WRITE_LIMITS, localHost, serve } from './host.mjs';
 import { SIGNAL_EXIT, failure, startup, stoppingSignals } from './main.mjs';
-import { DEFAULT_TIMEOUT_SECONDS, parseTimeout } from './options.mjs';
+import { DEFAULT_TIMEOUT_SECONDS, parseArgs, parseTimeout } from './options.mjs';
 import { SandboxError, grants, makePlan, stage } from './plan.mjs';
 import { guardLines, safeLog } from './safe-text.mjs';
 
@@ -105,14 +105,14 @@ const ENV_KEPT = ['NO_COLOR', 'FORCE_COLOR', 'TERM', 'COLORTERM', 'LANG', 'LC_AL
 
 /** The `--timeout` value on the command line, in seconds; the default when absent or malformed (a usage error says so). */
 export function timeoutOf(argv) {
-  let seconds = DEFAULT_TIMEOUT_SECONDS;
-  for (let i = 0; i < argv.length; i++) {
-    let value = null;
-    if (argv[i] === '--timeout') value = argv[i + 1] ?? null;
-    else if (argv[i].startsWith('--timeout=')) value = argv[i].slice('--timeout='.length);
-    if (value !== null && parseTimeout(value) !== null) seconds = parseTimeout(value);
+  // Read as the analysis reads the command line (a value of another option, or a word after `--`, is no --timeout).
+  let value;
+  try {
+    value = parseArgs(argv).timeout;
+  } catch {
+    return DEFAULT_TIMEOUT_SECONDS;
   }
-  return seconds;
+  return value === undefined ? DEFAULT_TIMEOUT_SECONDS : parseTimeout(value) ?? DEFAULT_TIMEOUT_SECONDS;
 }
 
 /**

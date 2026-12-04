@@ -368,9 +368,10 @@ action input).
   `curl … | sh`, `make`, `ninja`, `cmake --build`): such a `RUN` is merged into
   the cleanup when it can be, and otherwise the advice is a review item. It
   also checks `ONBUILD` triggers and the text of `CMD`, `ENTRYPOINT` and
-  `HEALTHCHECK`. It does not look inside the files those commands run: an image
-  whose start-up script installs packages or reads a build cache would find
-  them gone. Images built `FROM` the result must refresh the index
+  `HEALTHCHECK`, and reads the script they name when the image holds it as a
+  text file. It does not follow what that script runs in turn, or a compiled
+  program: an image whose start-up does install packages or read a build cache
+  that way would find them gone. Images built `FROM` the result must refresh the index
   (`apt-get update`) before they install.
 - **Cache mounts**: they persist on the builder and are shared between builds
   on that builder (BuildKit's design). On a self-hosted builder shared by

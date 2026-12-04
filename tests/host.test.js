@@ -1093,6 +1093,22 @@ test('host: the fix is written at its resolved path, never through a link at it 
     await writeFileAtomic(d.path('Dockerfile'), 'FROM a\n', { follow: false });
     assert.equal(readFileSync(d.path('Dockerfile'), 'utf8'), 'FROM a\n');
     assert.equal(statSync(d.path('Dockerfile')).mode & 0o777, 0o640);
+    // Group write too, which the umask takes off a new file (audit 14 F4).
+    chmodSync(d.path('Dockerfile'), 0o664);
+    await writeFileAtomic(d.path('Dockerfile'), 'FROM b\n', { follow: false });
+    assert.equal(statSync(d.path('Dockerfile')).mode & 0o777, 0o664);
+    // A directory no new file can be made in: refused, the file untouched, never written in place (audit 14 F5).
+    if (process.getuid?.() !== 0) {
+      mkdirSync(d.path('locked'));
+      writeFileSync(d.path('locked/Dockerfile'), 'FROM keep\n');
+      chmodSync(d.path('locked'), 0o555);
+      try {
+        await assert.rejects(writeFileAtomic(d.path('locked/Dockerfile'), 'FROM x\n', { follow: false }), { message: /no new file can be made in .*EACCES/ });
+        assert.equal(readFileSync(d.path('locked/Dockerfile'), 'utf8'), 'FROM keep\n');
+      } finally {
+        chmodSync(d.path('locked'), 0o755);
+      }
+    }
     await writeFileAtomic(d.path('new'), 'n\n', { follow: false });
     assert.equal(readFileSync(d.path('new'), 'utf8'), 'n\n');
     // Called as a symbolic link is followed (a Dockerfile that is a link): the file it leads to is

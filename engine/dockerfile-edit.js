@@ -52,7 +52,8 @@ export const RUN_WORDS_MAX = 20_000;
  * @returns {string|null} the command's name
  */
 export function endsEarly(ins) {
-  if (!Array.isArray(ins.commands)) return earlyEnd([ins.args ?? '']);
+  // Unsplit, the whole text is read, a heredoc's body too.
+  if (!Array.isArray(ins.commands)) return earlyEnd([ins.args ?? '', ...(ins.heredocs ?? []).map((h) => h.body)]);
   // Asked again for each combination of edits (applyAll); the parsed commands do not change.
   if (!earlyEnds.has(ins.commands)) earlyEnds.set(ins.commands, earlyEnd(ins.commands.map((c) => c.text)));
   return earlyEnds.get(ins.commands);
@@ -236,7 +237,9 @@ export function applyEdits(model, ops) {
     let appended = 0;
     for (const c of s.appends) {
       if (tail.length > 0 && tail[tail.length - 1] === c) continue;
-      body += ` \\\n && ${c}`;
+      // A last line that is a comment (Docker drops it, and the line before it ends with `\`)
+      // is left as it is: the command goes on a line of its own after it.
+      body += /^[ \t]*#/.test(body.slice(body.lastIndexOf('\n') + 1)) ? `\n && ${c}` : ` \\\n && ${c}`;
       tail.push(c);
       appended++;
     }

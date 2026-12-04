@@ -489,6 +489,8 @@ test('cli: the supervised command ends on time and never exits 1 for a failure o
   assert.equal(timeoutOf(['x.tar', '--timeout', '30']), 30);
   assert.equal(timeoutOf(['--timeout=0', 'x.tar']), 0);
   assert.equal(timeoutOf(['x.tar', '--timeout', 'soon']), 900);
+  assert.equal(timeoutOf(['--baseline', '--timeout=0', 'x.tar']), 900, 'the value of --baseline');
+  assert.equal(timeoutOf(['--timeout', '60', '--', '--timeout=0']), 60, 'a word after --');
 
   assert.deepEqual([(await spawnNode('bin/reslim.mjs', ['--version'])).code], [0]);
   const usage = await spawnNode('bin/reslim.mjs', ['--no-such-option']);

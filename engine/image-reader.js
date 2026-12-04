@@ -73,6 +73,7 @@ import { createElfProbe } from './elf-probe.js';
 import { summarizeDpkgStatus } from './dpkg-status.js';
 import { parseConfigHistory } from './history-json.js';
 import { metadataEssentials } from './pkgdb/pip.js';
+import { START_FILE_LIMIT, startPaths } from './start-files.js';
 
 const MODULE = 'image-reader';
 const MiB = 1024 * 1024;
@@ -183,6 +184,8 @@ export async function indexImage(source, opts, hooks) {
     config: configSubset(image.config),
     warnings: run.warnings,
   };
+  // The files the start command may run are captured too, for the rules to read (start-files.js).
+  run.startPaths = startPaths(index.config);
 
   for (const plan of layers) {
     index.layers.push(await readLayer(run, plan));
@@ -887,8 +890,10 @@ async function readBody(run, entry, fe, fileIndex) {
     && run.keptBytes + fe.size <= opts.keepTotalLimit * (REWRITTEN.test(fe.path) ? 1 : 0.5)
     ? new Uint8Array(fe.size) : null;
   let keepLen = 0;
-  const captureWanted = matchesCapture(fe.path);
-  const capSize = captureWanted ? Math.min(fe.size, opts.captureFileLimit) : 0;
+  const startFile = run.startPaths?.has(fe.path) === true;
+  const captureWanted = matchesCapture(fe.path) || startFile;
+  const capLimit = startFile && !matchesCapture(fe.path) ? Math.min(START_FILE_LIMIT, opts.captureFileLimit) : opts.captureFileLimit;
+  const capSize = captureWanted ? Math.min(fe.size, capLimit) : 0;
   const cap = captureWanted ? new Uint8Array(capSize) : null;
   let capLen = 0;
 
@@ -952,7 +957,7 @@ async function readBody(run, entry, fe, fileIndex) {
   }
   if (cap) {
     let kept = capLen === capSize ? cap : cap.subarray(0, capLen);
-    let cut = fe.size > opts.captureFileLimit;
+    let cut = fe.size > capSize;
     // METADATA: only its Name and Requires-Dist headers are read; the rest (a long
     // description can run to megabytes) is not kept.
     if (fe.path.endsWith('.dist-info/METADATA')) {

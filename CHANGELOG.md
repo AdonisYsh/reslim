@@ -215,7 +215,22 @@ covered and may change in any release.
   report), where a number stops being exact.
 - A later step that reaches a package index or cache through a variable an
   `ENV` or `ARG` sets is a reader; a cleanup the RUN's user may not delete, and
-  `ADD --chown` of an archive with setuid or setgid files, get no rewrite.
+  a `COPY` or `ADD` (from the context, another stage or an archive) that brings
+  setuid or setgid files, with a recursive chown after it, get no rewrite.
+- A later `RUN` that refreshes a package index (`apt-get update`) ends with the
+  cleanup too, or the advice is a review item: removed from the first `RUN`
+  alone, the index is only downloaded again into the later layer.
+- A cache directory that an earlier layer already filled is not mounted over
+  or removed as safe; a pip install that built a wheel from source gets its
+  cache removed, since `--no-cache-dir` does not reach the build's own pip.
+- The script a `CMD` or `ENTRYPOINT` names is read from the image when it is a
+  text file, and counts as a reader of an index or cache it names.
+- A later step that reaches a cache through a shell pattern (`/root/.n*`), or
+  runs inside it (`WORKDIR`, `cd`), reads it; an `rm -rf` of a cache is proposed
+  only when the RUN's user can empty every directory of it.
+- `--fix` keeps the Dockerfile's mode whatever the umask, refuses (and leaves the
+  file as it was) when no new file can be made beside it instead of writing it in
+  place, and adds a command after a RUN's closing comment line on a line of its own.
 - Package caches that a `COPY` or `ADD` brings in, and the gems Bundler keeps, are
   reported for review, without a rewrite.
 - A run stopped after it wrote a fix says so, and temporary files a killed run left

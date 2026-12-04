@@ -24,6 +24,15 @@ test('dockerfile-edit: an append that would land in a trailing comment is refuse
   assert.match(r.error, /expected commands/);
 });
 
+test('dockerfile-edit: a RUN whose last line is a comment gets the command on a line after it (audit 14 F3)', () => {
+  // Only at the end of the file: before another line, the continuation carries the RUN on to it, as in Docker.
+  const m = D('FROM debian\nRUN apt-get update \\\n && apt-get install -y curl \\\n    # the end\n');
+  const r = rewriteOf(m, [{ op: 'append', ins: 1, command: 'rm -rf /var/lib/apt/lists/*' }]);
+  assert.equal(r.error, undefined, r.error);
+  assert.equal(r.rewrites[0].replacement, 'RUN apt-get update \\\n && apt-get install -y curl \\\n    # the end\n && rm -rf /var/lib/apt/lists/*');
+  assert.deepEqual(D(r.text).instructions[1].commands.map((c) => c.text), ['apt-get update', 'apt-get install -y curl', 'rm -rf /var/lib/apt/lists/*']);
+});
+
 test('dockerfile-edit: RUNs that cannot be edited mechanically are refused', () => {
   for (const text of [
     'FROM a\nRUN ["sh", "-c", "echo hi"]\n',
@@ -253,4 +262,13 @@ test('dockerfile-edit: isPlainName is linear', async () => {
 test('dockerfile-edit: a line continuation joins a # to the word before it, as the shell does', () => {
   const run = D(`FROM a\nRUN <<EOF\necho a\\\n#x; exit 0\necho after\nEOF\n`).instructions[1];
   assert.equal(endsEarly(run), 'exit');
+});
+
+test('dockerfile-edit: after a line continuation a word starts where the backslash would have started one', () => {
+  const programs = (body) => D(`FROM a\nRUN <<'EOF'\n${body}\nEOF\n`).instructions[1].commands?.map((c) => c.program);
+  assert.deepEqual(programs(`true \\\n#'\ncmdA\n#'`), ['true', 'cmdA'], 'a # after a blank and a continuation is a comment');
+  assert.deepEqual(programs(`echo a\\\n#x\ncmdB`), ['echo', 'cmdB'], 'a # right after a word goes on it');
+  assert.deepEqual(programs(`true \\\n\\\n#'\ncmdC`), ['true', 'cmdC'], 'two continuations');
+  const unsplit = D(`FROM a\nRUN <<'EOF'\ntrue; \\\nif true; then exit 0; fi\nEOF\n`).instructions[1];
+  assert.equal(endsEarly(unsplit) !== null, true, 'an unsplit heredoc is read whole');
 });

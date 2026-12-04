@@ -745,6 +745,10 @@ function splitShell(src, byLine) {
   let empty = false;
   // Where the last escaped character is: an escaped blank or operator is part of a word.
   let escaped = -2;
+  // Where the last line continuation ended (its newline), and whether a word could start at its backslash.
+  let joined = -2;
+  let joined2 = -2;
+  let joinedStart = true;
 
   const emit = (end, nextJoiner) => {
     const text = (pieces + src.slice(pieceStart, end)).trim();
@@ -822,8 +826,11 @@ function splitShell(src, byLine) {
     if (ch === '\\') {
       if (src[i + 1] === '\n') {
         i++;
-        // A line continuation joins the lines: what follows it goes on the word before (`a\\\n#b` is `a#b`).
-        escaped = i;
+        // A line continuation joins the lines: what follows it starts a word only where the backslash would
+        // have (`a\\\n#b` is `a#b`, `a \\\n#b` a comment).
+        joined = i;
+        joinedStart = i - 1 === 0 || (escaped !== i - 2 && (joined2 === i - 2 ? joinedStart : /[\s;&|(]/.test(src[i - 2])));
+        joined2 = i;
         continue;
       }
       i++;
@@ -842,7 +849,7 @@ function splitShell(src, byLine) {
       continue;
     }
     // Not after `)`: what ends with one here is a substitution, and `$(a)#b` is one word.
-    const wordStart = i === 0 || (escaped !== i - 1 && /[\s;&|(]/.test(src[i - 1]));
+    const wordStart = i === 0 || (joined === i - 1 ? joinedStart : escaped !== i - 1 && /[\s;&|(]/.test(src[i - 1]));
     if (ch === '#' && wordStart) {
       const end = src.indexOf('\n', i);
       pieces += src.slice(pieceStart, i);

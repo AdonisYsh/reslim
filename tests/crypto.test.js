@@ -18,6 +18,13 @@ test('crypto: the tool hashes with SHA-256 only, and has no keys, ciphers, signa
   for (const f of files) {
     const text = await readFile(`${root}${f}`, 'utf8');
     assert.equal(bad.exec(text)?.[0], undefined, f);
+    // No access by a computed name (\`crypto['createHash']\`), and no Web Crypto call but digest, by any name.
+    assert.equal(/\bcrypto\s*\[|\[\s*['"\`](?:create|subtle|sign|verify|encrypt|decrypt|import|export|derive|wrap|unwrap|generate)/.exec(text)?.[0], undefined, `${f}: computed access`);
+    assert.equal(/\.\s*(?:importKey|exportKey|encrypt|decrypt|deriveKey|deriveBits|wrapKey|unwrapKey|sign|verify)\s*\(/.exec(text)?.[0], undefined, `${f}: a Web Crypto call`);
+    // createHash only called on the spot with 'sha256' (an alias of it would not be).
+    for (const m of text.matchAll(/\bcreateHash\b(?!\s*\(\s*['"\`]sha256['"\`]\s*\))/g)) {
+      assert.ok(/import\s*\{[^}]*$/.test(text.slice(Math.max(0, m.index - 200), m.index)), `${f}: createHash used other than as createHash('sha256')`);
+    }
     // Every hash names its algorithm as the literal 'sha256' / 'SHA-256': none by a variable, none other.
     for (const m of text.matchAll(/\b(?:createHash|digest)\s*\(\s*([^,)]*)/g)) {
       if (/^digest/.test(m[0]) && !/subtle\.digest/.test(text.slice(m.index - 7, m.index + 6))) continue;

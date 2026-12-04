@@ -249,3 +249,8 @@ test('dockerfile-edit: isPlainName is linear', async () => {
   assert.equal(isPlainName('$HOME/bin/x'), true);
   assert.equal(isPlainName('${JAVA_HOME}/bin/java'), true);
 });
+
+test('dockerfile-edit: a line continuation joins a # to the word before it, as the shell does', () => {
+  const run = D(`FROM a\nRUN <<EOF\necho a\\\n#x; exit 0\necho after\nEOF\n`).instructions[1];
+  assert.equal(endsEarly(run), 'exit');
+});

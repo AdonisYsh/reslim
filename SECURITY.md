@@ -198,16 +198,21 @@ so it has nothing Shor's algorithm breaks. It uses:
 
 - SHA-256, to compare file contents and name a pull request comment. Grover's
   algorithm leaves about 128 bits against a preimage; a collision takes about
-  2^128 work, or in theory 2^85 with a quantum computer and memory of that size. A test keeps other hashes, ciphers and key operations out.
-- the operating system's random bytes, for names nobody may guess (48 to 128 bits).
+  2^128 work, or in theory 2^85 with a quantum computer and memory of that size.
+  A test (tests/crypto.test.js) fails on any other hash, cipher, key or signature
+  call in the tool's code.
+- the operating system's random bytes, for names nobody may guess: 128 bits for the
+  directory the analysis works in, about 36 bits (Node's `mkdtemp`) for the directory
+  around it, which is made with no access for anyone else.
 
 What surrounds it is not all quantum-safe, and reslim cannot make it so:
 
 - **Release attestations** are signed through Sigstore with elliptic curves (ECDSA),
-  which a large quantum computer would break. Each release also carries SHA-512
-  checksums. A checksum shows a file is unchanged, not who made it: compare it with
-  a copy obtained another way, or rebuild the image from the tagged commit
-  (its layers are reproducible).
+  which a large quantum computer would break. Each release also lists SHA-512
+  checksums of its files. They are published beside those files, so they show
+  nothing on their own: they are useful against a copy of the list obtained
+  another way, or against a rebuild of the image from the tagged commit (the
+  release workflow builds it to be reproducible; no test checks that yet).
 - **TLS** to registries and to GitHub belongs to the container engine and Node.
   Whether a connection uses a post-quantum key exchange depends on both ends.
 - **Git** names commits on GitHub by SHA-1, also in a pin of this Action. That is weak

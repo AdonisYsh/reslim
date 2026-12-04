@@ -440,10 +440,10 @@ JSON report shows what applied. See [SECURITY.md](SECURITY.md).
 node tests/node.js                  # unit tests: no install step, no network, no docker
 node tools/check-types.mjs          # the JSDoc typedefs still name the keys the code writes
 node tests/node.js --filter tar     # tests whose name contains "tar"
-node tools/corpus.mjs               # 116 real images (needs docker and the network)
+node tools/corpus.mjs               # 120 real images (needs docker and the network)
 ```
 
-`corpus/` holds 116 Dockerfiles in three groups: images that are mostly
+`corpus/` holds 120 Dockerfiles in three groups: images that are mostly
 avoidable bytes, images with one small fault, and images built the way an
 expert would build them. `tools/corpus.mjs` builds each one, runs reslim on
 it and checks that it found what is there and nothing that is not: an image
@@ -454,7 +454,7 @@ content, owner and mode, and that a second run finds nothing left.
 
 The corpus runs weekly and on demand (`.github/workflows/corpus.yml`), and
 is run by hand before a release is tagged. The last full run
-passed 114 of 116 from a warm Docker cache; the other two, whose cached
+passed 118 of 120 from a warm Docker cache; the other two, whose cached
 originals held older packages than a fresh build gets, passed when built fresh. Five
 cases are marked as known limits: what they contain is only avoidable if one
 knows what the image is for.

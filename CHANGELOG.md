@@ -213,6 +213,9 @@ covered and may change in any release.
   (each counted, also when a name repeats), and byte totals past 2^53 − 1 (the
   regular files' sizes, the layer tars, the layer blobs, or any total of the
   report), where a number stops being exact.
+- A later step that reaches a package index or cache through a variable an
+  `ENV` or `ARG` sets is a reader; a cleanup the RUN's user may not delete, and
+  `ADD --chown` of an archive with setuid or setgid files, get no rewrite.
 - Package caches that a `COPY` or `ADD` brings in, and the gems Bundler keeps, are
   reported for review, without a rewrite.
 - A run stopped after it wrote a fix says so, and temporary files a killed run left

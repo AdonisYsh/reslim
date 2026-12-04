@@ -91,6 +91,7 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write # create the release
+      packages: read # read the image manifest for its checksum
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -106,7 +107,9 @@ jobs:
         # Hashes only: no signature, so nothing a quantum computer breaks (SECURITY.md).
         env:
           IMAGE_AT_DIGEST: ${{ needs.image.outputs.image }}@${{ needs.image.outputs.digest }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          printf '%s' "$GITHUB_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           version="${GITHUB_REF_NAME#v}"
           git archive --format=tar --prefix="reslim-$version/" --output "reslim-$version.tar" "$GITHUB_SHA"
           docker buildx imagetools inspect --raw "$IMAGE_AT_DIGEST" > "reslim-$version-image-manifest.json"

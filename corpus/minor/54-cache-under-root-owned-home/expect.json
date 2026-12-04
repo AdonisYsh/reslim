@@ -1,0 +1,1 @@
+{ "summary": "the RUN user owns ~/.npm but not the home directory above it: rm -rf would fail, so no safe rewrite", "any": ["cache-mount"], "maxSavingsBytes": 0 }

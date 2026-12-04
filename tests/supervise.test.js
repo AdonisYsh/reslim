@@ -602,10 +602,12 @@ test('acquire: a temporary file a killed run left is removed by a later write, a
   try {
     const old = new Date(Date.now() - 2 * 60 * 60 * 1000);
     const make = async (name, at) => { await writeFile(box.path(name), 'x'); if (at) await utimes(box.path(name), at, at); };
-    await make('.Dockerfile.123.0123456789ab.tmp', old);
-    const kept = ['.Dockerfile.123.0123456789ac.tmp', '.Dockerfile.x.0123456789ab.tmp', '.Other.123.0123456789ab.tmp', 'notes.tmp'];
-    await make(kept[0], null);
-    for (const k of kept.slice(1)) await make(k, old);
+    await make('.Dockerfile.999999999.0123456789ab.tmp', old);
+    // Named by a live process (this one): kept.
+    await make(`.Dockerfile.${process.pid}.0123456789ad.tmp`, old);
+    const kept = [`.Dockerfile.${process.pid}.0123456789ad.tmp`, '.Dockerfile.123.0123456789ac.tmp', '.Dockerfile.x.0123456789ab.tmp', '.Other.123.0123456789ab.tmp', 'notes.tmp'];
+    await make(kept[1], null);
+    for (const k of kept.slice(2)) await make(k, old);
     if (process.platform !== 'win32') { await symlink('notes.tmp', box.path('.Dockerfile.9.0123456789ab.tmp')); kept.push('.Dockerfile.9.0123456789ab.tmp'); }
     await writeFileAtomic(box.path('Dockerfile'), 'FROM a\n');
     assert.deepEqual((await readdir(box.dir)).sort(), [...kept, 'Dockerfile'].sort());

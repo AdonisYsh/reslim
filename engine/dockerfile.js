@@ -822,6 +822,8 @@ function splitShell(src, byLine) {
     if (ch === '\\') {
       if (src[i + 1] === '\n') {
         i++;
+        // A line continuation joins the lines: what follows it goes on the word before (`a\\\n#b` is `a#b`).
+        escaped = i;
         continue;
       }
       i++;

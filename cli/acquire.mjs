@@ -626,9 +626,21 @@ export async function readTextFile(path, what, limit, shown = path) {
 
 const STALE_TEMP_MS = 60 * 60 * 1000;
 
+/** True when a process of this number exists (EPERM: another user's). */
+function processAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e?.code === 'EPERM';
+  }
+}
+
 /**
  * Removes the temporary files a killed run left beside a file it was writing: named as
- * writeFileAtomic names them, regular, this user's, and an hour old (a write takes milliseconds).
+ * writeFileAtomic names them, regular, this user's, an hour old (a write takes milliseconds), and
+ * named by a process that no longer runs.
  */
 async function removeStaleTemps(dir, name, now = Date.now()) {
   const uid = process.getuid?.();
@@ -637,6 +649,9 @@ async function removeStaleTemps(dir, name, now = Date.now()) {
     const at = join(dir, entry);
     const info = await lstat(at).catch(() => null);
     if (info === null || !info.isFile() || (uid !== undefined && info.uid !== uid) || info.mtimeMs + STALE_TEMP_MS > now) continue;
+    // The process that named it is gone (a live one, or one with that number now, keeps it).
+    const pid = Number(entry.slice(name.length + 2).split('.')[0]);
+    if (processAlive(pid)) continue;
     await unlink(at).catch(() => {});
   }
 }

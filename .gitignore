@@ -7,3 +7,4 @@ node_modules/
 !fixtures/real/*.tar
 # Local agent instructions.
 CLAUDE.md
+!corpus/minor/55-add-archive-setuid/bundle.tar

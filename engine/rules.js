@@ -192,6 +192,8 @@ const OUTPUT_CACHES = ['.m2/repository', '.gradle/caches'];
 const MAVEN_DOWNLOADS = new Set(['validate', 'initialize', 'compile', 'test-compile', 'test', 'package', 'verify', 'clean',
   'dependency:go-offline', 'dependency:resolve', 'dependency:resolve-plugins', 'dependency:copy-dependencies', 'dependency:tree']);
 
+// What may run beside a fetching mvn: commands that write nothing a build reads from ~/.m2 or puts there.
+const MAVEN_BESIDE = new Set(['cd', 'echo', 'printf', 'true', ':', 'ls', 'test', '[', 'pwd', 'mkdir', 'java']);
 // Maven run by another command (timeout, xargs, a string).
 const MAVEN_WORD = /(?:^|[\s/"'`(;&|])mvnw?(?=$|[\s"'`;&|)])/;
 
@@ -212,7 +214,7 @@ function mavenOnlyFetches(env, ins) {
       maven = true;
       const goals = parseArgs(an.args, { short: 'fPpDsgtTlrb', long: ['file', 'activate-profiles', 'projects', 'define', 'settings', 'global-settings', 'threads', 'log-file', 'resume-from', 'builder'] }).operands;
       if (!goals.every((o) => MAVEN_DOWNLOADS.has(o.word.text))) return false;
-    } else if (an.programName === null || SHELLS.has(an.programName) || MAVEN_WORD.test(commandText(an)) || opaqueIn(env, an, true) !== null) return false;
+    } else if (!MAVEN_BESIDE.has(an.programName) || MAVEN_WORD.test(commandText(an))) return false;
   }
   // Options and goals from elsewhere: the environment, a heredoc.
   return maven && !installedArtifacts(env, ins) && heredocText(ins) === '' && !env.model.instructions.some((i) => (i.keyword === 'ENV' || i.keyword === 'ARG') && /\bMAVEN_(?:ARGS|CMD_LINE_ARGS)\b/.test(i.args))
@@ -517,6 +519,9 @@ const findOnlyChanges = (an) => {
 function readsParent(env, run, an, parents, any) {
   const name = an.programName;
   if (an.program === null) return false;
+  // A variable may hold such a directory, when the Dockerfile gives one anywhere: whatever the
+  // command is (`test -s $LISTS/index`), it may read it.
+  if (any && an.words.some((w) => /[$`]/.test(w.text)) && namesVarDir(env, run)) return true;
   if (any ? DIR_ONLY.has(name) || (name === 'ls' && !an.args.some((w) => /^-[A-Za-z]*R|^--recursive$/.test(w.text))) : !TREE_READERS.has(name)) return false;
   // An unpacking command writes the directory it names.
   if (unpackedArgs(an).length > 0) return false;
@@ -1053,9 +1058,9 @@ function addPathTokens(text, out) {
   return out;
 }
 
-// A heredoc that is the RUN's script is already among its commands; one fed to another program
-// (`python3 <<EOF`) is only text.
-const heredocFed = (run) => (/^\s*<<-?\s*["']?[\w-]+["']?\s*$/.test(run.args ?? '') ? '' : heredocText(run));
+// Every heredoc body is read as text as well, the RUN's own script too: what the split of its
+// commands may have missed is still found by name.
+const heredocFed = (run) => heredocText(run);
 
 /** The path tokens of a RUN, once: of each of its commands but an `rm`, and of a heredoc body fed to a program. */
 function runPathTokens(env, run) {
@@ -1187,7 +1192,12 @@ const takesCacheTree = (env, run) => env.once(`cache-tree:${run.index}`, () => e
 
 /** cacheToolUse, or a RUN that names the cache's directories. */
 const cacheUse = (env, run, spec) => cacheToolUse(env, run, spec)
-  ?? (namesPath(env, run, spec.needles, spec.paths) || takesCacheTree(env, run) ? { what: 'needs' } : null);
+  ?? (namesPath(env, run, spec.needles, spec.paths) || takesCacheTree(env, run) || varCacheRead(env, run, spec) ? { what: 'needs' } : null);
+
+/** True when an ENV or ARG names the cache (or a directory above it) and the RUN uses a variable in a path. */
+const varCacheRead = (env, run, spec) => env.once(`var-cache:${spec.key}`, () => env.model.instructions.some((i) => (i.keyword === 'ENV' || i.keyword === 'ARG')
+  && (spec.paths.test(i.args) || /[=\s"']\/+(?:root|home(?:\/[^/\s"']+)?)\/*(?=["'\s]|$)/.test(i.args))))
+  && env.commands(run).some((an) => an.words.some((w) => /[$`]/.test(w.text)));
 
 /**
  * A later step that may read the cache directories `roots` a RUN leaves (paths relative to /), or
@@ -1210,7 +1220,8 @@ function laterCacheReader(env, ins, roots, categories) {
       const program = new Array(n).fill(null);
       for (let i = n - 1; i >= 0; i--) {
         const u = env.lineage[i].keyword !== 'RUN' ? null
-          : cacheToolUse(env, env.lineage[i], spec) ?? (takesCacheTree(env, env.lineage[i]) ? { what: 'needs' } : null);
+          : cacheToolUse(env, env.lineage[i], spec)
+          ?? (takesCacheTree(env, env.lineage[i]) || varCacheRead(env, env.lineage[i], spec) ? { what: 'needs' } : null);
         next[i] = u === null ? next[i + 1] : i;
         program[i] = u?.program ?? null;
       }
@@ -1666,7 +1677,14 @@ function cacheMount(env) {
     // one in their place) `rm -rf` or a mount reaches another directory than the one holding the files.
     const linked = roots === null ? null : linkedRoot(env, roots);
     let ops = null;
-    if (roots !== null && linked === null) {
+    // `rm -rf` runs as the RUN's user: one who owns the files but not the directory above them cannot remove them.
+    const stuck = roots === null || mountable ? null : roots.find((r) => {
+      const owner = files.length > 0 ? env.index.files[files[0]].uid : 0;
+      const at = env.fs.visible.get(r.slice(0, Math.max(0, r.lastIndexOf('/'))));
+      const parent = at === undefined ? null : env.index.files[at];
+      return owner !== 0 && (parent === null || (parent.uid !== owner && !((parent.mode & 0o002) && !(parent.mode & 0o1000))));
+    }) ?? null;
+    if (roots !== null && linked === null && stuck === null) {
       ops = mountable
         ? roots.map((r) => ({ op: 'mount', ins: ins.index, value: `type=cache,target=/${r}` }))
         : [{ op: 'append', ins: ins.index, command: `rm -rf ${roots.map((r) => quote(`/${r}`)).join(' ')}` }];
@@ -1747,7 +1765,8 @@ function cacheMount(env) {
         ...(breakage.length === 0 ? [`No later step of this Dockerfile reads the cache: no RUN resolves packages with its tool, names the directory or runs a program whose steps this file does not show, there is no ONBUILD trigger, and the start command neither runs the tool nor names the directory. ${UNSEEN_START}`] : []),
       ],
       ops,
-      why: linked !== null ? `/${linked} is a symbolic link in the image: \`rm -rf\` or a cache mount of the path would act on the link or on what it points to, not on the directory holding these files`
+      why: stuck !== null ? `the RUN's user owns the files but not the directory above /${stuck}, so \`rm -rf\` of it would fail`
+        : linked !== null ? `/${linked} is a symbolic link in the image: \`rm -rf\` or a cache mount of the path would act on the link or on what it points to, not on the directory holding these files`
         : split !== null ? `the cache directories also hold part of another finding (${split.category}, for example /${env.index.files[split.files[0]].path}), which the rest of it keeps`
         : 'the cache directory could not be derived from the files',
     });
@@ -1935,6 +1954,9 @@ function copyChown(env) {
       } else if (lookup !== null) {
         why = `the owner ${chown.owner} is a name, and ${lookup} changes /etc/passwd or /etc/group after the COPY: at the COPY the name `
           + 'may not exist yet or may stand for another user';
+      }
+      else if (stored.some((s) => s.keyword === 'ADD') && [...copyLayers].some((l) => { const C = env.index.layers[l]; for (let i = C.fileStart; i < C.fileEnd; i++) if (env.index.files[i].mode & 0o6000) return true; return false; })) {
+        why = 'ADD keeps the setuid and setgid bits of what it unpacks with --chown, which the recursive chown clears';
       }
       else if (foreign !== null) why = `the ${flag} also changes files that no COPY created (for example /${foreign})`;
       else if (result === null) why = `the files do not all end up with one ${flag === 'chown' ? 'owner' : 'mode'}`;

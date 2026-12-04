@@ -3,16 +3,21 @@
 // Its exit code is 0, 1, 2 or 3, and 1 only ever means "a check failed": whatever
 // goes wrong in this process ends as 3, never as Node's own 1.
 
-// A SIGINT, SIGTERM, SIGHUP or SIGQUIT from the first line on ends the run with 130, 143, 129 or 131 (128 + the signal, as a
+// A SIGINT, SIGTERM, SIGHUP or SIGQUIT from this line on ends the run with 130, 143, 129 or 131 (128 + the signal, as a
 // shell reports it), never by the signal itself: the 80 ms or so that loading cli/supervise.mjs below takes is a window in
 // which Node's default would kill the process. Nothing exists to clean up yet. Once supervise() has installed its own handlers
 // (they stop the analysis, remove its temporary directory and end with the same codes) these step aside: they stay installed,
-// so that there is no moment with neither, and do nothing while another listener is there. (Windows has no SIGQUIT.)
+// so that there is no moment with neither, and do nothing while another listener is there. Once supervise() has returned, the
+// run is over and a signal no longer changes its result: the result's own code is the exit code. (Before this line runs,
+// Node's startup of some 20 ms has the default disposition, which ends the process by the signal; nothing can change that.)
+// (Windows has no SIGQUIT.)
+/** The run's exit code once supervise() has returned. @type {number|null} */
+let finished = null;
 for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129], ['SIGQUIT', 131]]) {
   if (signal === 'SIGQUIT' && process.platform === 'win32') continue;
   process.on(signal, () => {
     if (process.listenerCount(signal) > 1) return;
-    process.exit(code);
+    process.exit(finished ?? code);
   });
 }
 
@@ -86,6 +91,7 @@ try {
   safeLog = safeText.safeLog;
   removeSandboxes = removeSandboxesSync;
   code = await supervise(process.argv.slice(2), { stdout, stderr });
+  finished = code;
 } catch (error) {
   stderr.write((safeLog ?? String)(`reslim: internal error\n${error?.stack ?? error}\n`));
   code = 3;

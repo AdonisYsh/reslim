@@ -261,7 +261,10 @@ export function buildReport(result, options = {}) {
   const { recommendations, ops, edited } = runRules(ctx, { ignore: options.ignore });
 
   const pairOfLayer = new Map();
-  for (const p of alignment.pairs) if (p.layer !== null) pairOfLayer.set(p.layer, p);
+  // Lines only from an alignment that holds: under a mismatch a pairing is a guess (reported by layer only).
+  if (alignment.status === 'aligned' || alignment.status === 'partial') {
+    for (const p of alignment.pairs) if (p.layer !== null) pairOfLayer.set(p.layer, p);
+  }
   const k = alignment.baseLayerCount;
   const wastedHere = new Map();
   for (const w of ctx.waste) wastedHere.set(w.storedIn, (wastedHere.get(w.storedIn) ?? 0) + w.bytes);

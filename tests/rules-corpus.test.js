@@ -776,7 +776,7 @@ test('rules: ~/.m2/repository is a download cache when the RUN only fetches and 
   const bound = await advise('FROM base:1\nRUN mvn package\n', [['RUN /bin/sh -c mvn package', (b) => b.file('root/.m2/repository/org/a/1.0/a-1.0.bin', 'J'.repeat(40000))
     .file('root/.m2/repository/org/a/maven-metadata-local.xml', 'x').file('usr/bin/mvn', 'x')]]);
   assert.equal(bound.one('cache-mount').level, 'review');
-  for (const cmd of ['mvn install', 'mvn clean deploy', 'mvn install:install-file -Dfile=a', 'mvn package && ./x.sh', 'mvn package && timeout 9 mvn install', "mvn package && bash -c 'mvn install'", 'mvn package && echo . | xargs mvn install', 'MAVEN_ARGS=install mvn package', 'mvn -f pom.xml install']) assert.equal(await level(cmd), 'review', cmd);
+  for (const cmd of ['mvn install', 'mvn clean deploy', 'mvn install:install-file -Dfile=a', 'mvn package && ./x.sh', 'mvn package && timeout 9 mvn install', "mvn package && bash -c 'mvn install'", 'mvn package && echo . | xargs mvn install', 'MAVEN_ARGS=install mvn package', 'mvn package && cp target/a.jar /root/.m2/repository/a.jar', 'mvn package && tee x < y', 'mvn -f pom.xml install']) assert.equal(await level(cmd), 'review', cmd);
 });
 
 test('rules: a package cache a COPY brings in, and Bundler\'s gems, are review findings without a rewrite', async () => {

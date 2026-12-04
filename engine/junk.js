@@ -1,27 +1,26 @@
-// junk.js — build junk visible in the final filesystem (CONTRACTS §2.8,
-// JUNK-RULES.md; that file wins where it is stricter). Pure and synchronous.
+// junk.js — build junk visible in the final filesystem. Pure and synchronous.
 //
-// Every visible `file` entry is tested once: the never-junk list (§5) first,
-// then the table rows in category order (§3); the first match decides. Package
+// Every visible `file` entry is tested once: the never-junk list first,
+// then the table rows in category order; the first match decides. Package
 // rows (compiler-toolchain, dev-dependencies, recommends-only) match through the
 // file's `certain` owner in the attribution of the layer that stores it.
 // Findings are keyed by (category, layer, packageId, partial) and ordered by
 // category, layer, packageId (null first), partial (false first); ids J1, J2, …
 //
 // debug-symbols has two rows: whole files under usr/lib/debug (exact bytes),
-// and unstripped ET_EXEC/ET_DYN ELF files, whose bytes are the CONTRACTS §2.8
+// and unstripped ET_EXEC/ET_DYN ELF files, whose bytes are the
 // strip range (`bytes` lower bound, `bytesMax` upper bound, `partial` true).
 //
 // `leaf` (recommends-only only): the package is one no package installed by
-// the same RUN or present before it names in a Depends clause (§4).
+// the same RUN or present before it names in a Depends clause.
 
 import { presentBefore } from './packages.js';
 import { nameMatcher, pathMatcher } from './path-glob.js';
 import { installCommand, runSegments } from './shell-words.js';
 
-export const CATEGORY_ORDER = ['apt-lists', 'apt-cache', 'apk-cache', 'pip-cache', 'npm-cache', 'build-cache', 'pycache',
+export const CATEGORY_ORDER = ['apt-lists', 'apt-cache', 'apk-cache', 'rpm-cache', 'pip-cache', 'npm-cache', 'build-cache', 'pycache',
   'docs', 'man', 'locale', 'headers', 'static-libs', 'compiler-toolchain', 'dev-dependencies', 'recommends-only',
-  'git-dir', 'debug-symbols', 'source-archives', 'test-dirs', 'logs', 'tmp'];
+  'jdk-only', 'git-dir', 'debug-symbols', 'source-archives', 'test-dirs', 'logs', 'tmp'];
 const CATEGORY_RANK = Object.fromEntries(CATEGORY_ORDER.map((c, i) => [c, i]));
 
 const NEVER = pathMatcher(['usr/lib/locale/**', 'usr/share/zoneinfo/**', 'usr/share/ca-certificates/**', 'etc/**',
@@ -33,13 +32,14 @@ const NEVER = pathMatcher(['usr/lib/locale/**', 'usr/share/zoneinfo/**', 'usr/sh
 const PATH_ROWS = {
   'apt-lists': pathMatcher(['var/lib/apt/lists/**']),
   'apt-cache': pathMatcher(['var/cache/apt/**']),
-  'apk-cache': pathMatcher(['var/cache/apk/**', 'etc/apk/cache/**']),
-  'pip-cache': pathMatcher(['**/.cache/pip/**', '**/.cache/uv/**', '**/.cache/pypoetry/**', '**/.cache/pipx/**', 'tmp/pip-*/**']),
+  'apk-cache': pathMatcher(['var/cache/apk/**']),
+  'rpm-cache': pathMatcher(['var/cache/dnf/**', 'var/cache/yum/**', 'var/cache/libdnf5/**', 'var/cache/zypp/**', 'var/cache/PackageKit/**']),
+  'pip-cache': pathMatcher(['**/.cache/pip/**', '**/.cache/uv/**', '**/.cache/pypoetry/**', '**/.cache/pdm/**', '**/.cache/pipx/**', 'tmp/pip-*/**']),
   'npm-cache': pathMatcher(['**/.npm/**', '**/.cache/yarn/**', '**/.yarn/cache/**', '**/.pnpm-store/**',
-    '**/.local/share/pnpm/store/**', '**/.cache/node/**', 'tmp/node-compile-cache/**', 'tmp/npm-*/**', 'tmp/yarn-*/**']),
+    '**/.local/share/pnpm/store/**', '**/.cache/pnpm/**', 'tmp/node-compile-cache/**', 'tmp/npm-*/**', 'tmp/yarn-*/**']),
   'build-cache': pathMatcher(['**/.cache/go-build/**', '**/go/pkg/mod/cache/download/**', 'tmp/go-build*/**',
     '**/.cargo/registry/**', '**/.cargo/git/**', '**/.ccache/**', '**/.cache/ccache/**', '**/.gradle/caches/**',
-    '**/.gradle/wrapper/dists/**', '**/.composer/cache/**', '**/.cache/composer/**', '**/.m2/repository/**']),
+    '**/.gradle/wrapper/dists/**', '**/.composer/cache/**', '**/.cache/composer/**', '**/.m2/repository/**', '**/.m2/wrapper/**']),
   pycache: pathMatcher(['**/__pycache__/**', '**/*.pyc', '**/*.pyo']),
   docs: pathMatcher(['usr/share/doc/**', 'usr/share/doc-base/**', 'usr/share/info/**', 'usr/share/gtk-doc/**',
     'usr/share/lintian/**', 'usr/share/help/**', 'usr/local/share/doc/**', 'usr/local/share/info/**']),
@@ -50,6 +50,8 @@ const PATH_ROWS = {
     'usr/lib/cmake/**', 'usr/local/lib/cmake/**']),
   'static-libs': pathMatcher(['usr/lib/**/*.a', 'usr/lib/**/*.la', 'usr/local/lib/**/*.a', 'usr/local/lib/**/*.la',
     '**/site-packages/**/*.a', '**/dist-packages/**/*.a']),
+  // What a JDK holds and a JRE does not: the modules to link new runtimes from, and javac's symbol table.
+  'jdk-only': pathMatcher(['**/jmods/*.jmod', '**/lib/ct.sym', '**/lib/src.zip']),
   'git-dir': pathMatcher(['**/.git/**', '**/.git', '**/.svn/**', '**/.hg/**', '**/.bzr/**']),
   'source-archives': pathMatcher(['**/*.tar', '**/*.tar.gz', '**/*.tgz', '**/*.tar.xz', '**/*.txz', '**/*.tar.bz2',
     '**/*.tbz2', '**/*.tar.zst', '**/*.deb', '**/*.rpm', '**/*.apk', '**/*.whl', '**/*.gem', '**/*.crate']),
@@ -76,10 +78,27 @@ const TOOLCHAIN_APK = nameMatcher(['build-base', 'gcc', 'g++', 'musl-dev', 'libc
 const TOOLCHAIN_PATHS = pathMatcher(['usr/local/go/**', 'usr/local/rustup/**', 'usr/local/cargo/**', 'usr/lib/gcc/**',
   'usr/libexec/gcc/**', 'usr/lib/go-*/**']);
 const DEBUG_FILES = pathMatcher(['usr/lib/debug/**']);
+// The system's program and library directories (/bin, /sbin, /lib*, /usr/bin, /usr/sbin, /usr/lib*):
+// a binary there is a package's unless the attribution shows the RUN itself wrote it (BUILT_RULES).
+// Stripping a package's file breaks its checksums and the next upgrade puts the symbols back; and
+// when the layer's package database gives no certain owner, a package's file looks like any other.
+const SYSTEM_BINARY_DIRS = /^(?:usr\/)?(?:s?bin|lib[^/]*)\//;
+// What a build tool downloaded for itself is not a binary the RUN built.
+const TOOL_CACHES = /(?:^|\/)(?:\.gradle|\.m2|\.cache|\.cargo\/registry|go\/pkg\/mod)\//;
+// Attribution rules (engine/attribute.js) that name a file a command of the RUN built: a compiler's
+// or linker's -o, and `make install`.
+const BUILT_RULES = new Set(['output-flag', 'make-install']);
+// The gcc front ends of other languages: their packages hold compilers under usr/lib/gcc.
+const GCC_FRONT_ENDS = nameMatcher(['gccgo-*', 'gobjc-*', 'gobjc++-*', 'gnat-*', 'gdc-*', 'gm2-*']);
+
+/** True for a dpkg package name remove-compilers may purge: a toolchain package, or a gcc front end. */
+export function toolchainDpkgName(name) {
+  return TOOLCHAIN_DPKG(name) || GCC_FRONT_ENDS(name);
+}
 const DEBUG_NAME = /^(?:\.debug|\.zdebug|\.gnu\.debuglto_)/;
 
 /**
- * CONTRACTS §2.8: the strippable-bytes range of one ELF file.
+ * The strippable-bytes range of one ELF file.
  * @param {import('./types.js').ElfInfo} elf
  * @param {number} fileSize
  * @returns {{ bytes: number, bytesMax: number }}
@@ -97,7 +116,7 @@ export function stripRange(elf, fileSize) {
   return { bytes: Math.max(0, symbols - rewrite), bytesMax: fileSize - allocated };
 }
 
-/** JUNK-RULES row 18: an unstripped executable or shared library with a positive range, or null. */
+/** An unstripped executable or shared library with a positive range, or null. */
 function unstrippedRange(e) {
   const elf = e.elf;
   if (!elf || elf.truncated || (elf.type !== 2 && elf.type !== 3)) return null;
@@ -120,10 +139,14 @@ export function classifyJunk(ctx) {
   const pkgs = ctx.packages?.packages ?? [];
   const pkgById = new Map(pkgs.map((p) => [p.id, p]));
   const owner = new Map();
+  const built = new Set();
   const instructionOf = new Map();
   for (const la of attribution?.layers ?? []) {
     instructionOf.set(la.layer, la.instruction);
     for (const g of la.groups) {
+      if (g.owner.kind === 'path-heuristic' && BUILT_RULES.has(g.owner.rule) && g.confidence !== 'weak') {
+        for (const f of g.files) built.add(f);
+      }
       if (g.confidence !== 'certain' || g.owner.kind !== 'package') continue;
       for (const f of g.files) owner.set(f, g.owner.packageId);
     }
@@ -145,33 +168,49 @@ export function classifyJunk(ctx) {
         }
         if (TOOLCHAIN_PATHS(path)) return { category, packageId: pid };
       } else if (category === 'dev-dependencies') {
-        if (pkg && pkg.manager === 'npm' && pkg.dev === true) return { category, packageId: pid };
+        if (pkg && (pkg.manager === 'npm' || pkg.manager === 'pip') && pkg.dev === true) return { category, packageId: pid };
       } else if (category === 'recommends-only') {
         const set = recommends.get(e.layer);
         if (pkg && pkg.manager === 'dpkg' && set?.R.has(pid)) return { category, packageId: pid, leaf: set.leaf.has(pid) };
       } else if (category === 'debug-symbols') {
         if (DEBUG_FILES(path)) return { category, packageId: null };
+        // A binary a package manager installed is the distribution's to strip: the next upgrade
+        // would put the symbols back, and the package's checksums no longer match meanwhile.
+        if (pkg && ['dpkg', 'apk', 'rpm'].includes(pkg.manager)) continue;
+        if ((SYSTEM_BINARY_DIRS.test(path) || TOOL_CACHES.test(path)) && !built.has(i)) continue;
         const range = unstrippedRange(e);
         if (range) return { category, packageId: null, range };
       }
     }
     return null;
   };
+  // A development package leaves as a whole: its package.json or dist-info (never junk on
+  // their own) and, for pip, its bytecode and static libraries, which other rows would take.
+  const categoryOf = (path, e, i) => {
+    const pid = owner.get(i) ?? null;
+    const pkg = pid === null ? null : pkgById.get(pid);
+    if (pkg && pkg.dev === true && (pkg.manager === 'pip' || (pkg.manager === 'npm' && NEVER(path)))) {
+      return { category: 'dev-dependencies', packageId: pid };
+    }
+    return NEVER(path) ? null : classify(path, e, i);
+  };
 
+  // The visible hard links to each file. Its bytes leave the image only when every name for
+  // them does: a cache whose files are also linked into site-packages or node_modules (uv,
+  // pnpm) frees nothing when the cache directory is removed.
+  const linksOf = new Map();
+  for (const g of fs.hardlinks ?? []) {
+    linksOf.set(g.target, g.links.filter((l) => fs.visible.get(files[l].path) === l));
+  }
   const buckets = new Map();
   const bucketOf = new Map();
   for (const [path, i] of fs.visible) {
     const e = files[i];
     if (e.type !== 'file') continue;
-    let hit;
-    if (NEVER(path)) {
-      // Never junk on its own; but a development package leaves as a whole, its package.json with it.
-      const pid = owner.get(i) ?? null;
-      const pkg = pid === null ? null : pkgById.get(pid);
-      if (!(pkg && pkg.manager === 'npm' && pkg.dev === true)) continue;
-      hit = { category: 'dev-dependencies', packageId: pid };
-    } else hit = classify(path, e, i);
+    const hit = categoryOf(path, e, i);
     if (hit === null) continue;
+    const { category } = hit;
+    if ((linksOf.get(i) ?? []).some((l) => categoryOf(files[l].path, e, l)?.category !== category)) continue;
     const partial = hit.range !== undefined;
     const key = JSON.stringify([hit.category, e.layer, hit.packageId, partial]);
     let b = buckets.get(key);
@@ -217,7 +256,7 @@ export function classifyJunk(ctx) {
   return out;
 }
 
-/** JUNK-RULES §4: per RUN layer, the packages --no-install-recommends would have left out. */
+/** Per RUN layer, the packages --no-install-recommends would have left out. */
 function recommendsOnlySets(ctx, pkgs) {
   const out = new Map();
   const model = ctx.model ?? null;

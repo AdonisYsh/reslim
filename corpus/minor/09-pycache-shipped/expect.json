@@ -1,0 +1,14 @@
+{
+  "summary": "installed packages and the app ship compiled __pycache__ directories (small, avoidable with PYTHONDONTWRITEBYTECODE / --no-compile)",
+  "any": [
+    "remove-pycache"
+  ],
+  "absent": [
+    "base-swap-slim",
+    "base-swap-distroless",
+    "multi-stage-split",
+    "pip-no-cache-dir"
+  ],
+  "minSavingsBytes": 300000,
+  "maxSavingsBytes": 5000000
+}

@@ -1,4 +1,4 @@
-// report.js — the JSON-safe Report of one analysis (CONTRACTS §2.10), built from
+// report.js — the JSON-safe Report of one analysis, built from
 // the pipeline's AnalysisResult. Pure and synchronous.
 //
 //   buildReport(result, { ignore, now }) → { report, ops }
@@ -9,31 +9,73 @@
 //
 // Sizes. `contentBytes` is the sum of the regular files' sizes over all layers
 // (what the layers hold uncompressed); `visibleBytes` what the final filesystem
-// shows; their difference is `wasteBytes`, bytes shipped but hidden by a later
-// layer. `compressedBytes` is the sum of the stored layer blobs when every
-// non-empty layer in the archive is compressed (what a registry transfers),
-// else null. All predictions are uncompressed bytes.
+// shows; `wasteBytes`, bytes shipped but hidden by a later layer; `markerBytes`,
+// data carried by whiteout, opaque, root and AUFS entries, which no file holds.
+// visibleBytes + wasteBytes + markerBytes = contentBytes, and markerBytes stays in
+// contentBytes (and so in the size gate). `compressedBytes` is the sum of the
+// stored layer blobs when every non-empty layer in the archive is compressed
+// (what a registry transfers), else null. All predictions are uncompressed bytes.
 //
 // Secrets. A history entry records the values of the build arguments in scope
 // (`RUN |1 TOKEN=… /bin/sh -c …`) and the expanded values of ENV, ARG and
 // LABEL. The report goes into CI logs and pull request comments, so
-// `redactCreatedBy` replaces every build-argument value, and the value of any
-// ENV/ARG/LABEL key that looks like a credential, with `***`.
+// `redactCreatedBy` replaces with `***`: every build-argument value; the
+// value of any ENV/ARG/LABEL key that looks like a credential; and, anywhere
+// in a command, what has the shape of a credential (`scrubSecrets`: a
+// password in a URL, an Authorization value, a `NAME=value` or `--option
+// value` with a credential's name, the well-known token formats). A secret
+// written into a command in some other shape is not recognised: it is in the
+// image's history for anyone who has the image, and the fix is a build secret.
 
+import { EngineError, ErrorCode } from './errors.js';
 import { RULE_ORDER, fmt, runRules } from './rules.js';
 
 export const REPORT_SCHEMA_VERSION = 1;
 const PATH_CAP = 20;
 const OWNER_CAP = 8;
 const TEXT_CAP = 2000;
-const sum = (xs) => xs.reduce((s, x) => s + x, 0);
+
+/**
+ * Every byte total of the report. The image reader already refuses an image whose bytes add up
+ * past 2^53 - 1; this holds for any other index too (docker history sizes): a total past it
+ * would be inexact, so the run stops with IMAGE_TOO_LARGE instead.
+ */
+function sum(xs) {
+  let s = 0;
+  for (const x of xs) {
+    if (x > Number.MAX_SAFE_INTEGER - s) {
+      throw new EngineError(ErrorCode.IMAGE_TOO_LARGE,
+        `The image's sizes add up to more than ${Number.MAX_SAFE_INTEGER} bytes, past which they are not exact.`,
+        { limit: Number.MAX_SAFE_INTEGER });
+    }
+    s += x;
+  }
+  return s;
+}
 
 function filesOf(index, files) {
   return { count: files.length, paths: files.slice(0, PATH_CAP).map((i) => `/${index.files[i].path}`) };
 }
 
-const SECRET_KEY = /pass(?:word|wd|phrase)?|secret|token|credential|api[-_.]?key|private[-_.]?key|access[-_.]?key|auth|cookie|session|signature|dsn|npmrc|netrc|pypirc/i;
+const SECRET_KEY = /pass(?:word|wd|phrase)?|pwd|secret|token|cred|private|auth|cookie|session|signature|npmrc|netrc|pypirc|(?:^|[-_.])(?:key|pat|jwt|dsn|sas)(?:$|[-_.])|api[-_.]?key|access[-_.]?key|(?:database|db|redis|mongo(?:db)?|amqp|broker|postgres|mysql|sentry)[-_.]?(?:ur[il]|dsn)/i;
 const SHELL_WORD = /^(?:\/[^\s=]*|[A-Za-z]:\\[^\s=]*|cmd|powershell|pwsh)$/;
+// What follows the shell in a recorded RUN: `-c`, `-ec`, `-Command`, `/S`, `/C`.
+const SHELL_FLAG = /^(?:-[A-Za-z]+|\/[A-Za-z])$/;
+const TOKEN_SHAPES = /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|xox[abeprs]-[A-Za-z0-9-]{10,}|[sr]k_(?:live|test)_[A-Za-z0-9]{16,}|A[KS]IA[0-9A-Z]{16}|npm_[A-Za-z0-9]{30,}|hf_[A-Za-z0-9]{30,}|sk-[A-Za-z0-9_-]{32,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,})/g;
+
+/**
+ * A command with what has the shape of a credential replaced by `***`.
+ * @param {string} text
+ */
+export function scrubSecrets(text) {
+  return text
+    .replace(/\b([a-z][a-z0-9+.-]{1,20}:\/\/)[^\s/@:'"]*:[^\s/@'"]+@/gi, '$1***@')
+    .replace(/\b(Bearer|Basic|token)(\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1$2***')
+    .replace(/(^|[\s;&|("'])([^\s=;&|("']+)=("[^"]*"|'[^']*'|[^\s;&|)"']+)/g,
+      (all, lead, key) => (SECRET_KEY.test(key) ? `${lead}${key}=***` : all))
+    .replace(/(--?(?:pass(?:word|wd)?|token|secret|api-?key|access-?key|auth)(?:=|\s+))("[^"]*"|'[^']*'|[^\s;&|)]+)/gi, '$1***')
+    .replace(TOKEN_SHAPES, '***');
+}
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_.-]*=/;
 const cap = (text) => (text.length > TEXT_CAP ? `${text.slice(0, TEXT_CAP)}…` : text);
 
@@ -53,19 +95,20 @@ export function redactCreatedBy(createdBy) {
     const words = text.slice(args[0].length).split(' ');
     const names = [];
     let at = 0;
-    while (at < words.length && !(SHELL_WORD.test(words[at]) && names.length >= Number(args[2]))) {
+    const shellAt = (i) => SHELL_WORD.test(words[i]) && SHELL_FLAG.test(words[i + 1] ?? '') && names.length >= Number(args[2]);
+    while (at < words.length && !shellAt(at)) {
       if (ASSIGNMENT.test(words[at])) names.push(words[at].slice(0, words[at].indexOf('=')));
       at++;
     }
     const shown = names.slice(0, 50).map((n) => `${n}=***`).join(' ');
-    const rest = at < words.length ? ` ${words.slice(at).join(' ')}` : ' [command hidden: it could not be told apart from the build arguments]';
+    const rest = at < words.length ? ` ${scrubSecrets(words.slice(at).join(' '))}` : ' [command hidden: it could not be told apart from the build arguments]';
     return `${args[1] ?? ''}|${args[2]}${shown ? ` ${shown}` : ''}${rest}`;
   }
-  const kv = /^(?:\/bin\/sh -c #\(nop\) +)?(ENV|ARG|LABEL) /.exec(text);
+  const kv = /^(?:\/bin\/sh -c #\(nop\) +)?(?:ONBUILD +)?(ENV|ARG|LABEL) +/.exec(text);
   if (kv) {
     const words = text.slice(kv[0].length).split(' ');
     // The legacy `ENV KEY value` form has no `=`: the first word is the key.
-    if (!ASSIGNMENT.test(words[0])) return SECRET_KEY.test(words[0]) ? `${kv[0]}${words[0]} ***` : text;
+    if (!ASSIGNMENT.test(words[0])) return SECRET_KEY.test(words[0]) ? `${kv[0]}${words[0]} ***` : scrubSecrets(text);
     const out = [];
     let hiding = false;
     for (const word of words) {
@@ -75,9 +118,9 @@ export function redactCreatedBy(createdBy) {
         out.push(hiding ? `${key}=***` : word);
       } else if (!hiding) out.push(word); // the rest of a hidden value that holds spaces is dropped
     }
-    return kv[0] + out.join(' ');
+    return scrubSecrets(kv[0] + out.join(' '));
   }
-  return text;
+  return scrubSecrets(text);
 }
 
 function bucket(index, layers) {
@@ -103,7 +146,36 @@ function topDirs(index, layer, depth = 3, limit = 5) {
     .map(([path, bytes]) => ({ path: `/${path}`, bytes }));
 }
 
-function headline(recommendations, totals) {
+/**
+ * Why the savings cannot be trusted to be complete, or null when they can: the
+ * Dockerfile does not match the image (or was not given, or was edited after
+ * the build) AND the image hides bytes a rule could have acted on. An image
+ * that hides nothing has nothing to save, whatever the Dockerfile says.
+ * @param {{ status?: string, editedLines?: number[] }|null|undefined} alignment  the report's `alignment`
+ * @param {{ total?: number, byScope?: { user: number, baseByUser: number }|null }|null|undefined} waste  the report's `waste`
+ * @returns {{ code: string, reason: string, hiddenBytes: number }|null}
+ */
+export function unverifiedSavings(alignment, waste) {
+  const status = alignment?.status;
+  let code = null;
+  let reason = null;
+  if (status === 'mismatch') {
+    code = 'ALIGNMENT_MISMATCH';
+    reason = 'the Dockerfile does not match the image (ALIGNMENT_MISMATCH); pass the Dockerfile the image was built from';
+  } else if (status === 'no-dockerfile') {
+    code = 'NO_DOCKERFILE';
+    reason = 'no Dockerfile was given; pass the Dockerfile the image was built from (-f)';
+  } else if (status === 'partial' && (alignment.editedLines?.length ?? 0) > 0) {
+    code = 'ALIGNMENT_PARTIAL';
+    reason = 'the Dockerfile was edited after the image was built (ALIGNMENT_PARTIAL); rebuild the image and run again';
+  }
+  if (code === null) return null;
+  // Bytes the Dockerfile's own lines hid; with no base boundary all hidden bytes count.
+  const hiddenBytes = waste?.byScope ? waste.byScope.user + waste.byScope.baseByUser : (waste?.total ?? 0);
+  return hiddenBytes > 0 ? { code, reason, hiddenBytes } : null;
+}
+
+function headline(recommendations, totals, unverified) {
   const counted = recommendations.filter((r) => r.countsTowardTotal);
   const exact = (tier) => sum(counted.filter((r) => r.tier === tier && r.prediction.kind === 'exact').map((r) => r.prediction.bytes));
   const ranges = counted.filter((r) => r.tier === 2 && r.prediction.kind === 'range');
@@ -112,11 +184,13 @@ function headline(recommendations, totals) {
   const reviewRange = { min: sum(ranges.map((r) => r.prediction.min)), max: sum(ranges.map((r) => r.prediction.max)) };
   const structuralCount = recommendations.filter((r) => r.tier === 3).length;
   const share = totals.contentBytes > 0 ? (100 * safeBytes) / totals.contentBytes : 0;
-  const reviewMin = reviewExactBytes + reviewRange.min;
-  const reviewMax = reviewExactBytes + reviewRange.max;
+  const reviewMin = sum([reviewExactBytes, reviewRange.min]);
+  const reviewMax = sum([reviewExactBytes, reviewRange.max]);
   const parts = [];
   if (safeBytes > 0) parts.push(`${fmt(safeBytes)} (${share.toFixed(1)}%) can be removed with no change in behaviour.`);
-  else parts.push('No risk-free saving was found.');
+  else if (unverified !== null) {
+    parts.push(`The saving could not be checked: ${unverified.reason}. ${fmt(unverified.hiddenBytes)} is stored but hidden by later layers, so a risk-free saving may exist.`);
+  } else parts.push('No risk-free saving was found.');
   if (reviewMax > 0) {
     parts.push(`A further ${reviewMin === reviewMax ? fmt(reviewMin) : `${fmt(reviewMin)} to ${fmt(reviewMax)}`} is possible with trade-offs to review.`);
   }
@@ -127,7 +201,7 @@ function headline(recommendations, totals) {
     reviewExactBytes,
     reviewRange,
     structuralCount,
-    // CONTRACTS names, kept for consumers of the original shape.
+    // Original names, kept for consumers of the original shape.
     tier1Bytes: safeBytes,
     tier2ExactBytes: reviewExactBytes,
     tier2Range: reviewRange,
@@ -187,7 +261,10 @@ export function buildReport(result, options = {}) {
   const { recommendations, ops, edited } = runRules(ctx, { ignore: options.ignore });
 
   const pairOfLayer = new Map();
-  for (const p of alignment.pairs) if (p.layer !== null) pairOfLayer.set(p.layer, p);
+  // Lines only from an alignment that holds: under a mismatch a pairing is a guess (reported by layer only).
+  if (alignment.status === 'aligned' || alignment.status === 'partial') {
+    for (const p of alignment.pairs) if (p.layer !== null) pairOfLayer.set(p.layer, p);
+  }
   const k = alignment.baseLayerCount;
   const wastedHere = new Map();
   for (const w of ctx.waste) wastedHere.set(w.storedIn, (wastedHere.get(w.storedIn) ?? 0) + w.bytes);
@@ -206,7 +283,8 @@ export function buildReport(result, options = {}) {
       compressedBytes: compressedKnown ? l.blobLength : null,
       sizePrecision: l.sizePrecision,
       wastedHere: wastedHere.get(l.index) ?? 0,
-      entryCount: l.fileEnd - l.fileStart,
+      markerBytes: l.markerBytes ?? 0,
+      entryCount: l.entryCount ?? l.fileEnd - l.fileStart,
       createdBy: h === null ? null : redactCreatedBy(h.createdBy),
       instruction: ins === null ? null : ins.index,
       line: ins === null ? null : ins.lineStart,
@@ -226,6 +304,7 @@ export function buildReport(result, options = {}) {
     compressedEstimateBytes: null,
     visibleBytes: fs.visibleBytes,
     wasteBytes,
+    markerBytes: sum(index.layers.map((l) => l.markerBytes ?? 0)),
     boundaryKnown: k !== null,
     base: k === null ? null : bucket(index, index.layers.slice(0, k)),
     user: k === null ? null : bucket(index, index.layers.slice(k)),
@@ -248,7 +327,7 @@ export function buildReport(result, options = {}) {
   for (const p of pkgs) {
     managers[p.manager] ??= { count: 0, bytes: 0 };
     managers[p.manager].count++;
-    managers[p.manager].bytes += p.measuredBytes;
+    managers[p.manager].bytes = sum([managers[p.manager].bytes, p.measuredBytes]);
   }
 
   const sourceLines = model ? model.text.split('\n') : [];
@@ -302,7 +381,7 @@ export function buildReport(result, options = {}) {
       rewrites: r.rewrites.map(withOriginal),
       lines: r.instructions.map((i) => model.instructions[i]).filter(Boolean).map((ins) => ({ start: ins.lineStart, end: ins.lineEnd })),
     })),
-    headline: headline(recommendations, totals),
+    headline: headline(recommendations, totals, unverifiedSavings(alignment, { total: wasteBytes, byScope: k === null ? null : byScope })),
     rules: RULE_ORDER,
     warnings,
   };

@@ -1,0 +1,9 @@
+{
+  "summary": "Below the review floor (under 1 MB and 1% of the image): the repository metadata (.git) of the project is copied into the image; add it to .dockerignore",
+  "absent": [
+    "base-swap-slim",
+    "base-swap-distroless",
+    "multi-stage-split"
+  ],
+  "maxSavingsBytes": 1000000
+}

@@ -1,0 +1,13 @@
+{
+  "summary": "apt-get update in a RUN of its own, then a copied script that installs from those lists: the lists cannot be removed in the first RUN, and the script's steps are not visible, so the advice is a review item with no rewrite",
+  "any": [
+    "clean-apt-same-run"
+  ],
+  "absent": [
+    "base-swap-slim",
+    "base-swap-distroless",
+    "multi-stage-split"
+  ],
+  "minSavingsBytes": 3000000,
+  "maxSavingsBytes": 0
+}

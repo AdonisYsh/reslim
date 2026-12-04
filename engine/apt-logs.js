@@ -37,19 +37,25 @@
 // A corrupt or cut gzip stream is left compressed with APT_LOG_GZIP_FAILED;
 // this function never throws for bad bytes.
 //
-// Multi-member gzip (members concatenated, valid per RFC 1952; logrotate
-// writes one member): Node 22.23 inflates every member and returns their
-// concatenation; Firefox 157 errors after the first member ("Unexpected input
-// after the end of stream") → APT_LOG_GZIP_FAILED. Trailing zero padding
-// fails in both. The two environments therefore disagree on such a log; R5
-// (plan T2.4) owns the diagnosis.
+// Multi-member gzip (members concatenated, valid per RFC 1952 and read in full
+// by gzip -d; logrotate writes one member) is NOT supported, and fails the same
+// way in every environment: APT_LOG_GZIP_FAILED, the log left compressed. The
+// WHATWG Compression Streams spec treats bytes after the first member as an
+// error, and Node 24 and Firefox 157 do ("Trailing junk found after the end of
+// the compressed stream" / "Unexpected input after the end of stream"). Node
+// 22.23 is lenient and inflates every member, so inflate() checks the gzip
+// trailer's ISIZE (the last four bytes, the member's output length mod 2^32)
+// against the bytes produced: they differ whenever an earlier member produced
+// output, which makes Node 22 reject what Node 24 rejects. (When every earlier
+// member is empty the check passes and the output is the same as for one
+// member.) Trailing zero padding fails in all of them.
 //
 // `signal?.throwIfAborted()` runs before the first log and between logs; it
 // rejects with the signal's reason.
 //
 // Warning codes (module 'apt-logs'), all left for `packages` to report as
 // APT_LOG_GZIP as well:
-//   APT_LOG_GZIP_FAILED           warn  not decompressible (corrupt, cut, or multi-member in Firefox); details {path, cause}
+//   APT_LOG_GZIP_FAILED           warn  not decompressible (corrupt, cut, padded or multi-member); details {path, cause}
 //   APT_LOG_GZIP_TOO_LARGE        warn  inflates to more than maxBytes; details {path, limit}
 //   APT_LOG_GZIP_BUDGET_EXCEEDED  warn  the total or the attempt limit was reached; details {limit, maxLogs, count, paths}
 
@@ -173,6 +179,11 @@ async function inflate(bytes, limit) {
   } catch (err) {
     return { status: 'failed', cause: String(err?.message || err), produced };
   }
+  if (produced % 2 ** 32 !== readIsize(bytes)) {
+    // Only a multi-member stream gets here: one valid member always ends with
+    // the length of its output (the inflater has verified it).
+    return { status: 'failed', cause: 'bytes follow the first gzip member (multi-member gzip is not supported)', produced };
+  }
   const result = new Uint8Array(produced);
   let at = 0;
   for (const c of chunks) {
@@ -180,4 +191,10 @@ async function inflate(bytes, limit) {
     at += c.byteLength;
   }
   return { status: 'ok', bytes: result, produced };
+}
+
+/** The gzip trailer's ISIZE: the last four bytes, little-endian. */
+function readIsize(bytes) {
+  const n = bytes.length;
+  return (bytes[n - 4] | (bytes[n - 3] << 8) | (bytes[n - 2] << 16) | (bytes[n - 1] << 24)) >>> 0;
 }

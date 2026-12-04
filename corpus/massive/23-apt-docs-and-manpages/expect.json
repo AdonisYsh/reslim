@@ -1,0 +1,7 @@
+{
+  "summary": "documentation packages: the HTML docs and man pages under /usr/share/doc and /usr/share/man are never read at runtime",
+  "any": [
+    "remove-docs"
+  ],
+  "minSavingsBytes": 5000000
+}

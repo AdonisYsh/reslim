@@ -1,0 +1,6 @@
+{
+  "summary": "a later RUN reads the package lists through a variable an ENV sets: they may go only after it, in the merged RUN",
+  "any": [
+    "clean-apt-same-run"
+  ]
+}

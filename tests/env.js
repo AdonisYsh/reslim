@@ -1,14 +1,11 @@
-// env.js — fixture access that works in Node and in the browser.
-//
-// The environment is chosen by `typeof process`: Node reads files with fs,
-// the browser fetches them relative to this module (tests.html must be served
-// over http://localhost, not opened from file://).
+// env.js — fixture access for the tests, which run under Node. The environment
+// is chosen by `typeof process`; the fetch branch is kept for non-Node hosts.
 
 export const isNode = typeof process !== 'undefined' && Boolean(process.versions?.node);
 
 const ROOT = new URL('../', import.meta.url);
 
-/** Fixture images built by fixtures.sh and dumped into fixtures/index/. */
+/** Fixture images built by fixtures/build-fixtures.sh and dumped into fixtures/index/. */
 export const FIXTURE_NAMES = Object.freeze(['a', 'a-fixed', 'a-legacy', 'b', 'c', 'd', 'd-multistage', 'e', 'f', 'g']);
 
 /** Bytes of a repository file; null when it does not exist. */
@@ -42,7 +39,7 @@ export function base64ToBytes(text) {
   return out;
 }
 
-/** fixtures/expected/<name>.json: the hand-verified oracles of one fixture (CONTRACTS §5). */
+/** fixtures/expected/<name>.json: the hand-verified oracles of one fixture. */
 export async function loadExpected(name) {
   const text = await readText(`fixtures/expected/${name}.json`);
   if (text === null) throw new Error(`fixtures/expected/${name}.json is missing`);

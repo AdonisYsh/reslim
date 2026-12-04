@@ -1,5 +1,4 @@
-// pipeline.js — the one entry point that chains every engine module (CONTRACTS §1,
-// "Pipeline run order").
+// pipeline.js — the one entry point that chains every engine module.
 //
 // It returns the `AnalysisResult` below: the accumulated `AnalysisContext` plus
 // the warnings and the `ReportMeta` fields; engine/report.js turns it into the
@@ -86,14 +85,14 @@ const ENGINE_VERSION = '0.1.0';
  * @param {AnalyzeRequest} input
  * @returns {Promise<AnalysisResult>}
  * @throws {EngineError} NO_INPUT when neither `source` nor `historyJson` is given; the
- *         reader, history-json and base-inspect errors (§7) from their stages
+ *         reader, history-json and base-inspect errors from their stages
  */
 export async function analyze(input) {
   const { source, historyJson, dockerfile, baseInspect, baseHistoryCount, options, onProgress, signal } = input ?? {};
   signal?.throwIfAborted();
   let index;
   if (source != null) {
-    // The pipeline's onCapture hook discards (CONTRACTS); only the index's retained copies matter.
+    // The pipeline's onCapture hook discards; only the index's retained copies matter.
     index = await indexImage(source, options, { onProgress, onCapture() {} });
   } else if (historyJson != null) {
     index = parseHistoryJson(historyJson);
@@ -186,14 +185,17 @@ export async function analyzeIndex(index, input) {
 /**
  * align(), plus a base boundary read off the alignment itself when no base
  * inspect was given: with every final-stage instruction matched to history
- * (status 'aligned'), the layers below the first matched instruction can only
+ * (status 'aligned', or 'partial' only because the history spells build variables
+ * out — never when a line was edited after the build), the layers below the first matched instruction can only
  * be the base image's. The boundary is then fed back as a diff-id prefix so
  * every consumer sees one consistent Alignment; `baseBoundaryMethod` says
  * 'dockerfile-alignment' and BASE_BOUNDARY_UNKNOWN is dropped.
  */
 function alignWithFallback(index, model, baseRef) {
   const first = align(index, model, baseRef);
-  if (model === null || first.status !== 'aligned' || first.baseLayerCount !== null) return first;
+  const edited = first.warnings.some((w) => w.code === 'ALIGNMENT_PARTIAL' && w.severity !== 'info');
+  const usable = first.status === 'aligned' || (first.status === 'partial' && !edited);
+  if (model === null || !usable || first.baseLayerCount !== null) return first;
   const firstOwn = first.pairs.find((p) => p.instruction !== null);
   if (!firstOwn) return first;
   let k = 0;
@@ -204,7 +206,7 @@ function alignWithFallback(index, model, baseRef) {
   const diffIds = index.layers.slice(0, k).map((l) => l.diffId);
   if (k === 0 || diffIds.some((d) => typeof d !== 'string')) return first;
   const second = align(index, model, { id: null, repoTags: [], diffIds, shell: null, historyCount: null, warnings: [] });
-  if (second.status !== 'aligned' || second.baseLayerCount !== k) return first;
+  if (second.status !== first.status || second.baseLayerCount !== k) return first;
   return {
     ...second,
     baseBoundaryMethod: 'dockerfile-alignment',

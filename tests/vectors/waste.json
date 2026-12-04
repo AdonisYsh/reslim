@@ -1,0 +1,1269 @@
+[
+ {
+  "name": "V1 whiteout deletes a file; an empty file joins the same finding",
+  "layers": 2,
+  "base": null,
+  "files": [
+   [
+    0,
+    "a",
+    "file",
+    100
+   ],
+   [
+    0,
+    "e",
+    "file",
+    0
+   ],
+   [
+    1,
+    "a",
+    "whiteout",
+    0
+   ],
+   [
+    1,
+    "e",
+    "whiteout",
+    0
+   ]
+  ],
+  "visibleBytes": 0,
+  "findings": [
+   [
+    "deleted",
+    "n/a",
+    100,
+    0,
+    1,
+    "user",
+    [
+     0,
+     1
+    ],
+    null
+   ]
+  ]
+ },
+ {
+  "name": "V2 whiteout of a directory hides the tree; dir and symlink are hidden but not members",
+  "layers": 2,
+  "base": null,
+  "files": [
+   [
+    0,
+    "d",
+    "dir",
+    0
+   ],
+   [
+    0,
+    "d/x",
+    "file",
+    10
+   ],
+   [
+    0,
+    "d/y",
+    "file",
+    20
+   ],
+   [
+    0,
+    "d/l",
+    "symlink",
+    0,
+    420,
+    0,
+    0,
+    0,
+    "x"
+   ],
+   [
+    1,
+    "d",
+    "whiteout",
+    0
+   ]
+  ],
+  "visibleBytes": 0,
+  "hidden": [
+   [
+    0,
+    "whiteout",
+    4
+   ],
+   [
+    1,
+    "whiteout",
+    4
+   ],
+   [
+    2,
+    "whiteout",
+    4
+   ],
+   [
+    3,
+    "whiteout",
+    4
+   ]
+  ],
+  "findings": [
+   [
+    "deleted",
+    "n/a",
+    30,
+    0,
+    1,
+    "user",
+    [
+     1,
+     2
+    ],
+    "d"
+   ]
+  ]
+ },
+ {
+  "name": "V3 opaque hides lower children only; the same-layer re-add is visible; the lower dir entry stays",
+  "layers": 2,
+  "base": null,
+  "files": [
+   [
+    0,
+    "d",
+    "dir",
+    0
+   ],
+   [
+    0,
+    "d/x",
+    "file",
+    10
+   ],
+   [
+    0,
+    "d/y",
+    "file",
+    20
+   ],
+   [
+    1,
+    "d",
+    "opaque",
+    0
+   ],
+   [
+    1,
+    "d/x",
+    "file",
+    5
+   ]
+  ],
+  "visibleBytes": 5,
+  "hidden": [
+   [
+    1,
+    "opaque",
+    3
+   ],
+   [
+    2,
+    "opaque",
+    3
+   ]
+  ],
+  "findings": [
+   [
+    "opaque",
+    "n/a",
+    30,
+    0,
+    1,
+    "user",
+    [
+     1,
+     2
+    ],
+    "d"
+   ]
+  ]
+ },
+ {
+  "name": "V4 overwrite with a different size",
+  "layers": 2,
+  "base": null,
+  "files": [
+   [
+    0,
+    "a",
+    "file",
+    100
+   ],
+   [
+    1,
+    "a",
+    "file",
+    200
+   ]
+  ],
+  "visibleBytes": 200,
+  "findings": [
+   [
+    "overwritten",
+    "n/a",
+    100,
+    0,
+    1,
+    "user",
+    [
+     0
+    ],
+    null
+   ]
+  ]
+ },
+ {
+  "name": "V5 same size, mtime-only difference, no hash → overwritten",
+  "layers": 2,
+  "base": null,
+  "files": [
+   [
+    0,
+    "a",
+    "file",
+    100,
+    420,
+    0,
+    0,
+    100
+   ],
+   [
+    1,
+    "a",
+    "file",
+    100,
+    420,
+    0,
+    0,
+    200
+   ]
+  ],
+  "visibleBytes": 100,
+  "findings": [
+   [
+    "overwritten",
+    "n/a",
+    100,
+    0,
+    1,
+    "user",
+    [
+     0
+    ],
+    null
+   ]
+  ]
+ },
+ {
+  "name": "V6 same size, uid differs, no hash → modified-copy unproven (chown copy-up)",
+  "layers": 2,
+  "base": null,
+  "files": [
+   [
+    0,
+    "a",
+    "file",
+    100,
+    420,
+    0,
+    0,
+    0
+   ],
+   [
+    1,
+    "a",
+    "file",
+    100,
+    420,
+    1000,
+    1000,
+    0
+   ]
+  ],
+  "visibleBytes": 100,
+  "findings": [
+   [
+    "modified-copy",
+    "unproven",
+    100,
+    0,
+    1,
+    "user",
+    [
+     0
+    ],
+    null
+   ]
+  ]
+ },
+ {
+  "name": "V7 same size, complete hashes equal, mode differs → modified-copy hash (chmod copy-up)",
+  "layers": 2,
+  "base": null,
+  "files": [
+   [
+    0,
+    "a",
+    "file",
+    100,
+    420,
+    0,
+    0,
+    0,
+    null,
+    "sha256c4:h1"
+   ],
+   [
+    1,
+    "a",
+    "file",
+    100,
+    493,
+    0,
+    0,
+    0,
+    null,
+    "sha256c4:h1"
+   ]
+  ],
+  "visibleBytes": 100,
+  "findings": [
+   [
+    "modified-copy",
+    "hash",
+    100,
+    0,
+    1,
+    "user",
+    [
+     0
+    ],
+    null
+   ]
+  ]
+ },
+ {
+  "name": "V8 identical re-copy and proven-different content are both overwritten and share one finding",
+  "layers": 2,
+  "base": null,
+  "files": [
+   [
+    0,
+    "a",
+    "file",
+    100,
+    420,
+    0,
+    0,
+    0,
+    null,
+    "sha256c4:h1"
+   ],
+   [
+    0,
+    "b",
+    "file",
+    100,
+    420,
+    0,
+    0,
+    0,
+    null,
+    "sha256c4:h2"
+   ],
+   [
+    1,
+    "a",
+    "file",
+    100,
+    420,
+    0,
+    0,
+    0,
+    null,
+    "sha256c4:h1"
+   ],
+   [
+    1,
+    "b",
+    "file",
+    100,
+    420,
+    1000,
+    0,
+    0,
+    null,
+    "sha256c4:h3"
+   ]
+  ],
+  "visibleBytes": 200,
+  "findings": [
+   [
+    "overwritten",
+    "n/a",
+    200,
+    0,
+    1,
+    "user",
+    [
+     0,
+     1
+    ],
+    null
+   ]
+  ]
+ },
+ {
+  "name": "V9 partial hashes prove inequality even though uid differs",
+  "layers": 2,
+  "base": null,
+  "files": [
+   [
+    0,
+    "a",
+    "file",
+    8388608,
+    420,
+    0,
+    0,
+    0,
+    null,
+    "sha256c4p1:p1"
+   ],
+   [
+    1,
+    "a",
+    "file",
+    8388608,
+    420,
+    1000,
+    0,
+    0,
+    null,
+    "sha256c4p1:p2"
+   ]
+  ],
+  "visibleBytes": 8388608,
+  "findings": [
+   [
+    "overwritten",
+    "n/a",
+    8388608,
+    0,
+    1,
+    "user",
+    [
+     0
+    ],
+    null
+   ]
+  ]
+ },
+ {
+  "name": "V10 hardlink target deleted, link survives: bytes stay visible, the finding has 0 bytes",
+  "layers": 2,
+  "base": null,
+  "files": [
+   [
+    0,
+    "a",
+    "file",
+    100
+   ],
+   [
+    0,
+    "b",
+    "hardlink",
+    0,
+    420,
+    0,
+    0,
+    0,
+    "a"
+   ],
+   [
+    1,
+    "a",
+    "whiteout",
+    0
+   ]
+  ],
+  "visibleBytes": 100,
+  "findings": [
+   [
+    "deleted",
+    "n/a",
+    0,
+    0,
+    1,
+    "user",
+    [
+     0
+    ],
+    null
+   ]
+  ]
+ },
+ {
+  "name": "V11 the last group member dies: bytes go to that member's finding",
+  "layers": 3,
+  "base": null,
+  "files": [
+   [
+    0,
+    "a",
+    "file",
+    100
+   ],
+   [
+    0,
+    "b",
+    "hardlink",
+    0,
+    420,
+    0,
+    0,
+    0,
+    "a"
+   ],
+   [
+    1,
+    "a",
+    "whiteout",
+    0
+   ],
+   [
+    2,
+    "b",
+    "whiteout",
+    0
+   ]
+  ],
+  "visibleBytes": 0,
+  "findings": [
+   [
+    "deleted",
+    "n/a",
+    0,
+    0,
+    1,
+    "user",
+    [
+     0
+    ],
+    null
+   ],
+   [
+    "deleted",
+    "n/a",
+    100,
+    0,
+    2,
+    "user",
+    [
+     1
+    ],
+    null
+   ]
+  ]
+ },
+ {
+  "name": "V12 directory replaced by a file: children parent-hidden → overwritten; the dir entry is not a member",
+  "layers": 2,
+  "base": null,
+  "files": [
+   [
+    0,
+    "d",
+    "dir",
+    0
+   ],
+   [
+    0,
+    "d/x",
+    "file",
+    10
+   ],
+   [
+    1,
+    "d",
+    "file",
+    5
+   ]
+  ],
+  "visibleBytes": 5,
+  "hidden": [
+   [
+    0,
+    "type-change",
+    2
+   ],
+   [
+    1,
+    "parent-hidden",
+    null
+   ]
+  ],
+  "findings": [
+   [
+    "overwritten",
+    "n/a",
+    10,
+    0,
+    1,
+    "user",
+    [
+     1
+    ],
+    "d"
+   ]
+  ]
+ },
+ {
+  "name": "V13 whiteout and re-create in one layer is deleted, not overwritten; a no-op whiteout does nothing",
+  "layers": 2,
+  "base": null,
+  "files": [
+   [
+    0,
+    "a",
+    "file",
+    100
+   ],
+   [
+    1,
+    "a",
+    "whiteout",
+    0
+   ],
+   [
+    1,
+    "a",
+    "file",
+    100
+   ],
+   [
+    1,
+    "zzz",
+    "whiteout",
+    0
+   ]
+  ],
+  "visibleBytes": 100,
+  "hidden": [
+   [
+    0,
+    "whiteout",
+    1
+   ]
+  ],
+  "findings": [
+   [
+    "deleted",
+    "n/a",
+    100,
+    0,
+    1,
+    "user",
+    [
+     0
+    ],
+    null
+   ]
+  ]
+ },
+ {
+  "name": "V14 the same path twice in one layer: the earlier entry is overwritten within the layer",
+  "layers": 1,
+  "base": null,
+  "files": [
+   [
+    0,
+    "a",
+    "file",
+    100
+   ],
+   [
+    0,
+    "a",
+    "file",
+    100
+   ]
+  ],
+  "visibleBytes": 100,
+  "hidden": [
+   [
+    0,
+    "overwrite",
+    1
+   ]
+  ],
+  "findings": [
+   [
+    "overwritten",
+    "n/a",
+    100,
+    0,
+    0,
+    "user",
+    [
+     0
+    ],
+    null
+   ]
+  ]
+ },
+ {
+  "name": "V15 user layer deleting a base file → base-by-user; without a boundary → user",
+  "layers": 2,
+  "base": 1,
+  "files": [
+   [
+    0,
+    "a",
+    "file",
+    100
+   ],
+   [
+    0,
+    "b",
+    "file",
+    50
+   ],
+   [
+    1,
+    "a",
+    "whiteout",
+    0
+   ]
+  ],
+  "visibleBytes": 50,
+  "findings": [
+   [
+    "deleted",
+    "n/a",
+    100,
+    0,
+    1,
+    "base-by-user",
+    [
+     0
+    ],
+    null
+   ]
+  ],
+  "alsoWith": {
+   "base": null,
+   "findings": [
+    [
+     "deleted",
+     "n/a",
+     100,
+     0,
+     1,
+     "user",
+     [
+      0
+     ],
+     null
+    ]
+   ]
+  }
+ },
+ {
+  "name": "V16 waste inside the base image's own layers → base",
+  "layers": 3,
+  "base": 2,
+  "files": [
+   [
+    0,
+    "a",
+    "file",
+    100
+   ],
+   [
+    1,
+    "a",
+    "whiteout",
+    0
+   ],
+   [
+    2,
+    "c",
+    "file",
+    7
+   ]
+  ],
+  "visibleBytes": 7,
+  "findings": [
+   [
+    "deleted",
+    "n/a",
+    100,
+    0,
+    1,
+    "base",
+    [
+     0
+    ],
+    null
+   ]
+  ]
+ },
+ {
+  "name": "V17 delete, recreate, chown: two findings, the whiteout decides the first, the hash the second",
+  "layers": 4,
+  "base": null,
+  "files": [
+   [
+    0,
+    "d",
+    "dir",
+    0
+   ],
+   [
+    0,
+    "d/x",
+    "file",
+    100,
+    420,
+    0,
+    0,
+    0,
+    null,
+    "sha256c4:h1"
+   ],
+   [
+    1,
+    "d",
+    "whiteout",
+    0
+   ],
+   [
+    2,
+    "d",
+    "dir",
+    0
+   ],
+   [
+    2,
+    "d/x",
+    "file",
+    100,
+    420,
+    0,
+    0,
+    0,
+    null,
+    "sha256c4:h1"
+   ],
+   [
+    3,
+    "d/x",
+    "file",
+    100,
+    420,
+    1000,
+    1000,
+    0,
+    null,
+    "sha256c4:h1"
+   ]
+  ],
+  "visibleBytes": 100,
+  "hidden": [
+   [
+    0,
+    "whiteout",
+    2
+   ],
+   [
+    1,
+    "whiteout",
+    2
+   ],
+   [
+    4,
+    "overwrite",
+    5
+   ]
+  ],
+  "findings": [
+   [
+    "deleted",
+    "n/a",
+    100,
+    0,
+    1,
+    "user",
+    [
+     1
+    ],
+    "d"
+   ],
+   [
+    "modified-copy",
+    "hash",
+    100,
+    2,
+    3,
+    "user",
+    [
+     4
+    ],
+    "d"
+   ]
+  ]
+ },
+ {
+  "name": "V18 opaque, identical re-add, then whiteout: opaque first, deleted second",
+  "layers": 3,
+  "base": null,
+  "files": [
+   [
+    0,
+    "d",
+    "dir",
+    0
+   ],
+   [
+    0,
+    "d/x",
+    "file",
+    10
+   ],
+   [
+    1,
+    "d",
+    "opaque",
+    0
+   ],
+   [
+    1,
+    "d/x",
+    "file",
+    10
+   ],
+   [
+    2,
+    "d/x",
+    "whiteout",
+    0
+   ]
+  ],
+  "visibleBytes": 0,
+  "findings": [
+   [
+    "opaque",
+    "n/a",
+    10,
+    0,
+    1,
+    "user",
+    [
+     1
+    ],
+    "d"
+   ],
+   [
+    "deleted",
+    "n/a",
+    10,
+    1,
+    2,
+    "user",
+    [
+     3
+    ],
+    "d"
+   ]
+  ]
+ },
+ {
+  "name": "V19 two markers cover one file in one layer: the first in tar order is the hider",
+  "layers": 2,
+  "base": null,
+  "files": [
+   [
+    0,
+    "d",
+    "dir",
+    0
+   ],
+   [
+    0,
+    "d/x",
+    "file",
+    10
+   ],
+   [
+    1,
+    "d/x",
+    "whiteout",
+    0
+   ],
+   [
+    1,
+    "d",
+    "whiteout",
+    0
+   ]
+  ],
+  "visibleBytes": 0,
+  "hidden": [
+   [
+    0,
+    "whiteout",
+    3
+   ],
+   [
+    1,
+    "whiteout",
+    2
+   ]
+  ],
+  "findings": [
+   [
+    "deleted",
+    "n/a",
+    10,
+    0,
+    1,
+    "user",
+    [
+     1
+    ],
+    "d"
+   ]
+  ]
+ },
+ {
+  "name": "V20 symlinks are not followed and carry no bytes: no finding at all",
+  "layers": 2,
+  "base": null,
+  "files": [
+   [
+    0,
+    "real",
+    "file",
+    100
+   ],
+   [
+    0,
+    "link",
+    "symlink",
+    0,
+    420,
+    0,
+    0,
+    0,
+    "real"
+   ],
+   [
+    1,
+    "link",
+    "whiteout",
+    0
+   ]
+  ],
+  "visibleBytes": 100,
+  "hidden": [
+   [
+    1,
+    "whiteout",
+    2
+   ]
+  ],
+  "findings": []
+ },
+ {
+  "name": "V21 chain: chown copy then a bigger rewrite: one finding per layer pair",
+  "layers": 3,
+  "base": null,
+  "files": [
+   [
+    0,
+    "a",
+    "file",
+    100,
+    420,
+    0,
+    0,
+    0
+   ],
+   [
+    1,
+    "a",
+    "file",
+    100,
+    420,
+    1000,
+    0,
+    0
+   ],
+   [
+    2,
+    "a",
+    "file",
+    200
+   ]
+  ],
+  "visibleBytes": 200,
+  "findings": [
+   [
+    "modified-copy",
+    "unproven",
+    100,
+    0,
+    1,
+    "user",
+    [
+     0
+    ],
+    null
+   ],
+   [
+    "overwritten",
+    "n/a",
+    100,
+    1,
+    2,
+    "user",
+    [
+     1
+    ],
+    null
+   ]
+  ]
+ },
+ {
+  "name": "V22 root opaque hides everything lower; directory is null",
+  "layers": 2,
+  "base": null,
+  "files": [
+   [
+    0,
+    "a",
+    "file",
+    1
+   ],
+   [
+    0,
+    "d/x",
+    "file",
+    2
+   ],
+   [
+    1,
+    "",
+    "opaque",
+    0
+   ],
+   [
+    1,
+    "a",
+    "file",
+    3
+   ]
+  ],
+  "visibleBytes": 3,
+  "findings": [
+   [
+    "opaque",
+    "n/a",
+    3,
+    0,
+    1,
+    "user",
+    [
+     0,
+     1
+    ],
+    null
+   ]
+  ]
+ },
+ {
+  "name": "V23 file replaced by a directory, then the directory's child deleted by the user over a base boundary",
+  "layers": 3,
+  "base": 1,
+  "files": [
+   [
+    0,
+    "p",
+    "file",
+    40
+   ],
+   [
+    1,
+    "p",
+    "dir",
+    0
+   ],
+   [
+    1,
+    "p/c",
+    "file",
+    8
+   ],
+   [
+    2,
+    "p/c",
+    "whiteout",
+    0
+   ]
+  ],
+  "visibleBytes": 0,
+  "hidden": [
+   [
+    0,
+    "type-change",
+    1
+   ],
+   [
+    2,
+    "whiteout",
+    3
+   ]
+  ],
+  "findings": [
+   [
+    "overwritten",
+    "n/a",
+    40,
+    0,
+    1,
+    "base-by-user",
+    [
+     0
+    ],
+    null
+   ],
+   [
+    "deleted",
+    "n/a",
+    8,
+    1,
+    2,
+    "user",
+    [
+     2
+    ],
+    "p"
+   ]
+  ]
+ }
+]

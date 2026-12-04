@@ -1,0 +1,79 @@
+name: Bug report
+description: Report a problem with reslim's output, exit code or behaviour
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not report security vulnerabilities here. Use GitHub's private
+        reporting as described in [SECURITY.md](../../SECURITY.md).
+
+  - type: input
+    id: version
+    attributes:
+      label: reslim version
+      description: Output of `reslim --version`, or the release tag or commit SHA used by the action.
+      placeholder: "0.1.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: how
+    attributes:
+      label: How was it run?
+      options:
+        - Command line
+        - GitHub Action
+        - Container image
+    validations:
+      required: true
+
+  - type: textarea
+    id: command
+    attributes:
+      label: Command or workflow
+      description: The command line, or the workflow step (`uses:` and `with:`). Replace anything secret with a placeholder.
+      render: shell
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behaviour
+      description: What you expected reslim to do.
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behaviour
+      description: What reslim did instead. Paste the output, and say which part of it is wrong.
+      render: text
+    validations:
+      required: true
+
+  - type: input
+    id: exit-code
+    attributes:
+      label: Exit code
+      description: The exit code (0, 1, 2, 3, 130 or 143). Run `echo $?` straight after reslim.
+    validations:
+      required: false
+
+  - type: input
+    id: code
+    attributes:
+      label: Error or warning code
+      description: Optional. The code in the message (`reslim: NOT_A_TAR: …`) or in the report's `warnings[].code`. See docs/codes.md.
+    validations:
+      required: false
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Anything else
+      description: Optional. Dockerfile or image details that help reproduce the problem, with secrets removed.
+    validations:
+      required: false

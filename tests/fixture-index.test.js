@@ -1,5 +1,5 @@
 // The committed index dumps (fixtures/index/*.json, written by
-// tools/dump-index.mjs from the fixtures.sh images).
+// tools/dump-index.mjs from the fixtures/build-fixtures.sh images).
 
 import { test, assert } from './runner.js';
 import { FIXTURE_NAMES, loadIndexDump } from './env.js';

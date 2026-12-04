@@ -1,0 +1,7 @@
+{
+  "summary": "apk add --no-cache, COPY --chown, nothing left behind",
+  "absent": [
+    "clean-apk-cache",
+    "copy-chown"
+  ]
+}

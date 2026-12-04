@@ -4,7 +4,7 @@
 //   node tools/dump-index.mjs IMAGE.tar [-o OUT.json]
 //   node tools/dump-index.mjs --fixtures DIR --out-dir DIR
 //
-// The second form indexes every DIR/<name>/image.tar (the layout fixtures.sh
+// The second form indexes every DIR/<name>/image.tar (the layout fixtures/build-fixtures.sh
 // writes) into OUT-DIR/<name>.json. Existing output files are never replaced
 // unless --force is given: the run then exits 2 before writing anything. Output is pass 1
 // only (hash is null everywhere). captured[] keeps path, layer, file and

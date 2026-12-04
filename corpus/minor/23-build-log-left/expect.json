@@ -1,0 +1,4 @@
+{
+  "summary": "Known limit (needs to know what the image is for): the build writes a 1.7 MB log into the image and nothing needs it; send it to /dev/null or delete it in the same RUN (no rule)",
+  "maxSavingsBytes": 5000000
+}

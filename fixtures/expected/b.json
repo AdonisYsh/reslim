@@ -43,15 +43,15 @@
     "copy-chown",
     "chown-before-run",
     "dockerignore-git",
-    "reorder-instructions",
-    "base-swap-alpine"
+    "reorder-instructions"
   ],
   "mustNotRecommend": [
     "clean-apt-same-run",
     "merge-create-delete",
     "pip-no-cache-dir",
     "multi-stage-split",
-    "remove-compilers"
+    "remove-compilers",
+    "base-swap-slim"
   ],
   "safeBytes": 19844828
 }

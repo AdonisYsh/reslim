@@ -1,5 +1,5 @@
 // base-inspect: `docker inspect` of the base image → BaseImageRef.
-// Real inputs: fixtures/base-inspect/<name>.json (verbatim fixtures.sh output).
+// Real inputs: fixtures/base-inspect/<name>.json (verbatim fixtures/build-fixtures.sh output).
 
 import { test, assert } from './runner.js';
 import { FIXTURE_NAMES, readText } from './env.js';

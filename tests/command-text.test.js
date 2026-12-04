@@ -1,4 +1,4 @@
-// command-text: the normalized command text align compares (CONTRACTS §2.3).
+// command-text: the normalized command text align compares.
 // These tests look for each instruction's text among the history entries; they
 // do not pair entries with instructions (that is align's job).
 

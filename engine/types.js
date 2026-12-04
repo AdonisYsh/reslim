@@ -1,7 +1,6 @@
-// types.js — JSDoc typedefs only (CONTRACTS.md §1 and §2). Exports nothing.
+// types.js — JSDoc typedefs only. Exports nothing.
 //
-// A hand-maintained mirror of CONTRACTS.md §1-2 plus the delta sections
-// (ATTRIBUTION-SPEC §9, JUNK-RULES §6, RULES-CATALOGUE §6, WASTE-SPEC §8).
+// Hand-maintained.
 // The code wins on any difference; `node tools/check-types.mjs` checks this
 // file against the runtime.
 
@@ -23,7 +22,7 @@
  * @property {string|null} historyJson        docker history output; used only if source is null
  * @property {string|null} dockerfile         Dockerfile text
  * @property {string|null} baseInspect        optional: `docker inspect <base image>` JSON.
- *                                            The only exact source of the base boundary (§2.3).
+ *                                            The only exact source of the base boundary.
  * @property {number|null} [baseHistoryCount] optional: how many history entries the base image has
  * @property {Partial<ReaderOptions>} [options]
  * @property {ProgressFn} [onProgress]
@@ -33,15 +32,17 @@
 /**
  * @typedef {Object} ReaderOptions
  * @property {number} captureFileLimit    default 16 MiB   per captured file; beyond → truncated
- * @property {number} captureTotalLimit   default 64 MiB   across the bytes the reader *retains*
- *                                                         (§2.1); bytes handed to onCapture and
+ * @property {number} captureTotalLimit   default 64 MiB   across the bytes the reader *retains*;
+ *                                                         bytes handed to onCapture and
  *                                                         then dropped are not counted
  * @property {number} elfTableLimit       default 1 MiB    per ELF file: the most section-table bytes captured,
  *                                                         the size of the pre-table `.shstrtab` buffer, and the
  *                                                         most `.shstrtab` bytes captured after the table
- * @property {number} elfTotalLimit       default 64 MiB
+ * @property {number} elfTotalLimit       default 64 MiB   heap kept by ElfInfo sections across all files: 128 bytes
+ *                                                         per section, plus 64 bytes and its length per distinct
+ *                                                         section name; beyond → later ELF files `truncated`
  * @property {number} jsonBlobLimit       default 4 MiB    manifest/config/index JSON blobs
- * @property {number} maxEntries          default 5,000,000  file entries across all layers; beyond → IMAGE_TOO_LARGE
+ * @property {number} maxEntries          default 2,000,000  file entries across all layers; beyond → IMAGE_TOO_LARGE
  * @property {number} maxLayers           default 1000     layers; beyond → IMAGE_TOO_LARGE
  * @property {boolean} hash               default true     ignored by the reader; engine/pipeline.js skips hashing pass 2 when false
  * @property {number} yieldEveryMs        default 50       await a macrotask at least this often
@@ -110,7 +111,7 @@
  * @property {string[]} diffIds          `.RootFS.Layers`, in order. Decides the base layer boundary.
  * @property {string[]|null} [shell]     `.Config.Shell`: the SHELL the base image leaves set; null when it sets none
  * @property {number|null} [historyCount]  number of history entries of the base image (`docker history`), when the
- *                                       caller knows it: makes the history boundary exact (§2.3)
+ *                                       caller knows it: makes the history boundary exact
  * @property {Warning[]} warnings
  */
 
@@ -163,15 +164,21 @@
  * @property {number} blobLength
  * @property {'none'|'gzip'|'zstd'} compression   'zstd' only where a decompressor is registered
  * @property {number} tarBytes            uncompressed tar stream length. NOT equal to `docker history` SIZE, which
- *                                        is disk usage in 4 KiB blocks (§5). history-json stores that SIZE here.
- * @property {number} contentBytes        Σ FileEntry.size for type 'file' in this layer  (§3)
+ *                                        is disk usage in 4 KiB blocks. history-json stores that SIZE here.
+ * @property {number} contentBytes        Σ h.size over the layer tar's regular-file entries: Σ FileEntry.size for
+ *                                        type 'file' in this layer, plus markerBytes
+ * @property {number} [markerBytes]       file data carried by entries that are no 'file' FileEntry (a whiteout,
+ *                                        opaque or root entry with a body, AUFS metadata); absent for
+ *                                        history-json layers
+ * @property {number} [entryCount]        every entry of the layer tar, also those the index leaves out (the root
+ *                                        directory, AUFS metadata); absent for history-json layers
  * @property {number} fileStart           files[fileStart, fileEnd) belong to this layer
  * @property {number} fileEnd
  * @property {number|null} history        matching HistoryEntry index; null on *every* layer when the
- *                                        counts do not reconcile (HISTORY_UNRECONCILED, §2.3)
+ *                                        counts do not reconcile (HISTORY_UNRECONCILED)
  * @property {'exact'|'approximate'} sizePrecision   'exact' only for sizes read from the layer tar itself
  *                                        (sizeSource 'layer-tar'). Every history-json size is 'approximate',
- *                                        `--human=false` included: it is disk usage (§5).
+ *                                        `--human=false` included: it is disk usage.
  * @property {'layer-tar'|'history'} sizeSource   where tarBytes came from: the saved layer blob
  *                                        (image-reader) or `docker history` SIZE (history-json)
  */
@@ -205,7 +212,8 @@
 // Whiteout mapping (tar name → entry):
 //   dir/.wh.name        → { type:'whiteout', path:'dir/name' }
 //   dir/.wh..wh..opq    → { type:'opaque',   path:'dir' }
-//   dir/.wh..wh.plnk.*  → dropped, warning AUFS_PLINK_IGNORED
+//   .wh..wh.aufs, .wh..wh.plnk, .wh..wh.orph at the layer root → dropped, warning AUFS_PLINK_IGNORED;
+//   entries under them are ordinary files (containerd reads base names only)
 // Root entry ('' after normalization) → dropped. Hardlink target in the same layer only.
 
 /**
@@ -339,7 +347,7 @@
  * @property {number} lineEnd
  * @property {boolean} producesLayer        RUN, COPY, ADD, WORKDIR → true; everything else false.
  *                                          A static expectation only: `align` uses history to decide
- *                                          which entries are layers and uses this only as a check (§2.3).
+ *                                          which entries are layers and uses this only as a check.
  */
 /**
  * @typedef {Object} Heredoc
@@ -380,7 +388,7 @@
 // also has `commands: null`; that is not a give-up.) `#!/bin/sh`-style
 // heredoc scripts are still split.
 // `commands: null` costs only the per-command label; it must never disable
-// package-database or apt-history attribution (§2.7).
+// package-database or apt-history attribution.
 /**
  * @typedef {Object} ParseIssue
  * @property {string} code                  UPPER_SNAKE, stable; listed in dockerfile.js's header
@@ -402,7 +410,7 @@
  * @property {'aligned'|'partial'|'mismatch'|'no-dockerfile'} status
  * @property {number|null} baseHistoryCount    history[0, n) are base image; null = unknown
  * @property {number|null} baseLayerCount      layers[0, k) are base image; null = unknown.
- *                                             This is the field size accounting uses (§3 rule 5).
+ *                                             This is the field size accounting uses.
  * @property {'diff-id-prefix'|'dockerfile-alignment'|'none'} baseBoundaryMethod   'dockerfile-alignment': no base
  *                                             inspect matched; the layers below the first aligned instruction (pipeline.js)
  * @property {number|null} finalStage          Stage index aligned against
@@ -420,7 +428,7 @@
  * @property {number} history
  * @property {number|null} instruction
  * @property {number|null} layer
- * @property {'normalized'|'positional'|'base'|'none'} confidence   no 'exact' level (§2.3)
+ * @property {'normalized'|'positional'|'base'|'none'} confidence   no 'exact' level
  * @property {string} method               short id: 'normalized', 'order', …
  * @property {string|null} note
  */
@@ -481,13 +489,13 @@
  *                                             dpkg this is a multiple of 1024, never an exact size; nothing shows it as one
  * @property {number} measuredBytes            Σ size of owned visible 'file' entries
  * @property {number[]} files                  owned FileEntry indices (visible only)
- * @property {number[]} allFiles               every type==='file' entry owned under the §3.1 owner rule, any
+ * @property {number[]} allFiles               every type==='file' entry owned under the owner rule, any
  *                                             layer, visible or not, ascending
  * @property {number} firstLayer               see firstLayerBasis
  * @property {'db-diff'|'owned-files'} firstLayerBasis
  *   'db-diff'      dpkg only: the first layer whose DpkgStatusSummary lists it. Exact.
  *   'owned-files'  apk, pip, npm: the lowest layer holding one of its owned files, because
- *                  only the highest-layer copy of those databases is retained (§2.1).
+ *                  only the highest-layer copy of those databases is retained.
  * @property {number|null} removedLayer         dpkg only ('db-diff'); null for every other manager
  * @property {number[]} changedLayers          layers in which its database record changed
  * @property {{ layer: number, version: string }[]} versions   only dpkg fills it; other managers give []
@@ -495,10 +503,19 @@
  * @property {string[][]} recommends           clauses of alternative names
  * @property {string[]} provides               flattened names
  * @property {boolean|null} autoInstalled      dpkg: from apt history `automatic`; apk: not in world; npm: not in root deps; else null
- * @property {boolean|null} dev                npm only. First hit wins, in this order:
+ * @property {boolean|null} dev                npm: first hit wins, in this order:
  *   `node_modules/.package-lock.json` entry with `dev:true`; then `package-lock.json` entry with
  *   `dev:true`; then membership of the root `package.json` `devDependencies`. A yarn or pnpm
  *   lockfile is not read in v1 → null.
+ *   pip: from the `dev` dependency groups of the image's pyproject.toml files and every
+ *   installed distribution's METADATA (packages.js markPipDev); else null.
+ * @property {PythonRequirement[]} requires     pip only: the METADATA `Requires-Dist` entries; else []
+ */
+/**
+ * @typedef {Object} PythonRequirement
+ * @property {string} name                     PEP 503 normalized
+ * @property {string[]} extras                 the extras asked for, normalized
+ * @property {string[]|null} [onExtras]        the requiring distribution's extras its marker ties it to; null: none
  */
 /**
  * @typedef {Object} InstallEvent
@@ -571,8 +588,8 @@
  * @property {boolean|null} leaf                non-null only for 'recommends-only'
  */
 /**
- * @typedef {'apt-lists'|'apt-cache'|'apk-cache'|'pip-cache'|'npm-cache'|'build-cache'|'pycache'|'docs'|'man'|'locale'
- *         |'headers'|'static-libs'|'compiler-toolchain'|'dev-dependencies'|'recommends-only'|'git-dir'|'debug-symbols'
+ * @typedef {'apt-lists'|'apt-cache'|'apk-cache'|'rpm-cache'|'pip-cache'|'npm-cache'|'build-cache'|'pycache'|'docs'|'man'|'locale'
+ *         |'headers'|'static-libs'|'compiler-toolchain'|'dev-dependencies'|'recommends-only'|'jdk-only'|'git-dir'|'debug-symbols'
  *         |'source-archives'|'test-dirs'|'logs'|'tmp'} JunkCategory
  */
 
@@ -581,7 +598,7 @@
 /**
  * @typedef {Object} Recommendation
  * @property {string} id                        'R<n>'
- * @property {string} rule                      catalogue id, table below
+ * @property {string} rule                      rule id, table below
  * @property {1|2|3} tier                    as reported: a tier-1 rule without a verified rewrite is tier 2
  * @property {'safe'|'review'|'structural'} level   tier 1 | 2 | 3
  * @property {boolean} autoFix                tier 1 with a verified rewrite; what `--fix` applies
@@ -631,7 +648,7 @@
  * @property {{ path: string, bytes: number, layer: number }[]} largestFiles   visible files of 1 MB and more, ≤ 15
  * @property {RecommendationReport[]} recommendations   sorted tier asc, then bytes desc
  * @property {Headline} headline
- * @property {string[]} rules                   every rule id, in catalogue order
+ * @property {string[]} rules                   every rule id, in rule order
  * @property {Warning[]} warnings               all modules, in pipeline order
  * @property {Comparison} [comparison]          CLI, with --baseline
  * @property {Check[]} [checks]                 CLI: one per limit given
@@ -660,6 +677,9 @@
  *                                                runs on an archive of uncompressed layers; else null
  * @property {number} visibleBytes
  * @property {number} wasteBytes                  all exact waste kinds
+ * @property {number} markerBytes                 Σ LayerInfo.markerBytes: data of whiteout, opaque, root and AUFS
+ *                                                entries, in contentBytes but in no file;
+ *                                                visibleBytes + wasteBytes + markerBytes = contentBytes
  * @property {boolean} boundaryKnown
  * @property {SizeBucket|null} base               null when the boundary is unknown
  * @property {SizeBucket|null} user
@@ -683,6 +703,7 @@
  * @property {number|null} compressedBytes
  * @property {'exact'|'approximate'} sizePrecision
  * @property {number} wastedHere                  bytes stored here that are hidden later
+ * @property {number} markerBytes                 LayerInfo.markerBytes (0 for history-json layers)
  * @property {number} entryCount
  * @property {string|null} createdBy              the history command, build-argument and credential values replaced by `***`
  * @property {number|null} instruction
@@ -776,7 +797,7 @@
  * @property {number} reviewExactBytes
  * @property {{ min: number, max: number }} reviewRange
  * @property {number} structuralCount
- * @property {number} tier1Bytes              = safeBytes (the CONTRACTS names, kept)
+ * @property {number} tier1Bytes              = safeBytes (the original name, kept)
  * @property {number} tier2ExactBytes         = reviewExactBytes
  * @property {{ min: number, max: number }} tier2Range   = reviewRange
  * @property {number} tier3Count              = structuralCount
@@ -796,7 +817,7 @@
  * @property {string} message                human sentence
  * @property {number|null} line              1-based line of the problem; null when there is none
  */
-/** @typedef {DpkgStatusDb|DpkgFileList|ApkInstalledDb|ApkWorld|PipRecord|PackageJson|PackageLock|AptHistory|Unparseable} PkgdbResult */
+/** @typedef {DpkgStatusDb|DpkgFileList|ApkInstalledDb|ApkWorld|PipRecord|PipMetadata|Pyproject|PackageJson|PackageLock|AptHistory|Unparseable} PkgdbResult */
 
 /**
  * @typedef {Object} DpkgStatusDb
@@ -877,6 +898,26 @@
  * @property {string} location              the site-packages or dist-packages directory
  * @property {{ path: string, resolved: string, hash: string|null, size: number|null }[]} files
  *                                          path as written; resolved = the image path
+ * @property {Warning[]} warnings
+ */
+/**
+ * @typedef {Object} PipMetadata
+ * @property {'ok'} status
+ * @property {'pip-metadata'} format
+ * @property {string} name                  the Name header
+ * @property {string} normalizedName        PEP 503
+ * @property {string} location              the site-packages or dist-packages directory
+ * @property {string} distInfo              the dist-info directory name without `.dist-info`
+ * @property {PythonRequirement[]} requires
+ * @property {Warning[]} warnings
+ */
+/**
+ * @typedef {Object} Pyproject
+ * @property {'ok'} status
+ * @property {'pyproject'} format
+ * @property {string|null} name             [project] or [tool.poetry] name, normalized
+ * @property {PythonRequirement[]} prod     what installing the project always brings
+ * @property {{ name: string, requires: PythonRequirement[] }[]} groups   dependency groups by normalized name
  * @property {Warning[]} warnings
  */
 /**

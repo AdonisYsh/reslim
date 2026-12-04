@@ -1,0 +1,6 @@
+{
+  "summary": "the words \"pip install\" also occur as an argument of echo: that text stays as it is",
+  "any": [
+    "pip-no-cache-dir"
+  ]
+}

@@ -1,0 +1,4 @@
+{
+  "summary": "Known limit (needs to know what the image is for): a 20 kB config is COPYed then edited with sed in the next layer; ship the final file (or edit the source) so the first copy is not kept",
+  "maxSavingsBytes": 200000
+}

@@ -1,0 +1,10 @@
+{
+  "summary": "gem install in the official ruby image, whose gemrc already says --no-document: no documentation is generated and none may be reported",
+  "absent": [
+    "base-swap-slim",
+    "base-swap-distroless",
+    "multi-stage-split",
+    "remove-docs"
+  ],
+  "maxSavingsBytes": 10000000
+}

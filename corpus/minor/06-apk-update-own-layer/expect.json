@@ -1,0 +1,13 @@
+{
+  "summary": "apk update in its own layer stores the index in /var/cache/apk; drop it (add --no-cache does the update itself)",
+  "safe": [
+    "clean-apk-cache"
+  ],
+  "absent": [
+    "base-swap-slim",
+    "base-swap-distroless",
+    "multi-stage-split"
+  ],
+  "minSavingsBytes": 500000,
+  "maxSavingsBytes": 10000000
+}

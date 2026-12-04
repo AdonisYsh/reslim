@@ -1,0 +1,14 @@
+{
+  "summary": "npm install leaves its download cache in /root/.npm (cache-mount or npm cache clean in the same RUN)",
+  "any": [
+    "cache-mount"
+  ],
+  "absent": [
+    "base-swap-slim",
+    "base-swap-distroless",
+    "multi-stage-split",
+    "remove-dev-deps"
+  ],
+  "minSavingsBytes": 500000,
+  "maxSavingsBytes": 10000000
+}

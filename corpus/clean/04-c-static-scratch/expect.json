@@ -1,0 +1,24 @@
+{
+  "summary": "C program statically linked and stripped in an alpine builder, shipped on scratch",
+  "absent": [
+    "merge-create-delete",
+    "clean-apt-same-run",
+    "clean-apk-cache",
+    "pip-no-cache-dir",
+    "cache-mount",
+    "copy-chown",
+    "chown-before-run",
+    "no-install-recommends",
+    "remove-docs",
+    "strip-binaries",
+    "remove-dev-deps",
+    "remove-pycache",
+    "remove-compilers",
+    "reorder-instructions",
+    "dockerignore-git",
+    "multi-stage-split",
+    "base-swap-slim",
+    "base-swap-distroless"
+  ],
+  "maxSavingsBytes": 0
+}

@@ -1,0 +1,14 @@
+{
+  "summary": "lists are cleaned but git is installed with its recommends (ssh client, patch, less, ...) a few MB that --no-install-recommends avoids",
+  "any": [
+    "no-install-recommends"
+  ],
+  "absent": [
+    "base-swap-slim",
+    "base-swap-distroless",
+    "multi-stage-split",
+    "clean-apt-same-run"
+  ],
+  "minSavingsBytes": 1500000,
+  "maxSavingsBytes": 20000000
+}

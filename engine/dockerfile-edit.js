@@ -22,9 +22,9 @@
 // verification against the instruction as re-parsed from the edited text.
 //
 // Only a RUN that `editableRun` accepts is edited: shell form, split by the
-// parser (`commands !== null`), no heredoc, default escape character. Anything
-// else throws EditError, and the caller reports the recommendation without a
-// rewrite instead of guessing.
+// parser (`commands !== null`) with no EMPTY_COMMAND issue, no heredoc, default
+// escape character. Anything else throws EditError, and the caller reports the
+// recommendation without a rewrite instead of guessing.
 //
 // Verification (`verify`): the edited text is parsed again. It must not gain
 // parse errors, must hold exactly the expected number of instructions, and
@@ -32,17 +32,98 @@
 // original commands plus one per append). This is what catches an append that
 // lands inside a trailing `# comment`, or a merge that changes the splitting.
 
-import { parseDockerfile } from './dockerfile.js';
+import { parseDockerfile, SplitCache } from './dockerfile.js';
+import { analyzeSegment, tokenize } from './shell-words.js';
 
 export class EditError extends Error {}
+
+// The most words (`args.match(/\S+/g)`) a RUN that --fix writes may have. cli/host.mjs refuses a
+// changed RUN past RUN_WORDS_MAX, so an edit that would make one is no rewrite at all: the two
+// numbers must stay equal.
+export const RUN_WORDS_MAX = 20_000;
+
+/**
+ * The first command of a RUN after which the rest of it may not run, or null: `exit` (but for
+ * `exit N` of a literal non-zero status, which fails the build with or without what follows),
+ * `exec` (the shell is replaced, or its redirections change), `return`, `logout`, a `kill` of the
+ * shell itself (`$$`, `$PPID`), `trap` (a trap on EXIT runs after the last command), and `eval`
+ * or a sourced file, either of which may be any of these. A command appended to such a RUN, or a
+ * RUN merged after it, may never run. Commands inside `sh -c '…'` end only that shell.
+ * @returns {string|null} the command's name
+ */
+export function endsEarly(ins) {
+  // Unsplit, the whole text is read, a heredoc's body too.
+  if (!Array.isArray(ins.commands)) return earlyEnd([ins.args ?? '', ...(ins.heredocs ?? []).map((h) => h.body)]);
+  // Asked again for each combination of edits (applyAll); the parsed commands do not change.
+  if (!earlyEnds.has(ins.commands)) earlyEnds.set(ins.commands, earlyEnd(ins.commands.map((c) => c.text)));
+  return earlyEnds.get(ins.commands);
+}
+
+/** True for a command word no expansion can turn into another command: literal, or a program by its path. */
+// (`;`: what the pseudo split leaves of `-exec x {} \;`.)
+export const isPlainName = (name) => /^(?:!|;|\[\[?|\]\]?|[\w.+:@%/-]+)$/.test(name) || (name.includes('/') && /^(?:[\w.+:@%/-]|\$\w+(?!\w)|\$\{\w+\}|`[^`]*`|\$\([^()]*\))+$/.test(name));
+
+const earlyEnds = new WeakMap();
+
+function earlyEnd(texts) {
+  for (const text of texts) {
+    let segments;
+    try {
+      segments = tokenize(text, { pseudo: true });
+    } catch {
+      return 'a command this file cannot read';
+    }
+    for (const seg of segments) {
+      const an = analyzeSegment(seg, true);
+      let words = an.program === null ? [] : [an.program, ...an.args].map((w) => w.text);
+      // `command exit 0` and `builtin exit 0` are `exit 0`; `command -v x` only looks x up.
+      while (words[0] === 'command' || words[0] === 'builtin') {
+        words = words.slice(1);
+        while (words[0] === '-p' || words[0] === '--') words = words.slice(1);
+      }
+      if (words.length === 0) continue;
+      const name = words[0];
+      // A command a variable or a substitution names may be any of these; one with a path is a program.
+      // So may one the shell builds from a pattern: `{exit,0}` is `exit 0` in bash.
+      if (!isPlainName(name)) return name;
+      if (name === 'exit') {
+        // The status is the number modulo 256: `exit 256` succeeds.
+        if (words.length === 2 && /^\d{1,9}$/.test(words[1]) && Number(words[1]) % 256 !== 0) continue;
+        return 'exit';
+      }
+      // Under `set -n` nothing more runs; an alias may stand for any of these.
+      if (name === 'alias' || (name === 'set' && words.some((t) => /^-[A-Za-z]*n/.test(t) || t === 'noexec'))) return name;
+      if (['exec', 'return', 'logout', 'trap', 'eval', 'source', '.'].includes(name)) return name;
+      if (name === 'kill' && an.args.some((w) => /\$(?:\$|\{\$\}|\{?PPID\b)/.test(w.text))) return 'kill $$';
+    }
+  }
+  return null;
+}
+
+/** True when a command text ends with an operator (`;`, `&`, `|` not escaped) or a line continuation. */
+function endsWithOperator(body) {
+  let end = body.length;
+  const operator = end > 0 && ';&|'.includes(body[end - 1]);
+  if (operator) end--;
+  let escapes = 0;
+  while (end - escapes > 0 && body[end - escapes - 1] === '\\') escapes++;
+  // `find … -exec x {} \;`: an escaped `;` is an argument. `\\;` is a backslash, then the operator.
+  return operator ? escapes % 2 === 0 : escapes % 2 === 1;
+}
 
 /** @param {import('./types.js').DockerfileModel} model */
 export function editableRun(model, ins) {
   return Boolean(ins) && ins.keyword === 'RUN' && ins.form === 'shell' && Array.isArray(ins.commands)
     && ins.commands.length > 0 && ins.heredocs.length === 0
     && (model.escapeChar === null || model.escapeChar === undefined || model.escapeChar === '\\')
-    && !ins.raw.includes('\r');
+    && !ins.raw.includes('\r')
+    // `a && ; b`: the shell refuses the RUN, so no edit can say what it does (cli/host.mjs refuses one too).
+    && !(model.issues ?? []).some((x) => x.code === 'EMPTY_COMMAND' && x.line === ins.lineStart);
 }
+
+// What may stand before a command: nothing, an operator, then assignments, wrappers and their options,
+// continuations and comment lines.
+const COMMAND_START = /(?:^|(?<!\\)[;&|(])(?:\s|\\\r?\n|#[^\n]*\n|(?:[A-Za-z_]\w*=[^\s;&|()'"]*|sudo|env|time|nice|nohup|-[\w-]+)(?=[\s\\]))*$/;
 
 /** Splits a RUN's raw text into its keyword, its flags and the command text. */
 function splitRun(raw) {
@@ -93,7 +174,10 @@ export function applyEdits(model, ops) {
   const lineOps = [];
   const dockerignore = [];
   for (const op of ops) {
-    if (op.op === 'append') get(op.ins).appends.push(op.command);
+    if (op.op === 'append') {
+      // Two recommendations may end one RUN with the same cleanup: it is written once.
+      if (!get(op.ins).appends.includes(op.command)) get(op.ins).appends.push(op.command);
+    }
     else if (op.op === 'sub') get(op.ins).subs.push(op);
     else if (op.op === 'body') get(op.ins).body = op.text;
     else if (op.op === 'mount') {
@@ -118,18 +202,44 @@ export function applyEdits(model, ops) {
     let body = parts.body;
     if (s.body !== null) body = s.body;
     for (const sub of s.subs) {
-      const next = body.replace(sub.pattern, sub.with);
+      // Only a command is rewritten. The same words inside a quoted string or a here-document
+      // are data (a script being written out, an argument of `sh -c`): the edit is refused.
+      const data = quotedRanges(body); // in order, as the matches are
+      let k = 0;
+      const next = body.replace(sub.pattern, (...m) => {
+        const at = m[m.length - 2];
+        const text = m[0];
+        while (k < data.length && data[k][1] <= at) k++;
+        if (k < data.length && at + text.length > data[k][0]) {
+          throw new EditError(`line ${ins.lineStart}: the text to change also occurs inside a quoted string`);
+        }
+        // (A window that does not reach back to the start of the RUN does not start a command: `)` fits nothing, and `\` no operator.)
+        // An argument is data as well: `echo pip install x`. The match begins with what separates it.
+        if (!COMMAND_START.test((at > 500 ? ')\\' : '') + body.slice(Math.max(0, at - 500), at) + (/^[\s;&|(]/.test(text) ? text[0] : ''))) {
+          throw new EditError(`line ${ins.lineStart}: the text to change also occurs as an argument`);
+        }
+        return text.replace(sub.pattern, sub.with);
+      });
       if (next === body) throw new EditError(`line ${ins.lineStart}: nothing to change for ${sub.pattern}`);
       body = next;
     }
     body = body.trimEnd();
-    if (/[;&|\\]$/.test(body)) throw new EditError(`line ${ins.lineStart}: the command ends with an operator`);
+    // `cmd;` runs as `cmd` does: a lone trailing `;` is a style (mastodon ends every RUN so).
+    // Not `\;` (an argument: find -exec … \;), not `;;` (the end of a case branch).
+    if (/(?:^|[^;\\]);$/.test(body)) body = body.slice(0, -1).trimEnd();
+    if (endsWithOperator(body)) throw new EditError(`line ${ins.lineStart}: the command ends with an operator`);
+    if (s.appends.length > 0 && s.body === null) {
+      const early = endsEarly(ins);
+      if (early !== null) throw new EditError(`line ${ins.lineStart}: the RUN runs ${early}, which may end it before a command added at its end runs`);
+    }
     // A command the RUN already ends with is not appended again (a second --fix before a rebuild).
     const tail = s.body !== null ? [] : ins.commands.map((c) => c.text);
     let appended = 0;
     for (const c of s.appends) {
       if (tail.length > 0 && tail[tail.length - 1] === c) continue;
-      body += ` \\\n && ${c}`;
+      // A last line that is a comment (Docker drops it, and the line before it ends with `\`)
+      // is left as it is: the command goes on a line of its own after it.
+      body += /^[ \t]*#/.test(body.slice(body.lastIndexOf('\n') + 1)) ? `\n && ${c}` : ` \\\n && ${c}`;
       tail.push(c);
       appended++;
     }
@@ -161,6 +271,10 @@ export function applyEdits(model, ops) {
         continue;
       }
       if (ins.keyword !== 'RUN') throw new EditError(`line ${ins.lineStart}: only RUN instructions can be merged`);
+      if (i < to) {
+        const early = endsEarly(ins);
+        if (early !== null) throw new EditError(`line ${ins.lineStart}: the RUN runs ${early}, which may end it before the steps merged after it run`);
+      }
       members.push(renderRun(i));
     }
     if (members.length === 0) throw new EditError('nothing left to merge');
@@ -176,7 +290,17 @@ export function applyEdits(model, ops) {
       }
     }
     const head = flags.length === 0 ? 'RUN ' : `RUN ${flags.join(' \\\n    ')} \\\n    `;
-    const text = head + members.map((m) => m.body.replace(/^\s+/, '')).join(' \\\n && ');
+    const piece = (m, i) => {
+      const body = m.body.replace(/^\s+/, '');
+      // `x && a; b` runs b when x fails, and `x && a || b` succeeds: a later step that is more than
+      // one `&&` chain would no longer stop the build when an earlier step fails.
+      if (i > 0 && (m.bodyReplaced || m.ins.commands.slice(1).some((c) => c.joiner !== '&&' && c.joiner !== '|'))) {
+        throw new EditError(`line ${m.ins.lineStart}: its commands are not joined by &&, so after a merge a failing earlier step would go unnoticed`);
+      }
+      // A comment that opens the RUN keeps a line of its own, or it swallows the rest of that line.
+      return (i > 0 || flags.length === 0) && body.startsWith('#') ? `\\\n  ${body}` : body;
+    };
+    const text = head + members.map(piece).join(' \\\n && ');
     changes.push({ lineStart: instructions[from].lineStart, lineEnd: instructions[to].lineEnd, lines: [...kept, ...text.split('\n')] });
     plan.groups.push({
       first: members[0].ins.index,
@@ -228,24 +352,34 @@ export function applyEdits(model, ops) {
   let line = 1;
   for (const c of changes) {
     for (; line < c.lineStart; line++) out.push(lines[line - 1]);
-    out.push(...c.lines);
+    for (const l of c.lines) out.push(l);
     line = c.lineEnd + 1;
   }
   for (; line <= lines.length; line++) out.push(lines[line - 1]);
+  // What whole lines turn into is not checked edit by edit, so they go alone.
   plan.free = lineOps.length > 0;
+  if (plan.free && (lineOps.length > 1 || state.size > 0 || merges.length > 0)) throw new EditError('a change of whole lines cannot be combined with another');
   return { text: out.join('\n'), changes, dockerignore, plan };
 }
+
+// The shell splits kept between the verifications of one model's edits: one edit changes a few
+// RUNs of a file that may hold thousands.
+const splitsOf = new WeakMap();
 
 /**
  * Re-parses the edited text and checks it against what the edits meant.
  * @returns {string|null} the reason it failed, or null
  */
 export function verify(model, ops, result) {
-  const next = parseDockerfile(result.text);
+  let splits = splitsOf.get(model);
+  if (splits === undefined) splitsOf.set(model, splits = new SplitCache());
+  const next = parseDockerfile(result.text, splits);
   const errors = (m) => m.issues.filter((i) => i.severity === 'error').length;
   if (errors(next) > errors(model)) return 'the edited Dockerfile has a parse error';
   const { plan } = result;
-  if (plan.free) return null; // whole-line replacements are checked by their own rule
+  // Whole lines are checked by their own rule, and alone (applyEdits); they must still split.
+  const unsplit = (m) => m.instructions.filter((i) => i.keyword === 'RUN' && i.form === 'shell' && i.commands === null).length;
+  if (plan.free) return unsplit(next) > unsplit(model) ? 'an edited RUN no longer splits into commands' : null;
   const newIndex = new Map();
   const absorbed = new Map();
   for (const g of plan.groups) for (const m of g.members) if (m !== g.first) absorbed.set(m, g.first);
@@ -263,6 +397,7 @@ export function verify(model, ops, result) {
     const ins = next.instructions[newIndex.get(oldIndex)];
     if (!ins || ins.keyword !== 'RUN' || !Array.isArray(ins.commands)) return 'an edited RUN no longer splits into commands';
     if (commands !== null && ins.commands.length !== commands) return 'an edited RUN does not hold the expected commands';
+    if ((ins.args.match(/\S+/g) ?? []).length > RUN_WORDS_MAX) return `the edited RUN would have more than ${RUN_WORDS_MAX} words, more than --fix writes`;
     return null;
   };
   for (const g of plan.groups) {
@@ -303,12 +438,13 @@ export function rewriteOf(model, ops) {
   if (result.changes.length > 0) {
     const lines = model.text.split('\n');
     const lineStart = result.changes[0].lineStart;
-    const lineEnd = Math.max(...result.changes.map((c) => c.lineEnd));
+    let lineEnd = 0;
+    for (const c of result.changes) if (c.lineEnd > lineEnd) lineEnd = c.lineEnd;
     const out = [];
     let line = lineStart;
     for (const c of result.changes) {
       for (; line < c.lineStart; line++) out.push(lines[line - 1]);
-      out.push(...c.lines);
+      for (const l of c.lines) out.push(l);
       line = c.lineEnd + 1;
     }
     for (; line <= lineEnd; line++) out.push(lines[line - 1]);
@@ -318,6 +454,34 @@ export function rewriteOf(model, ops) {
     rewrites.push({ file: '.dockerignore', lineStart: 0, lineEnd: 0, replacement: `${result.dockerignore.join('\n')}\n` });
   }
   return { rewrites, text: result.text };
+}
+
+/**
+ * The stretches of a shell command that are data, not commands: single- and
+ * double-quoted strings, and everything after a here-document operator.
+ * @param {string} text
+ * @returns {[number, number][]} [start, end) offsets
+ */
+export function quotedRanges(text) {
+  const out = [];
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === '\\') i++;
+    else if (c === "'") {
+      const end = text.indexOf("'", i + 1);
+      out.push([i, end < 0 ? text.length : end + 1]);
+      i = end < 0 ? text.length : end;
+    } else if (c === '"') {
+      let j = i + 1;
+      while (j < text.length && text[j] !== '"') j += text[j] === '\\' ? 2 : 1;
+      out.push([i, Math.min(j + 1, text.length)]);
+      i = j;
+    } else if (c === '<' && text[i + 1] === '<' && text[i + 2] !== '<') {
+      out.push([i, text.length]);
+      break;
+    }
+  }
+  return out;
 }
 
 /**

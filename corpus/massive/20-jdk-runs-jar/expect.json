@@ -1,0 +1,7 @@
+{
+  "summary": "a full JDK image only runs a jar: build in a JDK stage and run on a JRE",
+  "any": [
+    "multi-stage-split"
+  ],
+  "minSavingsBytes": 50000000
+}

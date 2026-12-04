@@ -1,0 +1,4 @@
+{
+  "summary": "COPY below a WORKDIR of two levels: the directory above it, there before, is left alone by COPY --chown",
+  "safe": ["copy-chown"]
+}

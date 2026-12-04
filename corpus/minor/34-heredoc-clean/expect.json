@@ -1,0 +1,13 @@
+{
+  "summary": "apt done right in a heredoc RUN with set -eux, COPY --chown; nothing to fix",
+  "absent": [
+    "clean-apt-same-run",
+    "no-install-recommends",
+    "copy-chown",
+    "merge-create-delete",
+    "base-swap-slim",
+    "base-swap-distroless",
+    "multi-stage-split"
+  ],
+  "maxSavingsBytes": 0
+}

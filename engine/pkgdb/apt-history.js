@@ -1,4 +1,4 @@
-// pkgdb/apt-history.js — `var/log/apt/history.log` reader (CONTRACTS §2.11).
+// pkgdb/apt-history.js — `var/log/apt/history.log` reader.
 //
 // apt appends one event per run (apt-pkg/deb/dpkgpm.cc): an empty line, then
 // `Start-Date:`, `Commandline:`, optionally `Requested-By:`, then after dpkg

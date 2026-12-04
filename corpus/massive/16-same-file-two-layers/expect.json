@@ -1,0 +1,4 @@
+{
+  "summary": "a later RUN appends to the 30 MB model, so the whole file is stored twice; do both steps in one RUN",
+  "minSavingsBytes": 25000000
+}

@@ -1,0 +1,11 @@
+{
+  "summary": "ca-certificates is requested twice but both RUNs clean their lists; the repeat costs only time, no bytes (maybe a merge hint, no safe rewrite needed)",
+  "absent": [
+    "clean-apt-same-run",
+    "no-install-recommends",
+    "base-swap-slim",
+    "base-swap-distroless",
+    "multi-stage-split"
+  ],
+  "maxSavingsBytes": 200000
+}

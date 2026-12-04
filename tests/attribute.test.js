@@ -1,7 +1,6 @@
-// attribute + packages (CONTRACTS §2.6, §2.7, §6 steps 9–10; ATTRIBUTION-SPEC.md).
+// attribute + packages.
 //
-// The §10 vectors are read from ATTRIBUTION-SPEC.md itself, so the spec stays
-// the single source. Real-data checks compare the engine with numbers read
+// The test vectors are read from tests/vectors/attribution.json. Real-data checks compare the engine with numbers read
 // independently of it: the .list and RECORD files through the pkgdb readers,
 // and the layer entries of the index dumps.
 
@@ -15,13 +14,9 @@ import { buildAlignment, buildIndex, buildModel, buildPackages } from './helpers
 import { loadImage, runPipeline } from './helpers/fixture-pipeline.js';
 
 async function loadVectors() {
-  const md = await readText('ATTRIBUTION-SPEC.md');
-  assert.ok(md, 'ATTRIBUTION-SPEC.md is readable');
-  const section = md.slice(md.indexOf('## 10. Test vectors'));
-  const open = section.indexOf('```json');
-  const close = section.indexOf('```', open + 7);
-  assert.ok(open >= 0 && close > open, 'ATTRIBUTION-SPEC.md §10 has a ```json block');
-  return JSON.parse(section.slice(open + 7, close));
+  const text = await readText('tests/vectors/attribution.json');
+  assert.ok(text, 'tests/vectors/attribution.json is readable');
+  return JSON.parse(text);
 }
 
 function runVector(v) {
@@ -35,7 +30,7 @@ function runVector(v) {
 
 const ownerKey = (g) => (g.owner.kind === 'package' ? g.owner.packageId : g.owner.rule);
 
-/** Invariants of ATTRIBUTION-SPEC §5, §7 and CONTRACTS §2.7 that hold on every input. */
+/** Invariants that hold on every input. */
 function checkInvariants(index, attribution, label) {
   assert.equal(attribution.layers.length, index.layers.length, `${label}: one LayerAttribution per layer`);
   const seen = new Set();
@@ -80,15 +75,15 @@ function checkInvariants(index, attribution, label) {
 }
 
 let vectors = [];
-test('attribute: load ATTRIBUTION-SPEC.md §10', async () => {
+test('attribute: load the test vectors', async () => {
   vectors = await loadVectors();
 });
 
-test('attribute: ATTRIBUTION-SPEC.md §10 holds the 20 vectors this file was written against', () => {
+test('attribute: tests/vectors/attribution.json holds the 20 vectors this file was written against', () => {
   assert.deepEqual(vectors.map((v) => v.name.split(' ')[0]), Array.from({ length: 20 }, (_, i) => `A${i + 1}`));
 });
 
-test('attribute: every §10 vector gives its expected groups, unattributed bytes and top directories', () => {
+test('attribute: every vector gives its expected groups, unattributed bytes and top directories', () => {
   assert.ok(vectors.length > 0, 'vectors loaded');
   for (const v of vectors) {
     const { index, attribution } = runVector(v);
@@ -152,13 +147,13 @@ test('attribute: command-text rules recognise the listed forms and skip the rest
   assert.deepEqual(rules('gzip -dc x.gz', ['work/x']), []);
   assert.deepEqual(rules('7z x /tmp/a.7z -o/opt/s', ['opt/s/f']), ['unpack:7z -o/opt/s']);
   assert.deepEqual(rules('wget -q https://h/dl/tool-1.0.tgz', ['work/tool-1.0.tgz']), ['output-flag:wget (/work/tool-1.0.tgz)']);
-  // §4.1: a `?` makes the word unresolvable, quoted or not.
+  // A `?` makes the word unresolvable, quoted or not.
   assert.deepEqual(rules('wget -q "https://h/dl/tool-1.0.tgz?sig=1"', ['work/tool-1.0.tgz']), []);
   assert.deepEqual(rules('wget -qO- https://h/x | tar -xz -C /opt/w', ['opt/w/f']), ['tar-extract:tar -C /opt/w']);
   assert.deepEqual(rules('wget -P /downloads https://h/x.bin', ['downloads/x.bin']), ['output-flag:wget -P /downloads']);
   assert.deepEqual(rules('curl -fsSLo /usr/local/bin/k https://h/k', ['usr/local/bin/k']), ['output-flag:curl -fsSLo /usr/local/bin/k']);
   assert.deepEqual(rules('curl -H "Accept: x" -O https://h/a/b.deb', ['work/b.deb']), ['output-flag:curl (/work/b.deb)']);
-  // §4.3 as written: -O names the URL's basename even with -J (the server's name is unknown).
+  // -O names the URL's basename even with -J (the server's name is unknown).
   // -J: the server names the file, so the URL claims nothing.
   assert.deepEqual(rules('curl -OJ https://h/a/b.deb', ['work/b.deb']), []);
   assert.deepEqual(rules('curl --remote-name --remote-header-name https://h/a/b.deb', ['work/b.deb']), []);
@@ -198,7 +193,7 @@ test('attribute: command-text rules recognise the listed forms and skip the rest
   assert.deepEqual(rules('cp /a /dev/null', ['dev/null']), []);
 });
 
-test('attribute: variables, WORKDIR and cd follow §4.1', () => {
+test('attribute: variables, WORKDIR and cd are followed', () => {
   const run = (instructions, files, config) => runVector({
     layers: 1, base: null, files: files.map((f) => [0, f, 'file', 1]), config, instructions,
     pairs: [[0, instructions.length - 1]],
@@ -247,7 +242,7 @@ test('attribute: apt history maps an event by sub-command when no command is equ
   assert.deepEqual(all.attribution.layers[0].groups.map((g) => g.commandEvidence), ['apt-history']);
 });
 
-test('attribute: without the log, apk provides and pip names resolve through §3.4', () => {
+test('attribute: without the log, apk provides and pip names resolve', () => {
   const v = {
     layers: 1, base: null,
     files: [[0, 'usr/bin/curl', 'file', 5], [0, 'usr/lib/libcurl.so.4', 'file', 4], [0, 'site/flask/app.py', 'file', 3],
@@ -322,23 +317,46 @@ test('packages: npm packages are directories; dev comes from the lockfiles, the 
   ]);
 });
 
-test('packages: 40k npm packages are listed in linear time, duplicate paths keep the first entry', () => {
-  const N = 40000;
+// Builds an index of n npm packages (a package.json and an index.js each), plus one duplicate path.
+const npmIndex = (n) => {
   const files = [];
-  for (let i = 0; i < N; i++) files.push([0, `app/node_modules/pkg${i}/package.json`, 'file', 1]);
-  for (let i = 0; i < N; i++) files.push([1, `app/node_modules/pkg${i}/index.js`, 'file', 1]);
+  for (let i = 0; i < n; i++) files.push([0, `app/node_modules/pkg${i}/package.json`, 'file', 1]);
+  for (let i = 0; i < n; i++) files.push([1, `app/node_modules/pkg${i}/index.js`, 'file', 1]);
   files.push([1, 'app/node_modules/pkg0/package.json', 'file', 1]); // duplicate path, later layer
   const index = buildIndex({ layers: 2, files });
-  const fs = resolveFs(index);
-  const t0 = Date.now();
+  return { files, index, fs: resolveFs(index) };
+};
+
+test('packages: npm packages are listed in linear time, duplicate paths keep the first entry', () => {
+  // An absolute wall-clock bound flakes under load, so compare 4N against N (linear is ~4x, quadratic ~16x).
+  // CPU time rather than wall time keeps other processes on the machine out of the measurement.
+  const N = 10000;
+  const small = npmIndex(N);
+  const large = npmIndex(4 * N);
+  const timeOf = ({ index, fs }) => {
+    const c0 = process.cpuUsage();
+    parsePackages(index, fs);
+    const c = process.cpuUsage(c0);
+    return (c.user + c.system) / 1000;
+  };
+  timeOf(small); // warm-up
+  let tSmall = Infinity;
+  let tLarge = Infinity;
+  for (let rep = 0; rep < 3; rep++) { // minimum of three, interleaved, to cut noise
+    tSmall = Math.min(tSmall, timeOf(small));
+    tLarge = Math.min(tLarge, timeOf(large));
+  }
+  const ratio = tLarge / Math.max(tSmall, 1);
+  assert.ok(ratio < 8, `4x the packages took ${ratio.toFixed(1)}x as long (${tSmall.toFixed(0)} ms -> ${tLarge.toFixed(0)} ms)`);
+  assert.ok(tLarge < 30000, `${4 * N} npm packages took ${tLarge.toFixed(0)} ms`); // hang guard
+
+  const { files, index, fs } = large;
   const inv = parsePackages(index, fs);
-  const ms = Date.now() - t0;
   const npm = inv.packages.filter((p) => p.manager === 'npm');
-  assert.equal(npm.length, N);
+  assert.equal(npm.length, 4 * N);
   const byId = new Map(npm.map((p) => [p.id, p]));
   assert.deepEqual(byId.get('npm:pkg1@app').allFiles.map((f) => files[f][1]).sort(), ['app/node_modules/pkg1/index.js', 'app/node_modules/pkg1/package.json']);
   assert.equal(byId.get('npm:pkg0@app').firstLayer, 0);
-  assert.ok(ms < 2000, `40k npm packages took ${ms} ms`);
 });
 
 // ---- real fixtures
@@ -503,4 +521,106 @@ test('attribute fixtures c, e, f: output and extraction targets, apk databases',
 
 test('attribute: dirKey cuts parents to three segments', () => {
   assert.deepEqual(['a', 'a/b', 'a/b/c/d/e', 'usr/lib/x86_64-linux-gnu/libc.so.6'].map(dirKey), ['', 'a', 'a/b/c', 'usr/lib/x86_64-linux-gnu']);
+});
+
+// One RUN of `words` commands, run through attribute(): the groups' owner rule and evidence.
+const bigRun = (text, files) => {
+  const v = {
+    layers: 1, base: null, files: files.map((f) => [0, f, 'file', 1]),
+    instructions: [[0, 'FROM', 1, 'debian', null], [1, 'RUN', 2, text, [text]]],
+    pairs: [[0, 1]],
+  };
+  return runVector(v).attribution.layers[0].groups.map((g) => `${g.owner.rule}:${g.owner.evidence ?? g.owner.packageId}`);
+};
+
+test('attribute: the install prefix is the last one given, a bare --prefix takes the next word', () => {
+  const f = ['opt/a/x', 'opt/b/x', 'opt/c/x', 'usr/local/x'];
+  assert.deepEqual(bigRun('./configure --prefix=/opt/a --prefix /opt/b && make install', f), ['make-install:make install (prefix /opt/b)']);
+  assert.deepEqual(bigRun('./configure --prefix /opt/b --prefix=/opt/a && make install', f), ['make-install:make install (prefix /opt/a)']);
+  assert.deepEqual(bigRun('make install DESTDIR=/opt/c PREFIX=/opt/a', f), ['make-install:make install (prefix /opt/a)']);
+  assert.deepEqual(bigRun('make install', f), ['make-install:make install (prefix /usr/local)']);
+  // The bare --prefix is the command's last word: it has no value yet, so the earlier prefix stands ...
+  assert.deepEqual(bigRun('./configure --prefix=/opt/a && make install --prefix', f), ['make-install:make install (prefix /opt/a)']);
+  // ... until a later word supplies it (here `echo`, in the next command), and then --prefix=/opt/a is read as usual.
+  assert.deepEqual(bigRun('make install --prefix && echo --prefix=/opt/a && make install', f).sort(),
+    ['make-install:make install (prefix /opt/a)', 'make-install:make install (prefix /usr/local)']);
+  // An unknowable prefix claims nothing, and a later known one replaces it.
+  assert.deepEqual(bigRun('./configure --prefix=$UNSET && make install', f), []);
+  assert.deepEqual(bigRun('./configure --prefix=$UNSET --prefix=/opt/c && make install', f), ['make-install:make install (prefix /opt/c)']);
+});
+
+test('attribute: a command of 200000 words is analysed, not a stack overflow', () => {
+  const text = `echo ${'w '.repeat(200000)}&& ./configure --prefix=/opt/a && make install`;
+  assert.deepEqual(bigRun(text, ['opt/a/x']), ['make-install:make install (prefix /opt/a)']);
+  // The same through ARG and through many commands that all touch one file (the latest wins by order).
+  const args = `ARG ${'a '.repeat(200000)}`;
+  const v = {
+    layers: 1, base: null, files: [[0, 'opt/a/x', 'file', 1]],
+    instructions: [[0, 'FROM', 1, 'debian', null], [1, 'ARG', 2, args, null], [2, 'RUN', 3, 'make install PREFIX=/opt/a', ['make install PREFIX=/opt/a']]],
+    pairs: [[0, 2]],
+  };
+  assert.deepEqual(runVector(v).attribution.layers[0].groups.map((g) => g.owner.rule), ['make-install']);
+});
+
+test('attribute: many make installs in one RUN are analysed in linear time', () => {
+  // CPU time, and 4N against N (linear is ~4x, quadratic ~16x), as in the npm listing test above.
+  const scenario = (n) => {
+    const text = `./configure --prefix=/opt/a && ${'make install && '.repeat(n)}make install`;
+    return () => {
+      const c0 = process.cpuUsage();
+      const got = bigRun(text, ['opt/a/x']);
+      const c = process.cpuUsage(c0);
+      assert.deepEqual(got, ['make-install:make install (prefix /opt/a)']);
+      return (c.user + c.system) / 1000;
+    };
+  };
+  const small = scenario(4000);
+  const large = scenario(16000);
+  small(); // warm-up
+  let tSmall = Infinity;
+  let tLarge = Infinity;
+  for (let rep = 0; rep < 3; rep++) {
+    tSmall = Math.min(tSmall, small());
+    tLarge = Math.min(tLarge, large());
+  }
+  const ratio = tLarge / Math.max(tSmall, 25); // below 25 ms the small run is timer and JIT noise
+  assert.ok(ratio < 8, `4x the make installs took ${ratio.toFixed(1)}x as long (${tSmall.toFixed(0)} -> ${tLarge.toFixed(0)} ms)`);
+  assert.ok(tLarge < 30000, `16000 make installs took ${tLarge.toFixed(0)} ms`); // hang guard
+});
+
+test('attribute: a Dockerfile of many aligned RUNs is analysed in linear time', () => {
+  // The base image's SHELL is consulted per RUN, so each RUN must not rescan the instructions before it.
+  const scenario = (n) => {
+    const instructions = [[0, 'FROM', 1, 'debian', null]];
+    const pairs = [];
+    for (let i = 0; i < n; i++) {
+      instructions.push([i + 1, 'RUN', i + 2, `echo ${i}`, [`echo ${i}`]]);
+      pairs.push([i, i + 1]);
+    }
+    const index = buildIndex({ layers: n, base: null, files: [], instructions, pairs });
+    const fs = resolveFs(index);
+    const packages = buildPackages(index, fs, [], undefined);
+    const model = buildModel(instructions);
+    const alignment = buildAlignment(n, { base: null, status: 'aligned', pairs });
+    alignment.baseShell = ['/bin/sh', '-c'];
+    return () => {
+      const c0 = process.cpuUsage();
+      const got = attribute({ index, fs, alignment, model, packages });
+      const c = process.cpuUsage(c0);
+      assert.equal(got.layers.length, n);
+      return (c.user + c.system) / 1000;
+    };
+  };
+  const small = scenario(10000);
+  const large = scenario(40000);
+  small(); // warm-up
+  let tSmall = Infinity;
+  let tLarge = Infinity;
+  for (let rep = 0; rep < 3; rep++) {
+    tSmall = Math.min(tSmall, small());
+    tLarge = Math.min(tLarge, large());
+  }
+  const ratio = tLarge / Math.max(tSmall, 25);
+  assert.ok(ratio < 8, `4x the RUNs took ${ratio.toFixed(1)}x as long (${tSmall.toFixed(0)} -> ${tLarge.toFixed(0)} ms)`);
+  assert.ok(tLarge < 30000, `40000 RUNs took ${tLarge.toFixed(0)} ms`); // hang guard
 });

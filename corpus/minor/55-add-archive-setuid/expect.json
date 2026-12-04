@@ -1,0 +1,1 @@
+{ "summary": "ADD unpacks a setuid file and chown -R clears the bit: ADD --chown would keep it, so no safe rewrite", "any": ["copy-chown"], "maxSavingsBytes": 0 }

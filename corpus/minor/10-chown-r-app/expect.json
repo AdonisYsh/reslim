@@ -1,0 +1,13 @@
+{
+  "summary": "chown -R after COPY duplicates the app directory in a new layer; use COPY --chown=app:app",
+  "safe": [
+    "copy-chown"
+  ],
+  "absent": [
+    "base-swap-slim",
+    "base-swap-distroless",
+    "multi-stage-split"
+  ],
+  "minSavingsBytes": 30000,
+  "maxSavingsBytes": 1000000
+}

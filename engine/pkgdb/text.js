@@ -1,4 +1,4 @@
-// pkgdb/text.js — pieces shared by the package-database readers (CONTRACTS §2.11).
+// pkgdb/text.js — pieces shared by the package-database readers.
 //
 // Every reader returns either `{ status: 'ok', format, …, warnings }` or an
 // Unparseable result built here. The checks every text reader runs first:
@@ -105,8 +105,7 @@ export function parseCount(value) {
 }
 
 /**
- * Normalized image path of an absolute or relative path (CONTRACTS conventions:
- * no leading '/', no '.' or empty segments). `..` is resolved against `base`;
+ * Normalized image path of an absolute or relative path (no leading '/', no '.' or empty segments). `..` is resolved against `base`;
  * null when it climbs above the root or nothing remains.
  * @param {string} base  normalized directory the path is relative to ('' = root)
  * @param {string} path

@@ -1,5 +1,6 @@
 // gates.mjs — the pass/fail checks a CI run can set, and the size arguments they take.
 
+import { REPORT_SCHEMA_VERSION, unverifiedSavings } from '../engine/report.js';
 import { fmt } from '../engine/rules.js';
 
 const UNITS = Object.freeze({
@@ -29,7 +30,9 @@ export function parseGrowth(text) {
 export function compare(report, baseline) {
   const totals = baseline !== null && typeof baseline === 'object' && Object.hasOwn(baseline, 'totals') ? baseline.totals : null;
   const baselineBytes = totals !== null && typeof totals === 'object' && Object.hasOwn(totals, 'contentBytes') ? totals.contentBytes : undefined;
-  if (typeof baselineBytes !== 'number' || !Number.isFinite(baselineBytes) || baselineBytes < 0) return null;
+  // A size no image has is not a baseline: with it, any growth would pass.
+  if (!Number.isSafeInteger(baselineBytes) || baselineBytes < 0) return null;
+  if (baseline.tool?.name !== 'reslim' || baseline.schemaVersion !== REPORT_SCHEMA_VERSION) return null;
   const deltaBytes = report.totals.contentBytes - baselineBytes;
   return { baselineBytes, deltaBytes, deltaPercent: baselineBytes === 0 ? 0 : (100 * deltaBytes) / baselineBytes };
 }
@@ -62,11 +65,18 @@ export function evaluateGates(report, limits) {
   }
   if (limits.maxSavings != null) {
     const actual = report.headline.safeBytes;
-    const ok = actual <= limits.maxSavings;
-    gates.push({ gate: 'max-savings', ok, actual, limit: limits.maxSavings,
-      message: ok
-        ? `safe savings left on the table: ${fmt(actual)} (allowed: ${fmt(limits.maxSavings)})`
-        : `${fmt(actual)} can be removed with no change in behaviour (allowed: ${fmt(limits.maxSavings)}); run with --fix` });
+    const unverified = unverifiedSavings(report.alignment, report.waste);
+    if (actual > limits.maxSavings) {
+      gates.push({ gate: 'max-savings', ok: false, actual, limit: limits.maxSavings,
+        message: `${fmt(actual)} can be removed with no change in behaviour (allowed: ${fmt(limits.maxSavings)}); run with --fix` });
+    } else if (unverified !== null) {
+      // Fail closed: a Dockerfile that does not match the image hides every saving, so 0 measured is not 0 available.
+      gates.push({ gate: 'max-savings', ok: false, actual: null, limit: limits.maxSavings,
+        message: `the savings cannot be checked: ${unverified.reason}` });
+    } else {
+      gates.push({ gate: 'max-savings', ok: true, actual, limit: limits.maxSavings,
+        message: `safe savings left on the table: ${fmt(actual)} (allowed: ${fmt(limits.maxSavings)})` });
+    }
   }
   if (limits.maxGrowth != null) {
     const cmp = limits.comparison;

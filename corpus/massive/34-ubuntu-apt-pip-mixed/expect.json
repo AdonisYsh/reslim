@@ -1,0 +1,12 @@
+{
+  "summary": "apt lists and recommends, build-essential at runtime and a pip cache for numpy/pandas",
+  "safe": [
+    "clean-apt-same-run",
+    "pip-no-cache-dir"
+  ],
+  "any": [
+    "no-install-recommends",
+    "remove-compilers"
+  ],
+  "minSavingsBytes": 150000000
+}

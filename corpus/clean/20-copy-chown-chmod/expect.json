@@ -1,0 +1,23 @@
+{
+  "summary": "COPY --chown and --chmod used instead of a later chown/chmod RUN",
+  "absent": [
+    "merge-create-delete",
+    "clean-apt-same-run",
+    "clean-apk-cache",
+    "pip-no-cache-dir",
+    "cache-mount",
+    "copy-chown",
+    "chown-before-run",
+    "no-install-recommends",
+    "remove-docs",
+    "strip-binaries",
+    "remove-dev-deps",
+    "remove-pycache",
+    "remove-compilers",
+    "reorder-instructions",
+    "dockerignore-git",
+    "multi-stage-split",
+    "base-swap-distroless"
+  ],
+  "maxSavingsBytes": 0
+}

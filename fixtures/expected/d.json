@@ -29,8 +29,7 @@
   },
   "mustRecommend": [
     "pip-no-cache-dir",
-    "remove-pycache",
-    "base-swap-alpine"
+    "remove-pycache"
   ],
   "mustNotRecommend": [
     "clean-apt-same-run",
@@ -38,7 +37,8 @@
     "multi-stage-split",
     "remove-compilers",
     "no-install-recommends",
-    "merge-create-delete"
+    "merge-create-delete",
+    "base-swap-slim"
   ],
   "safeBytes": 19441374
 }

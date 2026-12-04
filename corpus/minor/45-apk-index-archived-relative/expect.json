@@ -1,0 +1,6 @@
+{
+  "summary": "a later step archives the apk index through a relative path: it may go only after it, in the merged RUN",
+  "any": [
+    "clean-apk-cache"
+  ]
+}

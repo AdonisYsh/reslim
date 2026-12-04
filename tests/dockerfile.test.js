@@ -1,7 +1,7 @@
-// dockerfile: Dockerfile text → DockerfileModel (CONTRACTS §2.2, build step 4).
+// dockerfile: Dockerfile text → DockerfileModel.
 
 import { test, assert } from './runner.js';
-import { readText } from './env.js';
+import { isNode, readText } from './env.js';
 import { parseDockerfile } from '../engine/dockerfile.js';
 
 const issueCodes = (model) => model.issues.map((i) => `${i.line}:${i.code}`);
@@ -11,7 +11,7 @@ const lines = (...l) => `${l.join('\n')}\n`;
 const SH = ['/bin/sh', '-c'];
 const PIPEFAIL = ['/bin/sh', '-o', 'pipefail', '-c'];
 
-/** CONTRACTS §2.2: commands:null on a shell-form RUN is never silent. */
+/** commands:null on a shell-form RUN is never silent. */
 function assertGiveUpsReported(model) {
   for (const ins of model.instructions) {
     if (ins.keyword !== 'RUN' || ins.form !== 'shell' || ins.commands !== null) continue;
@@ -717,7 +717,7 @@ test('dockerfile split: operators, quotes, substitutions and pipelines', () => {
     ['[[ -f a && -f b ]] && echo both', [[null, null, '[[ -f a && -f b ]]'], ['&&', 'echo', 'echo both']]],
     ['! grep -q x f || echo missing', [[null, null, '! grep -q x f'], ['||', 'echo', 'echo missing']]],
     ['"/opt/my app/bin/run" --x ; \'/bin/true\'', [[null, '/opt/my app/bin/run', '"/opt/my app/bin/run" --x'], [';', '/bin/true', "'/bin/true'"]]],
-    ['set -ex; ; echo a;', [[null, 'set', 'set -ex'], [';', 'echo', 'echo a']]],
+    ['set -ex; echo a;', [[null, 'set', 'set -ex'], [';', 'echo', 'echo a']]],
     ['echo ok # trailing && comment', [[null, 'echo', 'echo ok']]],
     ['echo a#b && echo c', [[null, 'echo', 'echo a#b'], ['&&', 'echo', 'echo c']]],
     ['echo {a,b} && echo x{', [[null, 'echo', 'echo {a,b}'], ['&&', 'echo', 'echo x{']]],
@@ -730,6 +730,34 @@ test('dockerfile split: operators, quotes, substitutions and pipelines', () => {
     assert.deepEqual(issues, [], args);
     run.commands.forEach((c, i) => assert.equal(c.index, i));
   }
+});
+
+test('dockerfile split: an operator with no command on one side is an EMPTY_COMMAND error, and the next command follows the last operator', async () => {
+  const cases = [
+    ['apt-get update && ; apt-get install -y curl', [[null, 'apt-get', 'apt-get update'], [';', 'apt-get', 'apt-get install -y curl']]],
+    ['set -ex; ; echo a;', [[null, 'set', 'set -ex'], [';', 'echo', 'echo a']]],
+    ['; echo a', [[null, 'echo', 'echo a']]],
+    ['echo a || && echo b', [[null, 'echo', 'echo a'], ['&&', 'echo', 'echo b']]],
+    ['echo a &&', [[null, 'echo', 'echo a']]],
+    ['echo a || # nothing after it', [[null, 'echo', 'echo a']]],
+  ];
+  for (const [args, want] of cases) {
+    const { run, issues } = splitOf(args);
+    assert.deepEqual(cmds(run), want, args);
+    assert.deepEqual(issues, ['2:EMPTY_COMMAND'], args);
+  }
+  const model = parseDockerfile('FROM a\nRUN echo a && \\\n ; echo b\n');
+  assert.deepEqual(model.issues.map((i) => [i.code, i.severity, i.line, i.raw]), [['EMPTY_COMMAND', 'error', 2, 'RUN echo a && \\\n ; echo b']]);
+  // Valid shell is not: a ; at the end, a comment, blank lines of a heredoc script.
+  for (const args of ['echo a;', 'echo a; # done', 'echo a && echo b ;', '# only a comment']) assert.deepEqual(splitOf(args).issues, [], args);
+  assert.deepEqual(issueCodes(parseDockerfile('FROM a\nRUN <<EOF\necho a\n\n\necho b\nEOF\n')), []);
+  // Where a POSIX shell is at hand, it agrees on each.
+  if (!isNode || process.platform === 'win32') return;
+  const { spawnSync } = await import('node:child_process');
+  const sh = (script) => spawnSync('/bin/sh', ['-n', '-c', script], { stdio: 'ignore' }).status;
+  if (sh('true') !== 0) return;
+  for (const [args] of cases) assert.notEqual(sh(args), 0, `sh -n refuses ${args}`);
+  for (const args of ['echo a;', 'echo a; # done', 'echo a && echo b ;']) assert.equal(sh(args), 0, `sh -n takes ${args}`);
 });
 
 test('dockerfile split: continuation lines join before splitting', () => {
@@ -802,4 +830,80 @@ test('dockerfile: a split give-up names its construct in a field of its own', ()
   assert.deepEqual(issues.map((i) => [i.line, i.construct]), [[2, 'the shell construct "if"'], [3, 'a subshell ( )']]);
   for (const i of issues) assert.ok(i.message.includes(i.construct), 'the message quotes the same phrase');
   assert.ok(model.issues.every((i) => i.code === 'SHELL_SPLIT_UNCERTAIN' || i.construct === undefined));
+});
+
+// ---------------------------------------------------------------- quadratic-time inputs
+
+const MIB = 1 << 20;
+/**
+ * Parses the text `build(bytes)` makes at a quarter of a MiB and at 1 MiB, and returns the larger model. A fixed
+ * wall-clock bound flakes under load, so this compares the two: linear is ~4x, the old quadratic ~16x. CPU time
+ * keeps other processes out of the measurement; the minimum of five repetitions cuts noise.
+ */
+function parseLinear(build, what) {
+  const cpuMs = (text) => {
+    const c0 = process.cpuUsage();
+    const model = parseDockerfile(text);
+    const c = process.cpuUsage(c0);
+    return { model, ms: (c.user + c.system) / 1000 };
+  };
+  const small = build(MIB / 4);
+  const large = build(MIB);
+  let tSmall = Infinity;
+  let tLarge = Infinity;
+  let model;
+  for (let rep = 0; rep < 5; rep++) {
+    tSmall = Math.min(tSmall, cpuMs(small).ms);
+    const r = cpuMs(large);
+    tLarge = Math.min(tLarge, r.ms);
+    model = r.model;
+  }
+  const ratio = tLarge / Math.max(tSmall, 25); // below 25 ms the small run is timer and JIT noise
+  assert.ok(ratio < 8, `${what}: 4x the input took ${ratio.toFixed(1)}x as long (${tSmall.toFixed(0)} -> ${tLarge.toFixed(0)} ms)`);
+  assert.ok(tLarge < 20000, `${what} took ${tLarge.toFixed(0)} ms`); // hang guard
+  return model;
+}
+
+test('dockerfile: a 1 MiB FROM line of unclosed ${A:- parses in linear time', () => {
+  for (const unit of ['${A:-', '${', '${A:-x', '${A:-${B:-']) {
+    parseLinear((n) => `FROM ${unit.repeat(Math.ceil(n / unit.length))}\n`, `FROM of ${JSON.stringify(unit)}`);
+  }
+  // A closing brace at the very end, and one in the middle, still resolve like before.
+  parseLinear((n) => `FROM ${'${A:-'.repeat(n / 5)}}\n`, 'FROM of ${A:- closed once');
+  parseLinear((n) => `FROM ${'${A:-}'.repeat(n / 6)}\n`, 'FROM of ${A:-}');
+});
+
+test('dockerfile: ARG defaults expand in a FROM line as before', () => {
+  const from = (text) => parseDockerfile(text).stages[0].from;
+  const a = from('ARG BASE=debian\nARG TAG=12\nFROM ${BASE:-alpine}:${TAG}\n');
+  assert.deepEqual([a.raw, a.image, a.tag], ['${BASE:-alpine}:${TAG}', 'debian', '12']);
+  const b = from('ARG TAG=1\nFROM ${BASE:-alpine}:${TAG}\n');
+  assert.deepEqual([b.image, b.tag], ['alpine', '1']);
+  const c = from('ARG A=\nFROM ${A:-${A:-d}}:$A${A-z}\n');
+  assert.deepEqual([c.image, c.tag], ['${A:-d}', '']);
+  const d = from('ARG A=x\nFROM ${B:-${A}}:${A:+yes}\n');
+  assert.deepEqual([d.image, d.tag], ['${A}', 'yes']);
+  // an unclosed ${ stays literal, a bare $name after the last brace still expands
+  const e = from('ARG V=3\nFROM img:${V:-1}$V${X:-\n');
+  assert.deepEqual([e.image, e.tag], ['img:33${X', '-']);
+});
+
+test('dockerfile: a 1 MiB parser directive line of trailing blanks parses in linear time', () => {
+  parseLinear((n) => `# a=b${' '.repeat(n)}x\nFROM a\n`, 'directive then blanks then x');
+  parseLinear((n) => `# a=b${' '.repeat(n)}\nFROM a\n`, 'directive then blanks');
+  parseLinear((n) => `# escape=\`${'\t'.repeat(n)}x\nFROM a\n`, 'escape then tabs then x');
+  parseLinear((n) => `# syntax=${' \t'.repeat(n / 2)}x\nFROM a\n`, 'syntax then blanks then x');
+});
+
+test('dockerfile: parser directives ignore trailing blanks and keep the value', () => {
+  const syntax = parseDockerfile('# syntax=docker/dockerfile:1   \nFROM a\n');
+  assert.deepEqual(issueCodes(syntax), []);
+  const tick = parseDockerfile('# escape=`  \t\nFROM a\nRUN a `\n b\n');
+  assert.equal(tick.escapeChar, '`');
+  assert.deepEqual(issueCodes(tick), []);
+  assert.equal(parseDockerfile('# escape=`\nFROM a\n').escapeChar, '`');
+  const bad = parseDockerfile('# escape=x  \nFROM a\n');
+  assert.match(bad.issues[0].message, /not "x"; using \\/);
+  const dup = parseDockerfile('# escape=`\n# escape=\\ \nFROM a\n');
+  assert.deepEqual(issueCodes(dup), ['2:DIRECTIVE_DUPLICATE']);
 });

@@ -1,0 +1,14 @@
+{
+  "summary": "package lists removed in a later RUN, so they stay in the install layer; merge the rm into the install RUN",
+  "safe": [
+    "merge-create-delete"
+  ],
+  "absent": [
+    "base-swap-slim",
+    "base-swap-distroless",
+    "multi-stage-split",
+    "no-install-recommends"
+  ],
+  "minSavingsBytes": 3000000,
+  "maxSavingsBytes": 30000000
+}

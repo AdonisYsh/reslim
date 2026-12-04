@@ -1,0 +1,9 @@
+{
+  "summary": "Known limit (needs to know what the image is for): good scratch image, but the whole zoneinfo tree (about 400 kB+) and the certs directory are copied instead of one zone / ca-certificates.crt (no rule)",
+  "maxSavingsBytes": 3000000,
+  "absent": [
+    "multi-stage-split",
+    "strip-binaries",
+    "remove-compilers"
+  ]
+}

@@ -1,0 +1,13 @@
+{
+  "summary": "the package lists stay in the install layer and a later apt-cache reads them: the safe fix runs both as one RUN and removes the lists at its end, so apt-cache answers the same",
+  "safe": [
+    "clean-apt-same-run"
+  ],
+  "absent": [
+    "base-swap-slim",
+    "base-swap-distroless",
+    "multi-stage-split"
+  ],
+  "minSavingsBytes": 3000000,
+  "maxSavingsBytes": 40000000
+}

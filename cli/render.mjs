@@ -22,17 +22,20 @@ const RULE_HELP = {
   'clean-apk-cache': 'apk index cache left in the layer that downloaded it.',
   'pip-no-cache-dir': 'pip download cache left in the layer.',
   'cache-mount': 'Build tool cache left in the layer.',
+  'clean-rpm-cache': 'Package manager cache left in the layer that filled it.',
+  'remove-archive': 'An archive left beside the files extracted from it.',
   'copy-chown': 'A recursive chown or chmod stores a second copy of COPY\'d files.',
   'chown-before-run': 'A recursive chown stores a second copy of files a RUN created.',
   'dockerignore-git': 'Version-control metadata copied into the image.',
   'no-install-recommends': 'Packages installed only because another package recommends them.',
   'remove-docs': 'Documentation, man pages and translations installed by a RUN.',
   'strip-binaries': 'Unstripped binaries.',
-  'remove-dev-deps': 'Development dependencies in node_modules.',
+  'remove-dev-deps': 'Development dependencies: npm devDependencies, the dev group of uv, Poetry and PDM.',
   'remove-pycache': 'Compiled Python bytecode written during the build.',
   'multi-stage-split': 'Compilers and build caches in the final image.',
   'remove-compilers': 'Compiler toolchain installed by a RUN stays in the image.',
-  'base-swap-alpine': 'A smaller base image family exists.',
+  'base-swap-slim': 'The base image has a slim variant.',
+  'base-swap-jre': 'A JDK image is used to run a Java program.',
   'base-swap-distroless': 'The image runs a single compiled binary.',
   'reorder-instructions': 'The dependency install is re-run on every source change.',
 };
@@ -257,7 +260,7 @@ export function renderText(raw, { color = false, dockerfile = 'Dockerfile', gate
     out.push('', bold(c(level === 'safe' ? '32' : level === 'review' ? '33' : '36', LEVEL_TITLES[level].toUpperCase())));
     for (const r of recs) {
       const s = saving(r.prediction);
-      out.push('', `  ${bold(r.id)}  ${s ? c('32', `−${s}`) : dim('no size estimate')}  ${dim(where(r, dockerfile))}`);
+      out.push('', `  ${bold(r.id)} ${r.rule}  ${s ? c('32', `−${s}`) : dim('no size estimate')}  ${dim(where(r, dockerfile))}`);
       out.push(`      ${bold(r.title)}`);
       for (const e of r.evidence) out.push(`      ${e}`);
       if (r.prediction.kind === 'range') out.push(dim(`      Estimate basis: ${r.prediction.basis}.`));
@@ -302,8 +305,9 @@ export function renderText(raw, { color = false, dockerfile = 'Dockerfile', gate
 /**
  * @param {object} raw   the report
  * @param {{ dockerfile?: string, gates?: object[], comparison?: object|null, maxLength?: number }} [view]
- *   `maxLength`: the most characters to return (a pull request comment holds 65,536). The
- *   detail sections are left out, least important first, until the text fits.
+ *   `maxLength`: the most bytes (UTF-8) to return: a step summary holds 1 MiB, and a comment's
+ *   65,536 characters are never more than that many bytes. The detail sections are left out,
+ *   least important first, until the text fits, so the text is never cut inside a character.
  */
 export function renderMarkdown(raw, { dockerfile = 'Dockerfile', gates = [], comparison = null, maxLength = Infinity } = {}) {
   const report = cleanDeep(raw);
@@ -402,7 +406,7 @@ export function renderMarkdown(raw, { dockerfile = 'Dockerfile', gates = [], com
   ];
   for (const variant of variants) {
     const text = variant();
-    if (text.length <= maxLength) return text;
+    if (Buffer.byteLength(text) <= maxLength) return text;
   }
   return `${MARKDOWN_MARKER}\nThe reslim report is too long to show here; see the job summary.\n`;
 }
@@ -418,7 +422,7 @@ function message(r) {
   ].join(' ');
 }
 
-export function renderSarif(raw, { dockerfile = 'Dockerfile' } = {}) {
+export function renderSarif(raw, { dockerfile = 'Dockerfile', gates = [] } = {}) {
   const report = cleanDeep(raw);
   dockerfile = visible(dockerfile);
   const used = [...new Set(report.recommendations.map((r) => r.rule))];
@@ -445,6 +449,21 @@ export function renderSarif(raw, { dockerfile = 'Dockerfile' } = {}) {
     }
     return result;
   });
+  // A failed check is a result too, on line 1: it belongs to the whole image, not to a line.
+  const failed = gates.filter((g) => !g.ok);
+  const checkId = (g) => `check/${visible(g.gate)}`;
+  for (const [i, g] of failed.entries()) {
+    const measured = typeof g.actual === 'number' ? ` (measured ${fmt(g.actual)}, limit ${fmt(g.limit)})` : '';
+    results.push({
+      ruleId: checkId(g),
+      ruleIndex: used.length + i,
+      level: 'error',
+      message: { text: `Check ${visible(g.gate)} failed: ${visible(g.message)}${measured}` },
+      locations: [{ physicalLocation: { artifactLocation: { uri: dockerfile }, region: { startLine: 1, endLine: 1 } } }],
+      partialFingerprints: { 'reslim/v1': `${checkId(g)}:1` },
+      properties: { gate: g.gate, actual: g.actual, limit: g.limit },
+    });
+  }
   return safeJson({
     $schema: 'https://json.schemastore.org/sarif-2.1.0.json',
     version: '2.1.0',
@@ -453,7 +472,10 @@ export function renderSarif(raw, { dockerfile = 'Dockerfile' } = {}) {
         driver: {
           name: 'reslim',
           version: report.tool.version,
-          rules: used.map((id) => ({ id, shortDescription: { text: RULE_HELP[id] ?? id }, properties: { tags: ['container', 'image-size'] } })),
+          rules: [
+            ...used.map((id) => ({ id, shortDescription: { text: RULE_HELP[id] ?? id }, properties: { tags: ['container', 'image-size'] } })),
+            ...failed.map((g) => ({ id: checkId(g), shortDescription: { text: `reslim check ${visible(g.gate)}` }, properties: { tags: ['container', 'image-size', 'check'] } })),
+          ],
         },
       },
       results,

@@ -1,0 +1,7 @@
+{
+  "summary": "ADD downloads a 70 MB tarball into its own layer, a later RUN extracts and deletes it",
+  "any": [
+    "merge-create-delete"
+  ],
+  "minSavingsBytes": 60000000
+}

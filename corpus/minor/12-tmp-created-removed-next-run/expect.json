@@ -1,0 +1,8 @@
+{
+  "summary": "a 2.7 MB scratch file is created in one RUN and deleted in the next, so it stays in the first layer",
+  "safe": [
+    "merge-create-delete"
+  ],
+  "minSavingsBytes": 2000000,
+  "maxSavingsBytes": 10000000
+}

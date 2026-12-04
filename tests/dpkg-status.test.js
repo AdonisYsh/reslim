@@ -1,5 +1,6 @@
 import { test, assert } from './runner.js';
 import { summarizeDpkgStatus } from '../engine/dpkg-status.js';
+import { readDpkgStatus } from '../engine/pkgdb/dpkg.js';
 
 const STATUS = `Package: libc6
 Status: install ok installed
@@ -51,4 +52,24 @@ test('dpkg-status: CRLF, blank-with-spaces separators, missing Status, truncated
     { name: 'c', arch: null, version: null, installedSizeKb: null, state: '' },
   ]);
   assert.deepEqual(summarizeDpkgStatus(new Uint8Array(0), 2), { layer: 2, entries: [] });
+});
+
+test('dpkg-status: a Depends field with a long run of spaces parses in linear time', () => {
+  const text = `Package: x\nStatus: install ok installed\nVersion: 1\nDepends: a${' '.repeat(65536)}!\n\n`;
+  const start = performance.now();
+  const r = readDpkgStatus(new TextEncoder().encode(text));
+  const elapsed = performance.now() - start;
+  assert.ok(elapsed < 200, `took ${elapsed.toFixed(1)} ms`);
+  assert.equal(r.status, 'unparseable');
+  assert.equal(r.reason, 'BAD_VALUE');
+});
+
+test('dpkg-status: normal relations keep their clauses, alternatives and operators', () => {
+  const text = 'Package: x\nStatus: install ok installed\nVersion: 1\nDepends: libc6 (>= 2.36), libfoo | libbar (<< 2)\n\n';
+  const r = readDpkgStatus(new TextEncoder().encode(text));
+  assert.equal(r.status, 'ok');
+  assert.deepEqual(r.packages[0].depends, [
+    [{ name: 'libc6', arch: null, op: '>=', version: '2.36' }],
+    [{ name: 'libfoo', arch: null, op: null, version: null }, { name: 'libbar', arch: null, op: '<<', version: '2' }],
+  ]);
 });

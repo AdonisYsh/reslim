@@ -66,13 +66,13 @@ async function sandbox() {
   return { dir, run, path: (name) => join(dir, name), remove: () => rm(dir, { recursive: true, force: true }) };
 }
 
-/** Runs a script of this repository as a child process. */
-async function spawnNode(script, args, { env = {}, stdin = 'ignore' } = {}) {
+/** Runs a script of this repository as a child process; `started` gets the process as soon as it is spawned. */
+async function spawnNode(script, args, { env = {}, stdin = 'ignore', ipc = false, started = () => {} } = {}) {
   const { spawn } = await import('node:child_process');
   const { fileURLToPath } = await import('node:url');
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [fileURLToPath(new URL(`../${script}`, import.meta.url)), ...args], {
-      stdio: [stdin, 'pipe', 'pipe'],
+      stdio: [stdin, 'pipe', 'pipe', ...(ipc ? ['ipc'] : [])],
       env: { PATH: process.env.PATH ?? '', ...env },
     });
     let out = '';
@@ -80,6 +80,7 @@ async function spawnNode(script, args, { env = {}, stdin = 'ignore' } = {}) {
     child.stdout.on('data', (d) => { out += d; });
     child.stderr.on('data', (d) => { err += d; });
     child.on('exit', (code, signal) => resolve({ code, signal, out, err }));
+    started(child);
   });
 }
 
@@ -166,7 +167,7 @@ test('cli: a hostile image cannot forge log commands, markup, links, mentions or
     assert.ok(!markdown.includes(live), `markdown: ${live} is neutralised`);
   }
   assert.ok(markdown.split('\n').filter((l) => /^`{3,}/.test(l)).length % 2 === 0, 'markdown: every fence is closed');
-  assert.equal(JSON.parse(sarif).runs[0].results.length, report.recommendations.length);
+  assert.equal(JSON.parse(sarif).runs[0].results.length, report.recommendations.length + 1, 'sarif: one result per recommendation and one per failed check');
 });
 
 test('cli: a RUN reworded after the build is reported, never rewritten; --fix twice changes nothing more', async (t) => {
@@ -335,6 +336,152 @@ test('cli: image references are checked before a container engine sees them', as
   }
 });
 
+/**
+ * A stand-in container engine: a shell script that logs each call's arguments and
+ * environment, answers `image inspect` once the image is "present", and pulls (or fails to).
+ */
+async function fakeEngine() {
+  const { chmod, mkdtemp, readFile, rm, writeFile } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = await mkdtemp(join(tmpdir(), 'reslim-engine-'));
+  const engine = join(dir, 'docker');
+  const q = (s) => `'${s.replace(/'/g, "'\\''")}'`;
+  await writeFile(engine, `#!/bin/sh
+printf '%s\\n' "$*" >> ${q(join(dir, 'calls'))}
+env > ${q(join(dir, 'env'))}
+case "$1" in
+  image) if [ -f ${q(join(dir, 'present'))} ]; then echo '[{"Id":"sha256:0"}]'; exit 0; fi
+         echo 'Error: No such image' >&2; exit 1 ;;
+  pull) if [ -f ${q(join(dir, 'pull-fails'))} ]; then
+          echo 'pulling' >&2; echo 'Error response from daemon: unauthorized: authentication required' >&2; exit 1
+        fi
+        : > ${q(join(dir, 'present'))}; exit 0 ;;
+  history) echo a; echo b; exit 0 ;;
+esac
+exit 0
+`);
+  await chmod(engine, 0o755);
+  const read = async (name) => readFile(join(dir, name), 'utf8').catch(() => '');
+  return {
+    engine,
+    calls: async () => (await read('calls')).split('\n').filter(Boolean),
+    env: () => read('env'),
+    reset: async () => {
+      for (const name of ['calls', 'env', 'present', 'pull-fails']) await rm(join(dir, name), { force: true });
+    },
+    set: (name) => writeFile(join(dir, name), ''),
+    remove: () => rm(dir, { recursive: true, force: true }),
+  };
+}
+
+test('cli: a container engine is started with its own variables, not the job\'s secrets', async (t) => {
+  if (!isNode || process.platform === 'win32') t.skip('Node on a POSIX system only');
+  const { ENGINE_ENV, engineEnv, findEngine } = await import('../cli/acquire.mjs');
+  assert.deepEqual(engineEnv({ PATH: '/bin', GITHUB_TOKEN: 't', DOCKER_HOST: 'unix:///d', AWS_SECRET_ACCESS_KEY: 'k', https_proxy: 'p' }, 'linux'),
+    { PATH: '/bin', DOCKER_HOST: 'unix:///d', https_proxy: 'p' });
+  assert.deepEqual(engineEnv({ Path: 'C:\\w', SYSTEMROOT: 'C:\\Windows', NPM_TOKEN: 'n' }, 'win32'), { Path: 'C:\\w', SYSTEMROOT: 'C:\\Windows' });
+  assert.deepEqual(engineEnv({ Path: '/bin' }, 'linux'), {}, 'case matters outside Windows');
+  for (const name of ENGINE_ENV) assert.ok(!/TOKEN|SECRET|PASSWORD|PASSPHRASE|CREDENTIAL/i.test(name), name);
+
+  const fake = await fakeEngine();
+  const saved = { SOME_SECRET_TOKEN: process.env.SOME_SECRET_TOKEN, DOCKER_HOST: process.env.DOCKER_HOST, GITHUB_TOKEN: process.env.GITHUB_TOKEN };
+  try {
+    process.env.SOME_SECRET_TOKEN = 'canary';
+    process.env.GITHUB_TOKEN = 'canary';
+    process.env.DOCKER_HOST = 'unix:///run/fake-docker.sock';
+    assert.equal(await findEngine(fake.engine), fake.engine);
+    const env = await fake.env();
+    assert.ok(!env.includes('canary'), 'no secret reached the engine');
+    assert.match(env, /^DOCKER_HOST=unix:\/\/\/run\/fake-docker\.sock$/m);
+    assert.match(env, /^PATH=/m);
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    await fake.remove();
+  }
+});
+
+test('cli: --pull-base does not pull from a local or private registry a Dockerfile names', async (t) => {
+  if (!isNode || process.platform === 'win32') t.skip('Node on a POSIX system only');
+  const { inspectBase, localRegistry } = await import('../cli/acquire.mjs');
+  const local = {
+    '10.0.0.5:5000/x:1': '10.0.0.5:5000', '10.0.0.5/x': '10.0.0.5', 'localhost/x': 'localhost', 'localhost:5000/x': 'localhost:5000',
+    '[::1]:5000/x': '[::1]:5000', 'registry:5000/x': 'registry:5000', 'Registry/x': 'Registry', '127.1/x': '127.1', '0x7f.1/x': '0x7f.1',
+    'reg.localhost/x': 'reg.localhost', 'nas.local:5000/x': 'nas.local:5000', 'localhost./x': 'localhost.',
+    // Public names that resolve to a private address: wildcard DNS, loopback aliases, an address spelled in the name.
+    '127.0.0.1.nip.io/app': '127.0.0.1.nip.io', '10.0.0.5.sslip.io/x': '10.0.0.5.sslip.io',
+    '169.254.169.254.nip.io/x': '169.254.169.254.nip.io', '10-0-0-5.sslip.io/x': '10-0-0-5.sslip.io',
+    '0a000005.nip.io/x': '0a000005.nip.io', '--1.sslip.io/x': '--1.sslip.io', 'fe80--1.sslip.io:5000/x': 'fe80--1.sslip.io:5000',
+    'localtest.me/x': 'localtest.me', 'app.lvh.me/x': 'app.lvh.me', 'x.vcap.me/x': 'x.vcap.me', 'a.traefik.me/x': 'a.traefik.me',
+    'LocalTest.ME/x': 'LocalTest.ME', 'nip.io/x': 'nip.io', 'ip-10-0-0-5.ec2.internal/x': 'ip-10-0-0-5.ec2.internal',
+    'reg.10.0.0.5.example.com/x': 'reg.10.0.0.5.example.com', 'reg-192-168-1-9.example.com:5000/x': 'reg-192-168-1-9.example.com:5000',
+  };
+  for (const [ref, registry] of Object.entries(local)) assert.equal(localRegistry(ref), registry, ref);
+  // Docker reads a first component without `.` or `:` as a Docker Hub namespace, not a host.
+  for (const ref of ['alpine', 'alpine:3', 'registry/x', 'library/alpine', 'docker.io/library/alpine:3', 'ghcr.io/o/x', 'registry.example:5000/a/b', 'localhost:5000',
+    // An AWS account id is twelve digits, not an address; octets above 255, three octets and lookalike suffixes are not either.
+    '123456789012.dkr.ecr.us-east-1.amazonaws.com/x', 'registry.gitlab.com/x', 'quay.io/x', 'us-docker.pkg.dev/p/r/x',
+    'xn--80ak6aa92e.example/x', 'reg.300.0.0.5.example.com/x', 'reg.1.2.3.example.com/x', 'notnip.io/x', 'mynip.io/x', 'reg.example.com/x']) {
+    assert.equal(localRegistry(ref), null, ref);
+  }
+
+  const fake = await fakeEngine();
+  try {
+    const pulls = async () => (await fake.calls()).filter((c) => c.startsWith('pull'));
+    for (const ref of ['10.0.0.5:5000/x:1', 'localhost/x', 'registry:5000/x']) {
+      await fake.reset();
+      const r = await inspectBase(fake.engine, ref, { pull: true });
+      assert.deepEqual(await pulls(), [], `${ref} was not pulled`);
+      assert.equal(r?.inspect, null, ref);
+      assert.match(r?.warning ?? '', /was not pulled: its registry .* is a local or private address/, ref);
+      assert.ok(r.warning.includes(ref), ref);
+    }
+    // Not a reference the engine is given at all.
+    await fake.reset();
+    assert.equal(await inspectBase(fake.engine, '[::1]:5000/x', { pull: true }), null);
+    assert.deepEqual(await fake.calls(), []);
+
+    for (const ref of ['docker.io/library/alpine:3', 'ghcr.io/o/x', 'registry/x']) {
+      await fake.reset();
+      const r = await inspectBase(fake.engine, ref, { pull: true, platform: 'linux/arm64' });
+      assert.deepEqual(await pulls(), [`pull --quiet --platform linux/arm64 -- ${ref}`], ref);
+      assert.equal(r?.inspect, '[{"Id":"sha256:0"}]\n', ref);
+      assert.equal(r.historyCount, 2);
+      assert.equal(r.warning, undefined);
+    }
+
+    // Named with --base, a local registry is the user's own choice.
+    await fake.reset();
+    const explicit = await inspectBase(fake.engine, '10.0.0.5:5000/x:1', { pull: true, explicit: true });
+    assert.deepEqual(await pulls(), ['pull --quiet -- 10.0.0.5:5000/x:1']);
+    assert.equal(explicit?.warning, undefined);
+    assert.ok(explicit.inspect !== null);
+
+    // An image already present is inspected wherever it came from; nothing is pulled.
+    await fake.reset();
+    await fake.set('present');
+    assert.ok((await inspectBase(fake.engine, '10.0.0.5:5000/x:1', { pull: true }))?.inspect);
+    assert.deepEqual(await pulls(), []);
+
+    // Without --pull-base nothing is pulled and nothing is said.
+    await fake.reset();
+    assert.equal(await inspectBase(fake.engine, 'ghcr.io/o/x'), null);
+    assert.deepEqual(await pulls(), []);
+
+    // A pull that fails says so, with the engine's last line.
+    await fake.reset();
+    await fake.set('pull-fails');
+    const failed = await inspectBase(fake.engine, 'ghcr.io/o/x', { pull: true });
+    assert.equal(failed?.inspect, null);
+    assert.equal(failed.warning, `--pull-base: ${fake.engine} pull ghcr.io/o/x failed: Error response from daemon: unauthorized: authentication required`);
+  } finally {
+    await fake.remove();
+  }
+});
+
 test('cli: the supervised command ends on time and never exits 1 for a failure of its own', async (t) => {
   if (!isNode) t.skip('Node only');
   const { timeoutOf } = await import('../cli/supervise.mjs');
@@ -342,6 +489,8 @@ test('cli: the supervised command ends on time and never exits 1 for a failure o
   assert.equal(timeoutOf(['x.tar', '--timeout', '30']), 30);
   assert.equal(timeoutOf(['--timeout=0', 'x.tar']), 0);
   assert.equal(timeoutOf(['x.tar', '--timeout', 'soon']), 900);
+  assert.equal(timeoutOf(['--baseline', '--timeout=0', 'x.tar']), 900, 'the value of --baseline');
+  assert.equal(timeoutOf(['--timeout', '60', '--', '--timeout=0']), 60, 'a word after --');
 
   assert.deepEqual([(await spawnNode('bin/reslim.mjs', ['--version'])).code], [0]);
   const usage = await spawnNode('bin/reslim.mjs', ['--no-such-option']);
@@ -352,14 +501,181 @@ test('cli: the supervised command ends on time and never exits 1 for a failure o
   assert.equal(stalled.code, 3);
   assert.match(stalled.err, /stopped after 1 s without a result/);
   assert.ok(Date.now() - started < 20000);
-  // A crash inside the analysis process is 3 as well. (Run without its supervisor, so it is lent a work directory.)
+  // A crash inside the analysis process is 3 as well. (Run without its supervisor, so it is lent a plan and a work directory.)
   const box = await sandbox();
   try {
-    const crashed = await spawnNode('cli/child.mjs', ['x.tar'], {
-      env: { RESLIM_WORKDIR: box.dir, NODE_OPTIONS: `--import=${new URL('./helpers/crash.mjs', import.meta.url).href}` },
+    const plan = {
+      version: '0', workdir: box.dir, image: { kind: 'stdin', name: 'stdin' }, dockerfile: null, baseFile: null, baseRef: null,
+      baseline: null, dockerignore: null, outputs: { json: null, sarif: null, markdown: null, markdownAppend: false, fix: null },
+      options: { image: '-', format: 'text', ignore: [], limits: {} },
+    };
+    const crashed = await spawnNode('cli/child.mjs', [], {
+      stdin: 'pipe',
+      ipc: true,
+      env: { RESLIM_PLAN: JSON.stringify(plan), NODE_OPTIONS: `--import=${new URL('./helpers/crash.mjs', import.meta.url).href}` },
     });
     assert.equal(crashed.code, 3, crashed.err);
     assert.match(crashed.err, /internal error/);
+    // So is code it cannot load (here: it may read cli/child.mjs and nothing else), which Node itself would end with 1.
+    const { fileURLToPath } = await import('node:url');
+    const permission = '--permission';
+    const unloadable = await spawnNode('cli/child.mjs', [], {
+      ipc: true,
+      env: {
+        RESLIM_PLAN: JSON.stringify(plan),
+        NODE_OPTIONS: `${permission} --allow-fs-read=${JSON.stringify(fileURLToPath(new URL('../cli/child.mjs', import.meta.url)))}`,
+      },
+    });
+    assert.equal(unloadable.code, 3, unloadable.err);
+    assert.match(unloadable.err, /internal error \(ERR_ACCESS_DENIED\)/);
+    // Started by hand, without a plan, it does nothing.
+    const bare = await spawnNode('cli/child.mjs', ['x.tar']);
+    assert.equal(bare.code, 3);
+    assert.match(bare.err, /started by the reslim command/);
+  } finally {
+    await box.remove();
+  }
+}, { timeoutMs: 60_000 });
+
+test('cli: a reader that stops early (| head) changes nothing about the exit code', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { writeFile } = await import('node:fs/promises');
+  const box = await sandbox();
+  try {
+    const image = box.path('image.tar');
+    await writeFile(image, (await wastefulImage()).tar);
+    // `reslim … | head -c 0`: the pipe is closed before the report is written to it.
+    const closed = { started: (child) => child.stdout.destroy() };
+    for (const format of ['markdown', 'text', 'json']) {
+      const failed = await spawnNode('bin/reslim.mjs', [image, '--max-size', '1KB', '--format', format], closed);
+      assert.equal(failed.code, 1, `${format}: ${failed.err}`);
+      const passed = await spawnNode('bin/reslim.mjs', [image, '--format', format], closed);
+      assert.equal(passed.code, 0, `${format}: ${passed.err}`);
+    }
+    assert.equal((await spawnNode('bin/reslim.mjs', [image, '--max-size', '1KB'])).code, 1);
+  } finally {
+    await box.remove();
+  }
+}, { timeoutMs: 60_000 });
+
+test('cli: a closed stderr changes nothing about the exit code either', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { writeFile } = await import('node:fs/promises');
+  const box = await sandbox();
+  try {
+    const image = box.path('image.tar');
+    await writeFile(image, (await wastefulImage()).tar);
+    // `reslim … 2>&1 >/dev/null | head -c 0`: the supervisor and the analysis process share the closed pipe.
+    const closed = { started: (child) => child.stderr.destroy() };
+    // The supervisor's own messages: a usage error, an input error.
+    assert.equal((await spawnNode('bin/reslim.mjs', ['--no-such-option'], closed)).code, 2);
+    assert.equal((await spawnNode('bin/reslim.mjs', [box.path('nosuch.tar')], closed)).code, 2);
+    assert.equal((await spawnNode('bin/reslim.mjs', [image, '--max-size', '1KB'], closed)).code, 1);
+    // The analysis process writes the --fix note to stderr when the report is JSON.
+    const dockerfile = box.path('Dockerfile');
+    const fixing = [image, '-f', dockerfile, '--fix', '--format', 'json', '--max-size', '1KB'];
+    await writeFile(dockerfile, DOCKERFILE);
+    const open = await spawnNode('bin/reslim.mjs', fixing);
+    assert.equal(open.code, 1, open.err);
+    assert.match(open.err, /Fixed /, 'the analysis process does write to stderr here');
+    await writeFile(dockerfile, DOCKERFILE);
+    const failed = await spawnNode('bin/reslim.mjs', fixing, closed);
+    assert.equal(failed.code, 1, failed.err);
+  } finally {
+    await box.remove();
+  }
+}, { timeoutMs: 60_000 });
+
+test('cli: a temporary directory that cannot be made is one line and exit 2 (TMPDIR is the environment\'s to fix)', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { writeFile } = await import('node:fs/promises');
+  const box = await sandbox();
+  try {
+    const image = box.path('image.tar');
+    await writeFile(image, (await wastefulImage()).tar);
+    const missing = box.path('no-such-dir');
+    const r = await spawnNode('bin/reslim.mjs', [image], { env: { TMPDIR: missing, TEMP: missing, TMP: missing } });
+    assert.equal(r.code, 2, r.err);
+    assert.match(r.err, /cannot create a temporary directory in .*no-such-dir.*set TMPDIR to a writable directory/);
+    assert.ok(!/^\s+at /m.test(r.err), `no stack trace: ${r.err}`);
+  } finally {
+    await box.remove();
+  }
+}, { timeoutMs: 60_000 });
+
+test('cli: an exit code of the analysis process counts only once the process has reported it', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { writeFile } = await import('node:fs/promises');
+  const { UNWRAPPED, outcome, supervise } = await import('../cli/supervise.mjs');
+  let said = '';
+  const stderr = { write: (s) => { said += s; } };
+  assert.equal(outcome({ code: 0, signal: null }, 0, stderr), 0);
+  assert.equal(outcome({ code: 1, signal: null }, 1, stderr), 1);
+  assert.equal(outcome({ code: 2, signal: null }, 2, stderr), 2);
+  assert.equal(outcome({ code: 3, signal: null }, null, stderr), 3);
+  assert.equal(said, '');
+  // Node's own 1 (an exception nothing caught, code that did not load) comes without a report.
+  assert.equal(outcome({ code: 1, signal: null }, null, stderr), 3);
+  assert.equal(outcome({ code: 0, signal: null }, null, stderr), 3);
+  assert.equal(outcome({ code: 2, signal: null }, null, stderr), 3);
+  assert.equal(outcome({ code: 1, signal: null }, 0, stderr), 3);
+  assert.match(said, /ended \(exit 1\) without reporting that result/);
+  assert.equal(outcome({ code: null, signal: 'SIGKILL' }, 1, stderr), 3);
+  assert.equal(outcome({ code: 7, signal: null }, 7, stderr), 3);
+  assert.match(said, /ended abnormally \(SIGKILL\); it most likely ran out of memory/);
+
+  // The same through supervise(), with a stand-in for Node that ends with or without its report.
+  if (process.platform === 'win32') t.skip('the stand-in is a shell script');
+  const box = await sandbox();
+  const node = process.execPath;
+  try {
+    const image = box.path('image.tar');
+    await writeFile(image, (await wastefulImage()).tar);
+    const report = (code) => `printf '%s\\n' '{"op":"done","code":${code}}' >&"$NODE_CHANNEL_FD"`;
+    const cases = [['exit 1', 3], ['exit 0', 3], [`${report(1)}\nexit 1`, 1], [`${report(0)}\nexit 1`, 3], [`${report(0)}\nexit 0`, 0]];
+    for (const [i, [script, expected]] of cases.entries()) {
+      const standIn = box.path(`node-${i}`);
+      await writeFile(standIn, `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+      let err = '';
+      let code;
+      process.execPath = standIn;
+      try {
+        code = await supervise([image, '--timeout', '30'], { stdout: { write: () => {} }, stderr: { write: (s) => { err += s; } }, wrapper: UNWRAPPED });
+      } finally {
+        process.execPath = node;
+      }
+      assert.equal(code, expected, `${JSON.stringify(script)}: ${err}`);
+    }
+  } finally {
+    process.execPath = node;
+    await box.remove();
+  }
+}, { timeoutMs: 60_000 });
+
+test('cli: the analysis process stops when its supervisor is gone', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const box = await sandbox();
+  try {
+    // An archive on stdin that never arrives keeps it waiting; the supervisor's end of the channel closes
+    // (as when it is killed) at once, or once the analysis is under way.
+    const plan = {
+      version: '0', workdir: box.dir, image: { kind: 'stdin', name: 'stdin' }, dockerfile: null, baseFile: null, baseRef: null,
+      baseline: null, dockerignore: null, outputs: { json: null, sarif: null, markdown: null, markdownAppend: false, fix: null },
+      options: { image: '-', format: 'text', ignore: [], limits: {} },
+    };
+    for (const delay of [0, 1000]) {
+      const orphan = await spawnNode('cli/child.mjs', [], {
+        stdin: 'pipe',
+        ipc: true,
+        env: { RESLIM_PLAN: JSON.stringify(plan) },
+        started: (child) => {
+          setTimeout(() => child.disconnect(), delay);
+          setTimeout(() => child.kill('SIGKILL'), 20_000).unref();
+        },
+      });
+      assert.deepEqual([orphan.code, orphan.signal], [3, null], `after ${delay} ms: ${orphan.err}`);
+      assert.match(orphan.err, /the supervising process is gone/);
+    }
   } finally {
     await box.remove();
   }
@@ -368,6 +684,7 @@ test('cli: the supervised command ends on time and never exits 1 for a failure o
 test('action: publishes its own run only, fails on a missing baseline, and keeps the exit codes apart', async (t) => {
   if (!isNode) t.skip('Node only');
   const { mkdir, readFile, writeFile } = await import('node:fs/promises');
+  const { join } = await import('node:path');
   const { existsSync } = await import('node:fs');
   const box = await sandbox();
   try {
@@ -378,7 +695,7 @@ test('action: publishes its own run only, fails on a missing baseline, and keeps
     let n = 0;
     const action = async (inputs) => {
       const id = ++n;
-      const env = { RUNNER_TEMP: box.dir, GITHUB_OUTPUT: box.path(`output-${id}`), GITHUB_STEP_SUMMARY: box.path(`summary-${id}`), GITHUB_EVENT_NAME: 'push' };
+      const env = { RUNNER_TEMP: box.dir, GITHUB_WORKSPACE: box.dir, GITHUB_OUTPUT: box.path(`output-${id}`), GITHUB_STEP_SUMMARY: box.path(`summary-${id}`), GITHUB_EVENT_NAME: 'push' };
       for (const [k, v] of Object.entries(inputs)) env[`INPUT_${k.toUpperCase()}`] = v;
       await writeFile(env.GITHUB_OUTPUT, '');
       await writeFile(env.GITHUB_STEP_SUMMARY, '');
@@ -420,13 +737,48 @@ test('action: publishes its own run only, fails on a missing baseline, and keeps
 
     // With the baseline in place the growth check runs.
     await mkdir(box.path('base'), { recursive: true });
-    await writeFile(box.path('base/report.json'), JSON.stringify({ totals: { contentBytes: 100 } }));
+    await writeFile(box.path('base/report.json'), JSON.stringify({ schemaVersion: 1, tool: { name: 'reslim' }, totals: { contentBytes: 100 } }));
     const grew = await action({ image, baseline: box.path('base/report.json'), 'max-growth': '5%', 'report-dir': reportDir });
     assert.equal(grew.code, 1);
     assert.match(grew.out, /image grew by/);
 
     assert.equal((await action({ image, dockerfile: box.path('NoSuchDockerfile') })).code, 2);
     assert.equal((await action({})).code, 2);
+
+    // The default report directory is under RUNNER_TEMP, outside the workspace by design: it is accepted.
+    await mkdir(box.path('ws'));
+    const dflt = await action({ image });
+    assert.equal(dflt.code, 0, dflt.err);
+    // The default is where RUNNER_TEMP really is (macOS: /var is /private/var).
+    const { realpathSync } = await import('node:fs');
+    assert.equal(dflt.outputs.json, join(realpathSync.native(box.dir), 'reslim', 'report.json'));
+    assert.equal(existsSync(join(box.dir, 'reslim', 'report.json')), true);
+    // A report-dir outside both the workspace and the runner's temp directory is not.
+    const wsOnly = { GITHUB_WORKSPACE: box.path('ws') };
+    await mkdir(box.path('runner-temp'));
+    const out = await spawnNode('action/main.mjs', [], {
+      env: { ...wsOnly, RUNNER_TEMP: box.path('runner-temp'), INPUT_IMAGE: image, 'INPUT_REPORT-DIR': box.path('elsewhere2') },
+    });
+    assert.equal(out.code, 2, out.err);
+    assert.match(out.out, /^::error title=reslim::report-dir .*elsewhere2: is outside the workspace and the runner's temp directory/m);
+    // One the workflow names under the runner's temp directory (${{ runner.temp }}/…) is accepted.
+    const underTemp = await spawnNode('action/main.mjs', [], {
+      env: { ...wsOnly, RUNNER_TEMP: box.path('runner-temp'), INPUT_IMAGE: image, 'INPUT_REPORT-DIR': join(box.path('runner-temp'), 'reports') },
+    });
+    assert.equal(underTemp.code, 0, underTemp.err);
+    assert.equal(existsSync(box.path('elsewhere2')), false, 'nothing was created there');
+    // ...and one inside it is.
+    const inside = await spawnNode('action/main.mjs', [], {
+      env: { ...wsOnly, RUNNER_TEMP: box.dir, INPUT_IMAGE: image, 'INPUT_REPORT-DIR': join(box.dir, 'ws', 'reports') },
+    });
+    assert.equal(inside.code, 0, inside.err);
+    assert.equal(existsSync(join(box.dir, 'ws', 'reports', 'report.json')), true);
+
+    // The image goes after `--`, so one that begins with a dash is an image, not an option.
+    const dashed = await action({ image: '-x.tar' });
+    assert.equal(dashed.code, 2);
+    assert.match(dashed.err, /image -x\.tar: no such file/);
+    assert.ok(!/unknown option/.test(dashed.err));
   } finally {
     await box.remove();
   }
@@ -634,4 +986,194 @@ test('action: the pull request comment replaces only a comment of its own', asyn
   // Nothing is sent for a repository or number that is not one.
   await assert.rejects(upsertComment({ repo: 'o/r/../../x', number: 7, body: 'b', request: a.request }), { message: /owner\/name/ });
   await assert.rejects(upsertComment({ repo: 'o/r', number: '7; rm', body: 'b', request: a.request }), { message: /pull request number/ });
+});
+
+test('cli: a pulled multi-platform image the containerd store holds one platform of is saved by that platform', async (t) => {
+  if (!isNode || process.platform === 'win32') t.skip('Node on a POSIX system only');
+  const { saveImage, savePlatforms } = await import('../cli/acquire.mjs');
+  const { readFile, writeFile, chmod } = await import('node:fs/promises');
+  const box = await sandbox();
+  try {
+    // A stand-in engine: the plain save fails as Docker 29 does, only linux/arm64 is present.
+    const engine = box.path('docker');
+    const log = box.path('calls.log');
+    await writeFile(engine, [
+      '#!/bin/sh',
+      `echo "$*" >> '${log}'`,
+      'if [ "$2" != "--platform" ]; then echo "Error response from daemon: unable to create manifests file: NotFound: content digest sha256:c64c not found" >&2; exit 1; fi',
+      'if [ "$3" != "linux/arm64" ]; then echo "does not provide the specified platform ($3)" >&2; exit 1; fi',
+      'echo saved > "$5"',
+    ].join('\n'));
+    await chmod(engine, 0o755);
+    const out = box.path('image.tar');
+    await saveImage(engine, 'alpine:3.20', out);
+    assert.equal(await readFile(out, 'utf8'), 'saved\n');
+    const calls = (await readFile(log, 'utf8')).trim().split('\n');
+    assert.equal(calls[0], `save -o ${out} -- alpine:3.20`);
+    assert.ok(calls.includes(`save --platform linux/arm64 -o ${out} -- alpine:3.20`));
+    assert.deepEqual(savePlatforms('arm64').slice(0, 2), ['linux/arm64', 'linux/amd64']);
+    assert.equal(savePlatforms('x64')[0], 'linux/amd64');
+    // Any other failure is reported as it is, without retries.
+    await writeFile(engine, `#!/bin/sh\necho "$*" >> '${log}'\necho "No such image: nope:1" >&2\nexit 1\n`);
+    await writeFile(log, '');
+    await assert.rejects(() => saveImage(engine, 'nope:1', out), /No such image/);
+    assert.equal((await readFile(log, 'utf8')).trim().split('\n').length, 1);
+  } finally {
+    await box.remove();
+  }
+});
+
+test('cli: a layer is inflated as it is read, never read whole ahead of the inflate', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { zlibPair } = await import('../cli/acquire.mjs');
+  const { randomBytes } = await import('node:crypto');
+  const zlib = await import('node:zlib');
+  // 32 MiB that does not compress: the compressed blob is as large as the content.
+  const blob = zlib.gzipSync(randomBytes(32 * 2 ** 20), { level: 1 });
+  let pulled = 0;
+  const source = new ReadableStream({
+    pull(controller) {
+      if (pulled >= blob.length) {
+        controller.close();
+        return;
+      }
+      const chunk = blob.subarray(pulled, pulled + 2 ** 20);
+      pulled += chunk.length;
+      controller.enqueue(chunk);
+    },
+  }, { highWaterMark: 0 });
+  const reader = source.pipeThrough(zlibPair(zlib.createGunzip({ chunkSize: 4 * 2 ** 20 }))).getReader();
+  await reader.read();
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  // Through Duplex.toWeb the whole blob was pulled by now (a 3.3 GB layer sat in memory whole).
+  assert.ok(pulled <= 12 * 2 ** 20, `read ${pulled} bytes ahead of a reader that took one chunk`);
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.length;
+  }
+  assert.ok(total > 0 && pulled === blob.length);
+  // A corrupt stream fails the read instead of hanging it.
+  const bad = new ReadableStream({ start(c) { c.enqueue(blob.subarray(0, 100)); c.enqueue(new Uint8Array(100).fill(7)); c.close(); } });
+  await assert.rejects(async () => {
+    const r = bad.pipeThrough(zlibPair(zlib.createGunzip())).getReader();
+    for (;;) if ((await r.read()).done) break;
+  });
+});
+
+test('cli: SIGINT, SIGTERM, SIGHUP and SIGQUIT while the command is still loading end with 130, 143, 129 and 131, not by the signal', async (t) => {
+  if (!isNode || process.platform === 'win32') t.skip('Node on a POSIX system only');
+  const { spawn } = await import('node:child_process');
+  const { mkdtemp, rm, writeFile } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const bin = fileURLToPath(new URL('../bin/reslim.mjs', import.meta.url));
+  const archive = fileURLToPath(new URL('../fixtures/real/run.tar', import.meta.url));
+  const dir = await mkdtemp(join(tmpdir(), 'reslim-test-'));
+  try {
+    // Node's own start-up (before any script) takes a signal by its default: nothing in bin/reslim.mjs can hold that. This
+    // preload says so when bin/reslim.mjs is about to import cli/supervise.mjs (it installs its error handlers just before),
+    // and the signals go out at fixed delays after that: while that is imported, and then while it starts.
+    const ready = join(dir, 'ready.mjs');
+    await writeFile(ready, "let said = false;\nprocess.on('newListener', (name) => { if (name === 'unhandledRejection' && !said) { said = true; process.stderr.write('\\u0001'); } });\n");
+    const run = (signal, delay) => new Promise((resolve) => {
+      const child = spawn(process.execPath, ['--import', ready, bin, archive], {
+        cwd: dir, stdio: ['ignore', 'pipe', 'pipe'], env: { PATH: process.env.PATH ?? '', TMPDIR: dir },
+      });
+      let err = '';
+      let sent = false;
+      let timer = null;
+      child.stdout.resume();
+      child.stderr.on('data', (d) => {
+        err += d;
+        if (!sent && err.includes('\u0001')) {
+          sent = true;
+          timer = setTimeout(() => child.kill(signal), delay);
+        }
+      });
+      // A run that was over before the signal was sent says nothing about it.
+      child.on('close', (code, by) => { clearTimeout(timer); resolve({ code, by, err, sent }); });
+    });
+    let checked = 0;
+    const plan = [['SIGINT', 130, [0, 5, 20, 50, 100]], ['SIGTERM', 143, [0, 5, 20, 50, 100]], ['SIGHUP', 129, [0, 20, 100]], ['SIGQUIT', 131, [0, 20, 100]]];
+    for (const [signal, want, delays] of plan) {
+      for (const delay of delays) {
+        const r = await run(signal, delay);
+        assert.ok(r.sent, `${signal} +${delay} ms: the command never started: ${r.err}`);
+        assert.equal(r.by, null, `${signal} +${delay} ms: killed by ${r.by}`);
+        // A run that was over before the signal arrived says nothing about it.
+        if (r.code !== want && delay > 0) continue;
+        assert.equal(r.code, want, `${signal} +${delay} ms: ${r.err}`);
+        checked++;
+      }
+    }
+    assert.ok(checked >= 10, `only ${checked} of 16 runs were stopped by their signal`);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}, { timeoutMs: 120_000 });
+
+test('cli: a SIGTERM while the command ends ends it with an exit code, never by the signal', async (t) => {
+  if (!isNode || process.platform === 'win32') t.skip('Node on a POSIX system only');
+  const { spawn } = await import('node:child_process');
+  const { mkdtemp, rm, writeFile } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const bin = fileURLToPath(new URL('../bin/reslim.mjs', import.meta.url));
+  const dir = await mkdtemp(join(tmpdir(), 'reslim-test-'));
+  try {
+    // A process left to end when its event loop runs out closes its signal handles as Node tears itself down, and a signal
+    // in that time takes the default: the process ends by it, with no exit code. A large heap makes that time long enough
+    // to hit every time (tens of milliseconds); the command must end by process.exit, which keeps its handlers to the end.
+    const heavy = join(dir, 'heavy.mjs');
+    await writeFile(heavy, 'const keep = []; for (let i = 0; i < 1.5e6; i++) keep.push({ i, s: `x${i}` }); globalThis.__keep = keep;\n');
+    const run = (delay) => new Promise((resolve) => {
+      const child = spawn(process.execPath, ['--import', heavy, bin, '--version'], {
+        cwd: dir, stdio: ['ignore', 'pipe', 'pipe'], env: { PATH: process.env.PATH ?? '', TMPDIR: dir },
+      });
+      let err = '';
+      child.stderr.on('data', (d) => { err += d; });
+      // The version is printed: the command is ending.
+      child.stdout.once('data', () => setTimeout(() => child.kill('SIGTERM'), delay));
+      child.on('close', (code, by) => resolve({ code, by, err }));
+    });
+    for (const delay of [0, 1, 2, 4, 8]) {
+      const r = await run(delay);
+      assert.equal(r.by, null, `+${delay} ms: ended by ${r.by}, with no exit code`);
+      assert.ok(r.code === 0 || r.code === 143, `+${delay} ms: exit ${r.code}: ${r.err}`);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}, { timeoutMs: 60_000 });
+
+test('cli: the work directory of the in-process main() is one sweep() never takes for its own', async (t) => {
+  if (!isNode) t.skip('Node only');
+  const { mkdir, mkdtemp, rm, stat, writeFile } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { basename, dirname, join } = await import('node:path');
+  const { makeWorkdir } = await import('../cli/acquire.mjs');
+  const { sweep } = await import('../cli/supervise.mjs');
+  const parent = await mkdtemp(join(tmpdir(), 'reslim-test-'));
+  const saved = process.env.TMPDIR;
+  try {
+    // Windows takes its temporary directory from TEMP and TMP, not TMPDIR: the directory's own parent is swept below.
+    process.env.TMPDIR = parent;
+    const work = await makeWorkdir();
+    assert.equal(basename(work.dir).startsWith('reslim-main-'), true, work.dir);
+    // Not a name sweep() goes by, so that even an owner file for a dead process in it does not get it removed.
+    await mkdir(join(work.dir, 'work'));
+    await writeFile(join(work.dir, 'owner.json'), JSON.stringify({ pid: 2 ** 22 + 1, host: 'x', pidns: null, started: 0, until: 1 }));
+    assert.equal((await sweep(dirname(work.dir), Date.now() + 10 ** 9)).includes(work.dir), false);
+    assert.ok((await stat(work.dir)).isDirectory());
+    await work.cleanup();
+    await assert.rejects(() => stat(work.dir), /ENOENT/);
+  } finally {
+    if (saved === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = saved;
+    await rm(parent, { recursive: true, force: true });
+  }
 });

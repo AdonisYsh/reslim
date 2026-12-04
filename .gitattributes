@@ -1,10 +1,17 @@
 # What a release archive (and so `uses: owner/reslim@ref`) does not need.
+/corpus          export-ignore
 /fixtures        export-ignore
 /tests           export-ignore
-/tests.html      export-ignore
 /tools           export-ignore
-/fixtures.sh     export-ignore
-/shell.nix       export-ignore
 /.github         export-ignore
+/.gitleaks.toml  export-ignore
 /*.md            export-ignore
 *.tar            binary
+
+# Line endings: everything is LF in the repository and in every checkout,
+# Windows included; the fixtures, corpus and vectors are bytes the tests compare
+# exactly, so git must never convert them.
+*                text=auto eol=lf
+/fixtures/**     -text
+/corpus/**       -text
+/tests/vectors/** -text

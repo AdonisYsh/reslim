@@ -1,4 +1,4 @@
-// align.js — ImageIndex + DockerfileModel + BaseImageRef → Alignment (CONTRACTS §2.3).
+// align.js — ImageIndex + DockerfileModel + BaseImageRef → Alignment.
 //
 // Pairs every history entry with the Dockerfile instruction that produced it,
 // or says that it cannot. A wrong silent pair is the worst outcome, so the
@@ -18,7 +18,7 @@
 //      (empty entries between it and the first user layer are included; their
 //      owner cannot be read from the layers). Without one: the whole history.
 //   4. Anchors. The longest order-preserving matching between instructions
-//      and region entries on `normalized` equality (CONTRACTS §2.3: same
+//      and region entries on `normalized` equality (same
 //      keyword, same normalized text, `text` strategy). Ties prefer later
 //      entries because the Dockerfile's instructions are the history's tail.
 //      Only text-strategy instructions (RUN, BuildKit COPY/ADD) anchor.
@@ -29,18 +29,18 @@
 //      entries are `base` (below the boundary, or before the aligned region
 //      when the boundary is unknown). With a boundary, an unclaimed entry that
 //      is or follows a user layer is `none`, never base.
-//   6. Status (binding rules of §2.3). Unreconciled history (every
+//   6. Status. Unreconciled history (every
 //      LayerInfo.history null) forces `mismatch`.
 //
 // Confidence: `normalized` is a text match; `positional` is order only (a
 // position-only keyword, or a text-strategy instruction whose text differs);
 // `base` precedes the aligned region; `none` is unmatched.
 //
-// baseHistoryCount: the smallest i whose entry is a user layer (§2.3), moved
+// baseHistoryCount: the smallest i whose entry is a user layer, moved
 // down over the empty entries that the leading gap paired with the
 // Dockerfile's leading position-only instructions (ARG, ENV, …), so that the
 // pairs below it are exactly the `base` ones. It never moves a byte;
-// baseLayerCount alone drives size accounting (§3 rule 5).
+// baseLayerCount alone drives size accounting.
 //
 // Warning codes (module 'align'):
 //   BASE_BOUNDARY_UNKNOWN       info  no baseRef, or the image has no diff IDs
@@ -112,9 +112,12 @@ export function align(index, model, baseRef) {
     warnings.push(makeWarning(MODULE, 'NO_FINAL_STAGE', 'warn',
       'The Dockerfile has no FROM instruction, so there is no stage to align the image against.'));
   }
-  const instructions = finalStage === null ? [] : lineageInstructions(model, finalStage);
+  const lineage = finalStage === null ? [] : lineageInstructions(model, finalStage);
   const region = history.slice(regionStart);
-  const { baseShell, shellOf } = effectiveShells(index, instructions, baseRef);
+  const { baseShell, shellOf } = effectiveShells(index, lineage, baseRef);
+  // BuildKit keeps ONBUILD in the image config only; the legacy builder records it in the history.
+  const onbuildRecorded = region.some((h) => historyKeyword(h.createdBy, baseShell ?? undefined) === 'ONBUILD');
+  const instructions = onbuildRecorded ? lineage : lineage.filter((ins) => ins.keyword !== 'ONBUILD');
 
   const found = anchorMatches(instructions, region, shellOf);
   const anchors = found ?? [];
@@ -190,15 +193,22 @@ export function align(index, model, baseRef) {
   const textPositional = pairs.filter((p) => p.confidence === 'positional'
     && matchStrategy(model.instructions[p.instruction], history[p.history].createdBy) === 'text');
 
+  // A Dockerfile that matched nothing of an image with layers of its own says nothing about it.
+  const userLayers = index.layers.length > (boundary === null ? 0 : boundary.k);
+  const matchedNothing = userLayers && pairs.every((p) => p.instruction === null);
+  if (matchedNothing && reasons.length === 0 && !unreconciled) {
+    reasons.push('No Dockerfile instruction matches the image.');
+  }
+
   let status;
-  if (unreconciled || none.length > 0 || unmatched.length > 0 || finalStage === null || found === null) status = 'mismatch';
+  if (matchedNothing || unreconciled || none.length > 0 || unmatched.length > 0 || finalStage === null || found === null) status = 'mismatch';
   else if (textPositional.length > 0) status = 'partial';
   else status = 'aligned';
 
   if (status === 'mismatch') {
     if (unreconciled) reasons.unshift('The history does not reconcile with the layers.');
     warnings.push(makeWarning(MODULE, 'ALIGNMENT_MISMATCH', 'warn',
-      'The Dockerfile does not match the image history, so sizes are reported by layer only, not by line. '
+      `${found === null ? 'The Dockerfile could not be compared with the image history' : 'The Dockerfile does not match the image history'}, so sizes are reported by layer only, not by line. `
       + (reasons.length > 0 ? reasons.join(' ') : ''),
       {
         unmatchedInstructions: unmatched.map((i) => ({ instruction: i, line: model.instructions[i].lineStart })),
@@ -265,7 +275,7 @@ function markBase(p, method) {
 }
 
 /**
- * §2.3 base boundary. Returns null (and pushes the warning) when no exact
+ * The base boundary. Returns null (and pushes the warning) when no exact
  * boundary exists.
  * @returns {{ k: number, hardStart: number, layerRule: number }|null}
  *   k: base layer count; hardStart: index after the last base layer's entry;
@@ -313,7 +323,7 @@ function findBaseBoundary(index, baseRef, warnings) {
 
 /**
  * The final stage's instructions after those of the stages it derives from,
- * FROM excluded. Exported for attribute.js (ATTRIBUTION-SPEC §4.1 lineage).
+ * FROM excluded. Exported for attribute.js (lineage).
  */
 export function lineageInstructions(model, finalStage) {
   const chain = [];
@@ -341,10 +351,9 @@ export function lineageInstructions(model, finalStage) {
  * null when the two sides are too long to compare (ANCHOR_CELL_LIMIT).
  */
 function anchorMatches(instructions, entries, shellOf) {
-  const m = instructions.length;
-  const n = entries.length;
+  let m = instructions.length;
+  let n = entries.length;
   if (m === 0 || n === 0) return [];
-  if (m * n > ANCHOR_CELL_LIMIT) return null;
   // Every text is normalized once and compared as a number: the table below
   // is m × n cells, and neither side's length is ours to choose.
   const ids = new Map();
@@ -375,6 +384,11 @@ function anchorMatches(instructions, entries, shellOf) {
     return (j) => seen[j].id === want && seen[j].keyword === ins.keyword
       && (copy === null || (entries[j].createdBy.startsWith(copy) && sameOwnerFlags(ins, entries[j].createdBy)));
   });
+  // A common tail is matched as it stands, as the walk below would: the table is for what is before it.
+  const tail = [];
+  while (m > 0 && n > 0 && eq[m - 1](n - 1)) tail.push([--m, --n]);
+  tail.reverse();
+  if (m * n > ANCHOR_CELL_LIMIT) return null;
   // dp[i][j] = LCS of instructions[0, i) and entries[0, j)
   const dp = [];
   for (let i = 0; i <= m; i++) dp.push(new Uint16Array(n + 1));
@@ -400,7 +414,7 @@ function anchorMatches(instructions, entries, shellOf) {
       j--;
     }
   }
-  return out;
+  return [...out, ...tail];
 }
 
 /**

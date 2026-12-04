@@ -4,13 +4,12 @@
   "baseLayerCount": 4,
   "baseBoundaryMethod": "diff-id-prefix",
   "builder": "buildkit",
-  "mustRecommend": [
-    "base-swap-alpine"
-  ],
+  "mustRecommend": [],
   "mustNotRecommend": [
     "pip-no-cache-dir",
     "remove-pycache",
-    "reorder-instructions"
+    "reorder-instructions",
+    "base-swap-slim"
   ],
   "safeBytes": 0
 }

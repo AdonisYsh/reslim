@@ -1,0 +1,11 @@
+{
+  "summary": "build-essential and apt lists left, bundler gem cache kept next to installed gems",
+  "safe": [
+    "clean-apt-same-run"
+  ],
+  "any": [
+    "no-install-recommends",
+    "remove-compilers"
+  ],
+  "minSavingsBytes": 150000000
+}

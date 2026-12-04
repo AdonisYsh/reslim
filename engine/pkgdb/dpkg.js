@@ -1,4 +1,4 @@
-// pkgdb/dpkg.js — dpkg database readers (CONTRACTS §2.11): the `status` file and
+// pkgdb/dpkg.js — dpkg database readers: the `status` file and
 // `info/<package>.list` files.
 //
 // Rule for every reader in pkgdb/: input that breaks the format is
@@ -26,7 +26,7 @@
 //   Relations are `name[:arch] [(op version)]` alternatives joined by '|',
 //   in clauses joined by ','. dpkg refuses architecture restrictions and
 //   build profiles in binary packages, and so does this reader. Provides is
-//   read with the same grammar (ATTRIBUTION-SPEC §9: one clause per name).
+//   read with the same grammar (one clause per name).
 //   listName is the base name of the package's info files: dpkg arch-qualifies
 //   it (`name:arch`) exactly when the package is Multi-Arch: same.
 //
@@ -52,7 +52,7 @@ const MULTI_ARCH = new Set(['no', 'same', 'foreign', 'allowed']);
 const PACKAGE_NAME = /^[A-Za-z0-9][A-Za-z0-9+._-]*$/;
 const ARCH_NAME = /^[A-Za-z0-9][A-Za-z0-9-]*$/;
 const VERSION = /^[A-Za-z0-9.+~:-]+$/;
-const RELATION = /^\s*([A-Za-z0-9][A-Za-z0-9+._-]*)(?::([A-Za-z0-9][A-Za-z0-9-]*))?\s*(?:\(\s*(<<|<=|>=|>>|=|<|>)\s*([A-Za-z0-9.+~:-]+)\s*\))?\s*$/;
+const RELATION = /^([A-Za-z0-9][A-Za-z0-9+._-]*)(?::([A-Za-z0-9][A-Za-z0-9-]*))?\s*(?:\(\s*(<<|<=|>=|>>|=|<|>)\s*([A-Za-z0-9.+~:-]+)\s*\))?$/;
 const RELATION_FIELDS = { depends: 'depends', 'pre-depends': 'preDepends', recommends: 'recommends', provides: 'provides' };
 
 /**
@@ -198,7 +198,7 @@ function parseRelations(value) {
   for (const clause of value.split(',')) {
     const alternatives = [];
     for (const alt of clause.split('|')) {
-      const m = RELATION.exec(alt);
+      const m = RELATION.exec(alt.trim());
       if (!m) return null;
       alternatives.push({ name: m[1], arch: m[2] ?? null, op: m[3] ?? null, version: m[4] ?? null });
     }

@@ -1,0 +1,14 @@
+{
+  "summary": "mkdir, touch, WORKDIR, ENV and LABEL layers cost nothing; nothing to fix",
+  "absent": [
+    "merge-create-delete",
+    "copy-chown",
+    "chown-before-run",
+    "clean-apk-cache",
+    "reorder-instructions",
+    "base-swap-slim",
+    "base-swap-distroless",
+    "multi-stage-split"
+  ],
+  "maxSavingsBytes": 0
+}

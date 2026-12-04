@@ -1,0 +1,9 @@
+{
+  "summary": "Known limit (needs to know what the image is for): good multi-stage build, but the final image also receives the 45 kB testdata directory from the builder (no rule can know it is unneeded)",
+  "maxSavingsBytes": 1000000,
+  "absent": [
+    "multi-stage-split",
+    "strip-binaries",
+    "remove-compilers"
+  ]
+}

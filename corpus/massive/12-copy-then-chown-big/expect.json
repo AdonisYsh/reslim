@@ -1,0 +1,7 @@
+{
+  "summary": "chown -R /app after COPY duplicates the 40 MB dataset: use COPY --chown",
+  "safe": [
+    "copy-chown"
+  ],
+  "minSavingsBytes": 40000000
+}

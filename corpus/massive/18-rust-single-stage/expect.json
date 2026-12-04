@@ -1,0 +1,8 @@
+{
+  "summary": "Rust toolchain, sources and target dir shipped around a 400 kB binary",
+  "any": [
+    "multi-stage-split",
+    "remove-compilers"
+  ],
+  "minSavingsBytes": 150000000
+}

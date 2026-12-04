@@ -4,13 +4,18 @@
   "private": true,
   "description": "Measures a container image layer by layer and proposes verified Dockerfile fixes; built for CI",
   "license": "MIT",
+  "author": "AdonisYsh",
+  "repository": { "type": "git", "url": "git+https://github.com/AdonisYsh/reslim.git" },
+  "homepage": "https://github.com/AdonisYsh/reslim#readme",
+  "bugs": { "url": "https://github.com/AdonisYsh/reslim/issues" },
+  "keywords": ["docker", "container", "image", "dockerfile", "ci", "github-action", "image-size", "slim"],
   "type": "module",
-  "engines": { "node": ">=22" },
+  "engines": { "node": "^22.22 || ^24.13 || >=25.3" },
   "bin": { "reslim": "bin/reslim.mjs" },
   "files": ["bin/", "cli/", "engine/", "action/", "action.yml", "LICENSE"],
   "scripts": {
     "test": "node tests/node.js",
-    "serve": "node tools/serve.mjs",
-    "check:types": "node tools/check-types.mjs"
+    "check:types": "node tools/check-types.mjs",
+    "corpus": "node tools/corpus.mjs"
   }
 }

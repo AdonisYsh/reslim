@@ -1,0 +1,10 @@
+# gitleaks runs with its default rules. The fixtures are recorded metadata of
+# public images (`docker history`, `docker image inspect`, file listings):
+# the Python image's release-signing key id and package names such as
+# libkeyutils look like credentials to the generic rule and are not.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "recorded metadata of public images"
+paths = ['''(?:^|/)fixtures/(?:index|history|base-inspect|captured)/[^/]+\.json$''']

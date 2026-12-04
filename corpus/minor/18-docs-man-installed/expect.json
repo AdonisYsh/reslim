@@ -1,0 +1,11 @@
+{
+  "summary": "Below the review floor (876 kB): lists cleaned correctly; git ships its docs and man pages under /usr/share/doc and /usr/share/man (about 4 MB) that a runtime image does not need",
+  "absent": [
+    "base-swap-slim",
+    "base-swap-distroless",
+    "multi-stage-split",
+    "clean-apt-same-run",
+    "no-install-recommends"
+  ],
+  "maxSavingsBytes": 10000000
+}

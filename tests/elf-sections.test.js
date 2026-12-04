@@ -1,4 +1,4 @@
-// elf-sections: section names, sizes, debug and symbol-table flags (CONTRACTS §2.11).
+// elf-sections: section names, sizes, debug and symbol-table flags.
 //
 // Real data: fixtures/readelf/<name>.tsv is GNU binutils' view of ELF files
 // of fixtures a, c, d and e (tools/readelf-reference.mjs): readelf for the
@@ -260,7 +260,7 @@ test('elf-sections fixture c: hello-api, the unstripped Go binary', async () => 
   ]);
   assert.deepEqual(r.sections.filter((s) => s.symbols).map((s) => [s.name, s.fileBytes]), [['.symtab', 216864], ['.strtab', 322402]]);
   assert.deepEqual([r.debugBytes, r.symbolBytes], [2579881, 539266]);
-  // GNU strip measured on this file (fixtures.sh's c/strip.json): --strip-debug saved 2,582,380 bytes and
+  // GNU strip measured on this file (fixtures/build-fixtures.sh's c/strip.json): --strip-debug saved 2,582,380 bytes and
   // --strip-all 3,121,212. The flagged sections account for all but the rewritten tables and padding.
   assert.ok(2582380 - r.debugBytes < 0.001 * 2582380);
   assert.ok(3121212 - (r.debugBytes + r.symbolBytes) < 0.001 * 3121212);

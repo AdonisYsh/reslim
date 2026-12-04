@@ -1,0 +1,6 @@
+{
+  "summary": "a later step searches the working directory /var/lib, which holds the apt lists: they may go only after it",
+  "any": [
+    "clean-apt-same-run"
+  ]
+}

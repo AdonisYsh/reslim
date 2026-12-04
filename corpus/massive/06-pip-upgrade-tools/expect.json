@@ -1,0 +1,7 @@
+{
+  "summary": "two pip layers without --no-cache-dir, cache of scipy and numpy wheels kept",
+  "safe": [
+    "pip-no-cache-dir"
+  ],
+  "minSavingsBytes": 60000000
+}

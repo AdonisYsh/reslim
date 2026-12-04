@@ -1,0 +1,13 @@
+{
+  "summary": "one apk add without --no-cache leaves the APKINDEX in /var/cache/apk",
+  "safe": [
+    "clean-apk-cache"
+  ],
+  "absent": [
+    "base-swap-slim",
+    "base-swap-distroless",
+    "multi-stage-split"
+  ],
+  "minSavingsBytes": 500000,
+  "maxSavingsBytes": 10000000
+}

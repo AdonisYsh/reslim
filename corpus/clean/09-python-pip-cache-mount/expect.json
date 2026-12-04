@@ -1,0 +1,21 @@
+{
+  "summary": "python slim, pip with a BuildKit cache mount so nothing lands in the layer",
+  "absent": [
+    "merge-create-delete",
+    "clean-apt-same-run",
+    "clean-apk-cache",
+    "pip-no-cache-dir",
+    "cache-mount",
+    "copy-chown",
+    "chown-before-run",
+    "no-install-recommends",
+    "remove-docs",
+    "strip-binaries",
+    "remove-dev-deps",
+    "remove-compilers",
+    "reorder-instructions",
+    "dockerignore-git",
+    "base-swap-distroless"
+  ],
+  "maxSavingsBytes": 0
+}

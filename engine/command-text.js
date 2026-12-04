@@ -1,5 +1,5 @@
 // command-text.js — what a history entry and a Dockerfile instruction say the
-// command was, in the one normalized form align compares (CONTRACTS §2.3).
+// command was, in the one normalized form align compares.
 //
 // History side, normalizeHistoryCommand(createdBy, shell), in this order:
 //   1. BuildKit envelope: strip a leading `RUN `/`COPY `/`ADD ` together with
@@ -100,7 +100,8 @@ export function historyCopyFlags(createdBy) {
   for (; at < words.length - 1; at++) {
     const m = COPY_FLAG.exec(words[at]);
     if (!m) break;
-    Object.defineProperty(flags, m[1], { value: m[2] ?? true, enumerable: true });
+    // The last one of a repeated flag holds, as in BuildKit. Not an assignment: a flag may be named __proto__.
+    Object.defineProperty(flags, m[1], { value: m[2] ?? true, enumerable: true, configurable: true });
   }
   return { flags, rest: words.slice(at).join(' ') };
 }
@@ -134,7 +135,7 @@ export function dockerfileCommandText(ins) {
 }
 
 /**
- * CONTRACTS §2.3 matching strategy for one candidate pair: 'text' when the
+ * Matching strategy for one candidate pair: 'text' when the
  * instruction has a recorded text and, for COPY/ADD, the entry is in BuildKit
  * form (the legacy builder records a content hash instead of the sources).
  * @param {import('./types.js').Instruction} ins

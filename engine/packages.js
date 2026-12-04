@@ -1,6 +1,4 @@
-// packages.js — ImageIndex + ResolvedFs → PackageInventory (CONTRACTS §2.6 with
-// the deltas of ATTRIBUTION-SPEC §9; the inventory rules are ATTRIBUTION-SPEC §2
-// and the owner rule §3.1).
+// packages.js — ImageIndex + ResolvedFs → PackageInventory.
 //
 //   dpkg  one package per (name, arch) any per-layer DpkgStatusSummary lists
 //         (not-installed excluded). changedLayers, versions and removedLayer
@@ -14,7 +12,7 @@
 //         the project's package.json.
 //   events  one InstallEvent per apt history event, with changeLayer.
 //
-// Owner rule (§3.1): a file entry whose path several packages claim belongs to
+// Owner rule: a file entry whose path several packages claim belongs to
 // the claimant whose latest changed layer at or below the entry's layer is
 // greatest; none → the lowest firstLayer; ties → the smaller id.
 // `Package.allFiles` publishes the result; attribute.js reads only that.
@@ -44,7 +42,7 @@ export function parsePackages(index, fs) {
   const drafts = [
     ...dpkgDrafts(index, fs, reads, warnings),
     ...apkDrafts(reads),
-    ...pipDrafts(reads),
+    ...pipDrafts(index, reads),
     ...npmDrafts(index, reads),
   ];
   const owned = assignOwnership(index, fs, drafts);
@@ -72,7 +70,11 @@ function readAll(index, warnings) {
     const result = readCaptured(c);
     reads.set(c.path, { captured: c, result });
     if (result.status === 'ok') continue;
-    if (result.reason === 'GZIP' && result.format === 'apt-history') {
+    if (result.format === 'pyproject' || result.format === 'pip-metadata') {
+      // Read only to tell development packages apart; without it they stay undecided.
+      warnings.push(makeWarning(MODULE, 'PACKAGE_DB_UNPARSEABLE', 'info',
+        `${c.path} could not be read (${result.reason}): ${result.message}`, { path: c.path, reason: result.reason }));
+    } else if (result.reason === 'GZIP' && result.format === 'apt-history') {
       warnings.push(makeWarning(MODULE, 'APT_LOG_GZIP', 'info',
         `${c.path} is still gzip-compressed, so its apt history events were not read.`, { path: c.path }));
     } else {
@@ -110,6 +112,7 @@ function basePackage(fields) {
     provides: fields.provides ?? [],
     autoInstalled: fields.autoInstalled ?? null,
     dev: fields.dev ?? null,
+    requires: fields.requires ?? [],
   };
 }
 
@@ -190,7 +193,7 @@ function dpkgDrafts(index, fs, reads, warnings) {
   return drafts;
 }
 
-/** §3.1: .list lines naming a directory own nothing. */
+/** .list lines naming a directory own nothing. */
 function withoutDirectories(paths, index, fs) {
   const parents = new Set();
   for (const p of paths) {
@@ -237,11 +240,34 @@ function apkDrafts(reads) {
 
 // ---------------------------------------------------------------- pip
 
-function pipDrafts(reads) {
+const PYC = /^(.*)\/__pycache__\/([^/.]+)\.[^/]*pyc$/;
+
+function pipDrafts(index, reads) {
   const out = [];
+  // Bytecode an installer compiled after writing RECORD (uv's --compile-bytecode, pip's
+  // own compile step on older versions) is the package's too: <dir>/<module>.py owns
+  // <dir>/__pycache__/<module>.*.pyc.
+  let pycOf = null;
+  const compiled = (py) => {
+    if (pycOf === null) {
+      pycOf = new Map();
+      for (const e of index.files) {
+        if (e.type !== 'file' || !e.path.endsWith('.pyc')) continue;
+        const m = PYC.exec(e.path);
+        if (!m) continue;
+        const key = `${m[1]}/${m[2]}`;
+        if (!pycOf.has(key)) pycOf.set(key, new Set());
+        pycOf.get(key).add(e.path);
+      }
+    }
+    return pycOf.get(py.slice(0, -3)) ?? [];
+  };
   for (const [path, r] of reads) {
     if (r.result.status !== 'ok' || r.result.format !== 'pip-record') continue;
     const rec = r.result;
+    const meta = okRead(reads, `${path.slice(0, -'RECORD'.length)}METADATA`)?.result ?? null;
+    const paths = new Set(rec.files.map((f) => f.resolved));
+    for (const f of rec.files) if (f.resolved.endsWith('.py')) for (const p of compiled(f.resolved)) paths.add(p);
     out.push({
       pkg: basePackage({
         id: `pip:${rec.normalizedName}@${rec.location}`,
@@ -249,20 +275,102 @@ function pipDrafts(reads) {
         name: rec.name,
         version: rec.version,
         location: rec.location,
+        requires: meta?.requires ?? [],
       }),
-      paths: rec.files.map((f) => f.resolved),
+      paths: [...paths],
       dbLayer: r.captured.layer,
       recordPath: path,
+      normalizedName: rec.normalizedName,
+      requiresKnown: meta !== null,
     });
   }
+  markPipDev(out, reads);
   return out;
+}
+
+/**
+ * Sets `dev` on the pip drafts of every environment where a dependency group named `dev`
+ * (in any pyproject.toml of the image) reaches an installed distribution:
+ *   false  reached from a project's own requirements (or the project itself)
+ *   true   reached from the `dev` group only, and needed by nothing else installed there
+ *   null   anything else: another group, or no pyproject.toml lists what installed it
+ * Requirements are followed with their extras: a `Requires-Dist` tied to an extra
+ * (`extra == "dev"`, as psycopg lists mypy) counts only where that extra was asked for.
+ * "Needed by nothing else" counts every distribution not reached from `dev` as needed,
+ * and one no pyproject.toml accounts for as needed with all its extras. An environment
+ * where one distribution's METADATA could not be read is left undecided: what it
+ * requires is unknown.
+ */
+function markPipDev(drafts, reads) {
+  const projects = [...reads.values()].filter((r) => r.result.status === 'ok' && r.result.format === 'pyproject').map((r) => r.result);
+  if (projects.length === 0) return;
+  const keepRoots = [];
+  const devRoots = [];
+  const otherRoots = [];
+  for (const p of projects) {
+    if (p.name !== null) keepRoots.push({ name: p.name, extras: [] });
+    keepRoots.push(...p.prod);
+    const dev = new Set(p.groups.filter((g) => g.name === 'dev').flatMap((g) => g.requires.map((r) => r.name)));
+    for (const g of p.groups) {
+      if (g.name === 'dev') devRoots.push(...g.requires);
+      // A group `dev` includes whole (include-group) brings nothing of its own.
+      else if (!g.requires.every((r) => dev.has(r.name))) otherRoots.push(...g.requires);
+    }
+  }
+  if (devRoots.length === 0) return;
+  const byLocation = new Map();
+  for (const d of drafts) {
+    if (!byLocation.has(d.pkg.location)) byLocation.set(d.pkg.location, new Map());
+    byLocation.get(d.pkg.location).set(d.normalizedName, d);
+  }
+  const ALL = '*';
+  for (const inst of byLocation.values()) {
+    if ([...inst.values()].some((d) => !d.requiresKnown)) continue;
+    // name → the extras it was reached with (ALL: every one).
+    const closure = (seeds) => {
+      const on = new Map();
+      const queue = [];
+      const reach = (name, extras) => {
+        if (!inst.has(name)) return;
+        const first = !on.has(name);
+        if (first) on.set(name, new Set());
+        const have = on.get(name);
+        const fresh = extras.filter((e) => !have.has(e));
+        if (!first && fresh.length === 0) return;
+        for (const e of fresh) have.add(e);
+        queue.push(name);
+      };
+      for (const s of seeds) reach(s.name, s.extras);
+      while (queue.length > 0) {
+        const name = queue.shift();
+        const have = on.get(name);
+        for (const r of inst.get(name).pkg.requires) {
+          if (r.onExtras !== null && !have.has(ALL) && !r.onExtras.some((e) => have.has(e))) continue;
+          reach(r.name, r.extras);
+        }
+      }
+      return on;
+    };
+    const D = closure(devRoots);
+    if (D.size === 0) continue;
+    const K = closure(keepRoots);
+    const O = closure(otherRoots);
+    const seeds = [];
+    for (const n of inst.keys()) {
+      if (K.has(n)) seeds.push({ name: n, extras: [...K.get(n)] });
+      if (O.has(n)) seeds.push({ name: n, extras: [...O.get(n)] });
+      if (!K.has(n) && !O.has(n) && !D.has(n)) seeds.push({ name: n, extras: [ALL] });
+    }
+    const keepAll = closure(seeds);
+    for (const [n, d] of inst) d.pkg.dev = K.has(n) ? false : keepAll.has(n) ? null : true;
+  }
 }
 
 // ---------------------------------------------------------------- npm
 
 const NM = 'node_modules/';
 
-/** The package directory an npm path belongs to (§2.4), or null. `selfOk`: the directory itself counts. */
+/** The package directory an npm path belongs to, or null. `selfOk`: the directory itself counts. */
 function npmOwnerDir(path, selfOk = false) {
   let idx = path.lastIndexOf(NM);
   while (idx > 0 && path[idx - 1] !== '/') idx = path.lastIndexOf(NM, idx - 1);
@@ -361,7 +469,7 @@ function npmDrafts(index, reads) {
 // ---------------------------------------------------------------- ownership
 
 /**
- * §3.1 owner rule. `drafts`: [{ pkg, paths, dbLayer }]; a pkg whose
+ * Owner rule. `drafts`: [{ pkg, paths, dbLayer }]; a pkg whose
  * firstLayer is null gets the lowest layer holding one of its paths (else
  * dbLayer) and changedLayers [firstLayer]. Returns the packages sorted by id
  * with allFiles, files and measuredBytes filled in.
@@ -440,7 +548,7 @@ export function assignOwnership(index, fs, drafts) {
 
 // ---------------------------------------------------------------- apt history
 
-/** §2.5: a change matches a dpkg package by name and compatible architecture. */
+/** A change matches a dpkg package by name and compatible architecture. */
 export function changeMatches(change, pkg) {
   return change.name === pkg.name
     && (change.arch === pkg.arch || change.arch === null || pkg.arch === null || pkg.arch === 'all');
@@ -487,7 +595,7 @@ function aptEvents(reads, packages, warnings) {
   return events;
 }
 
-/** §2.5 changeLayer. */
+/** The layer a change lands in. */
 export function changeLayerOf(changes, byName) {
   for (const c of changes) {
     if (c.kind === 'remove' || c.kind === 'purge') continue;

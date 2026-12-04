@@ -1,0 +1,7 @@
+{
+  "summary": "the 70 MB tarball is downloaded in one layer and deleted in a later one; download, extract and delete in one RUN",
+  "safe": [
+    "merge-create-delete"
+  ],
+  "minSavingsBytes": 60000000
+}

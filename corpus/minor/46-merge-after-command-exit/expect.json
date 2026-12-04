@@ -1,0 +1,7 @@
+{
+  "summary": "the RUN ends with `command exit 0`: nothing may be merged after it, or the delete never runs",
+  "any": [
+    "merge-create-delete"
+  ],
+  "maxSavingsBytes": 0
+}

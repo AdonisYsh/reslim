@@ -1,4 +1,4 @@
-// pkgdb readers (CONTRACTS §2.11): dpkg status and lists, apk installed and
+// pkgdb readers: dpkg status and lists, apk installed and
 // world, pip RECORD, package.json, apt history.
 //
 // Real data: fixtures/captured/<name>.json holds the retained captured copies
@@ -12,7 +12,8 @@ import { base64ToBytes, loadIndexDump, readRepoFile, readText } from './env.js';
 import { pkgdbFormat, readCaptured } from '../engine/pkgdb/index.js';
 import { dpkgListOwner, readDpkgList, readDpkgStatus } from '../engine/pkgdb/dpkg.js';
 import { readApkInstalled, readApkWorld } from '../engine/pkgdb/apk.js';
-import { readPipRecord } from '../engine/pkgdb/pip.js';
+import { metadataEssentials, readPipMetadata, readPipRecord } from '../engine/pkgdb/pip.js';
+import { parseToml, readPyproject } from '../engine/pkgdb/pyproject.js';
 import { readPackageJson, readPackageLock } from '../engine/pkgdb/npm.js';
 import { readAptHistory } from '../engine/pkgdb/apt-history.js';
 import { summarizeDpkgStatus } from '../engine/dpkg-status.js';
@@ -996,4 +997,106 @@ test('apt history: what apt does not write is unparseable', () => {
     [`${S}Purge: a:b:c (1)\n`, 'SYNTAX', 2],
   ];
   for (const [text, reason, line] of cases) bad(readAptHistory(enc(text)), reason, line);
+});
+
+test('pkgdb: pyproject.toml gives the project requirements and each dependency group, extras kept', () => {
+  const text = `# a uv workspace member
+[project]
+name = "My_App"
+dependencies = [
+  "fastapi[standard] >=0.110",  # with extras
+  'psycopg[Binary,pool]',
+  "pydantic>=2; python_version >= '3.9'",
+]
+[project.optional-dependencies]
+s3 = ["boto3"]
+
+[dependency-groups]
+lint = ["ruff"]
+dev = [
+  "pytest>=8",
+  { include-group = "lint" },
+  { include-group = "Typing" },
+]
+typing = ["mypy"]
+
+[tool.uv]
+dev-dependencies = ["coverage"]
+"default-groups" = ["dev"]
+
+[tool.poetry.dependencies]
+python = "^3.12"
+Django = { version = "^5", extras = ["argon2"] }
+[tool.poetry.group.dev.dependencies]
+black = "*"
+[tool.pdm.dev-dependencies]
+docs = ["sphinx"]
+[[tool.something.list]]
+a = 1979-05-27 07:32:00Z
+b = """multi
+line"""
+c = '''lit\\eral'''
+`;
+  const r = readPyproject(enc(text));
+  assert.equal(r.status, 'ok', r.message);
+  assert.equal(r.name, 'my-app');
+  assert.deepEqual(r.prod, [
+    { name: 'boto3', extras: [] }, { name: 'django', extras: ['argon2'] }, { name: 'fastapi', extras: ['standard'] },
+    { name: 'psycopg', extras: ['binary', 'pool'] }, { name: 'pydantic', extras: [] },
+  ]);
+  assert.deepEqual(r.groups.map((g) => [g.name, g.requires.map((x) => x.name)]), [
+    ['dev', ['black', 'coverage', 'mypy', 'pytest', 'ruff']], ['docs', ['sphinx']], ['lint', ['ruff']], ['typing', ['mypy']],
+  ]);
+  const doc = parseToml(text);
+  assert.equal(doc.tool.something.list[0].b, 'multi\nline');
+  assert.equal(doc.tool.something.list[0].c, 'lit\\eral');
+  assert.equal(Object.getPrototypeOf(doc), null);
+  // A group that includes itself ends; an unknown include is skipped.
+  const loop = readPyproject(enc('[dependency-groups]\ndev = [{include-group = "dev"}, {include-group = "nope"}, "x"]\n'));
+  assert.deepEqual(loop.groups, [{ name: 'dev', requires: [{ name: 'x', extras: [] }] }]);
+  const cases = [
+    ['a = 1\na = 2\n', 'DUPLICATE', 2],
+    ['[t]\n[t]\n', 'DUPLICATE', 2],
+    ['a = "x\n', 'SYNTAX', 1],
+    ['a = [1, 2\nb = 3\n', 'SYNTAX', 2],
+    ['a = 1 b\n', 'SYNTAX', 1],
+    ['[a\n', 'SYNTAX', 1],
+    ['a = "\\q"\n', 'SYNTAX', 1],
+    ['__proto__ = 1\n[__proto__]\n', 'DUPLICATE', 2],
+  ];
+  for (const [t, reason, line] of cases) bad(readPyproject(enc(t)), reason, line);
+});
+
+test('pkgdb: METADATA gives the requirements with their extras and the extras their markers tie them to', () => {
+  const path = 'app/.venv/lib/python3.12/site-packages/psycopg-3.2.dist-info/METADATA';
+  const text = 'Metadata-Version: 2.4\nName: psycopg\nVersion: 3.2\nSummary: a\n  long summary\n'
+    + 'Requires-Dist: typing-extensions>=4.6\nRequires-Dist: psycopg-binary==3.2; implementation_name != "pypy" and extra == "binary"\n'
+    + 'Requires-Dist: mypy>=1.14; extra == \'dev\' or extra == "test"\nRequires-Dist: Psycopg_Pool[X]; extra == "pool"\n\n'
+    + 'Requires-Dist: not-a-header\n';
+  const r = readPipMetadata(enc(text), { path });
+  assert.equal(r.status, 'ok', r.message);
+  assert.equal(r.normalizedName, 'psycopg');
+  assert.equal(r.location, 'app/.venv/lib/python3.12/site-packages');
+  assert.deepEqual(r.requires, [
+    { name: 'typing-extensions', extras: [], onExtras: null },
+    { name: 'psycopg-binary', extras: [], onExtras: ['binary'] },
+    { name: 'mypy', extras: [], onExtras: ['dev', 'test'] },
+    { name: 'psycopg-pool', extras: ['x'], onExtras: ['pool'] },
+  ]);
+  // The image reader keeps only what is read here; parsing that gives the same answer.
+  const kept = metadataEssentials(enc(text));
+  assert.equal(kept.ended, true);
+  assert.equal(new TextDecoder().decode(kept.bytes), 'Name: psycopg\nRequires-Dist: typing-extensions>=4.6\n'
+    + 'Requires-Dist: psycopg-binary==3.2; implementation_name != "pypy" and extra == "binary"\n'
+    + 'Requires-Dist: mypy>=1.14; extra == \'dev\' or extra == "test"\nRequires-Dist: Psycopg_Pool[X]; extra == "pool"\n');
+  assert.deepEqual(readPipMetadata(kept.bytes, { path }).requires, r.requires);
+  const crlf = metadataEssentials(enc('NAME: a\r\nRequires-Dist: b;\r\n  extra == "x"\r\nSummary: s\r\n'));
+  assert.deepEqual([new TextDecoder().decode(crlf.bytes), crlf.ended], ['NAME: a\nRequires-Dist: b;\n  extra == "x"\n', false]);
+  assert.deepEqual(readPipMetadata(crlf.bytes, { path }).requires, [{ name: 'b', extras: [], onExtras: ['x'] }]);
+  bad(readPipMetadata(enc('Name: a\nno colon here\n'), { path }), 'SYNTAX', null);
+  bad(readPipMetadata(enc('Name: -a\n'), { path }), 'BAD_VALUE', null);
+  bad(readPipMetadata(enc('Name: a\n'), { path: 'usr/lib/a.dist-info/METADATA' }), 'BAD_PATH', null);
+  assert.equal(pkgdbFormat(path), 'pip-metadata');
+  assert.equal(pkgdbFormat('app/pyproject.toml'), 'pyproject');
+  assert.equal(pkgdbFormat('app/.venv/lib/python3.12/site-packages/x/pyproject.toml'), null);
 });

@@ -35,10 +35,10 @@
     "base-swap-distroless"
   ],
   "mustNotRecommend": [
-    "base-swap-alpine",
     "clean-apt-same-run",
     "remove-compilers",
-    "merge-create-delete"
+    "merge-create-delete",
+    "base-swap-slim"
   ],
   "safeBytes": 92296671
 }

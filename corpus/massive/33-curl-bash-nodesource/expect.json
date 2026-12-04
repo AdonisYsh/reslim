@@ -1,0 +1,7 @@
+{
+  "summary": "setup script re-runs apt-get update, three RUNs with no cleanup, recommends installed",
+  "safe": [
+    "clean-apt-same-run"
+  ],
+  "minSavingsBytes": 20000000
+}

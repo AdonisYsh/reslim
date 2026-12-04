@@ -1,0 +1,130 @@
+name: pr-report
+
+# Posts the report that the `action` job of ci.yml renders for a pull request, as
+# a comment, replacing the one an earlier run left.
+#
+# The two are apart on purpose. ci.yml runs the pull request's own code (the
+# action under test) and so gets a token that only reads. This workflow has the
+# write token and runs no pull request code at all: it does not check anything
+# out and does not run anything it downloads. What the ci run uploaded is
+# data from an unknown author, so it is checked before it is used: which files
+# it holds, their size, the pull request number against what GitHub itself says
+# the run belongs to, the marker the comment starts with. The text goes to the
+# API as a file, never through a shell or an expression.
+on:
+  # zizmor: ignore[dangerous-triggers] no pull request code runs here: nothing is checked out, the artifact is only read as data and posted, and the job holds the only write token
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  comment:
+    # A tag or a push to main has no pull request to comment on.
+    if: github.event.workflow_run.event == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read # list and download the artifact of the ci run
+      pull-requests: write # the comment
+    # One run at a time per branch of a pull request, the newest report last. A pending run is replaced by a
+    # newer one, and no run is cancelled half way through writing.
+    concurrency:
+      group: pr-report-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
+      cancel-in-progress: false
+    steps:
+      - name: Comment the report on the pull request
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          # The pull requests GitHub says the run belongs to, as JSON. Empty for a pull request from a fork.
+          LISTED_PULL_REQUESTS: ${{ toJSON(github.event.workflow_run.pull_requests.*.number) }}
+        run: |
+          set -euo pipefail
+          marker='<!-- reslim-report -->'
+          name=reslim-report
+          max_artifact=10485760 # bytes, compressed
+          max_comment=65000     # a comment holds 65,536 characters; bytes are never fewer
+          dir="$RUNNER_TEMP/artifact"
+          zip="$RUNNER_TEMP/artifact.zip"
+          body="$RUNNER_TEMP/comment.md"
+          fail() { echo "::error::$1"; exit 1; }
+
+          # A run that was cancelled, or failed before it wrote a report, has no artifact: nothing to post.
+          found="$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/artifacts" \
+            --jq "[.artifacts[] | select(.name == \"$name\" and .expired == false)] | first // empty | \"\(.id) \(.size_in_bytes)\"")"
+          if [ -z "$found" ]; then
+            echo "::notice::the ci run left no report"
+            exit 0
+          fi
+          read -r artifact_id size <<< "$found"
+          [[ "$artifact_id" =~ ^[0-9]+$ && "$size" =~ ^[0-9]+$ ]] || fail "unexpected artifact listing"
+          [ "$size" -le "$max_artifact" ] || fail "the report artifact is larger than $max_artifact bytes"
+
+          # A pull request from a fork gets no comment: its report was rendered by the fork's own copy of
+          # the action, so its text is whatever the fork wants the bot to say. Its job summary still shows it.
+          if [ "$HEAD_REPO" != "$GH_REPO" ]; then
+            echo "::notice::pull request from a fork: the report is in the ci run's job summary"
+            exit 0
+          fi
+
+          # Which pull request the run is for: what GitHub says, never what the artifact says.
+          pull_requests="$LISTED_PULL_REQUESTS"
+          if [ "$(jq length <<< "$pull_requests")" -eq 0 ]; then
+            echo "::notice::GitHub lists no pull request for this run"
+            exit 0
+          fi
+
+          # The artifact is data: two files, no more, and no link or directory. It is fetched as the zip it is
+          # and its entry names are read before anything is extracted, so an entry such as ../x or an absolute
+          # path never gets the chance to land outside $dir: the listing has to be exactly the two names.
+          rm -rf "$dir" "$zip"
+          mkdir "$dir"
+          gh api "repos/$GH_REPO/actions/artifacts/$artifact_id/zip" > "$zip"
+          [ "$(wc -c < "$zip")" -le "$max_artifact" ] || fail "the report artifact is larger than $max_artifact bytes"
+          [ "$(unzip -Z1 "$zip" | LC_ALL=C sort)" = "$(printf 'pr.json\nreport.md')" ] \
+            || fail "the artifact holds more than report.md and pr.json, or under other names"
+          # Each file is written through a byte cap, whatever sizes the zip declares: a zip bomb stops at the cap.
+          for name in pr.json report.md; do
+            # 141: unzip stopped by the cap (SIGPIPE), which the size check below reports; any other failure is the zip's.
+            { unzip -p "$zip" "$name" || [ $? -eq 141 ] || fail "$name cannot be unpacked"; } | head -c "$((max_artifact + 1))" > "$dir/$name"
+            [ "$(wc -c < "$dir/$name")" -le "$max_artifact" ] || fail "$name unpacks to more than $max_artifact bytes"
+          done
+          # Neither file is a link or anything but a plain file (find does not follow links).
+          [ -f "$dir/report.md" ] && [ -f "$dir/pr.json" ] || fail "the artifact lacks report.md or pr.json"
+          [ -z "$(find "$dir" -mindepth 1 ! \( -type f \( -name report.md -o -name pr.json \) \) -print -quit)" ] \
+            || fail "the artifact holds more than report.md and pr.json"
+
+          # Its pull request number is a positive integer, and one that GitHub listed.
+          [ "$(wc -c < "$dir/pr.json")" -le 1024 ] || fail "pr.json is too large"
+          number="$(jq -er '.number | select(type == "number" and . == floor and . > 0 and . < 1e9) | tostring' "$dir/pr.json")" \
+            || fail "pr.json does not hold a pull request number"
+          [[ "$number" =~ ^[1-9][0-9]*$ ]] || fail "pr.json does not hold a pull request number"
+          jq -e --argjson number "$number" 'any(.[]; . == $number)' <<< "$pull_requests" > /dev/null \
+            || fail "pr.json names a pull request this run does not belong to"
+
+          # The comment is the report, which starts with the marker the next run finds it by. One too long
+          # for a comment is replaced by a note, as the renderer does, and not cut in the middle of a fence.
+          if [ "$(wc -c < "$dir/report.md")" -gt "$max_comment" ]; then
+            printf '%s\nThe reslim report is too long to show here; see the job summary.\n' "$marker" > "$body"
+          else
+            [ "$(head -n 1 "$dir/report.md")" = "$marker" ] || fail "report.md does not start with the report marker"
+            cp "$dir/report.md" "$body"
+          fi
+
+          # The comment this workflow left on an earlier run, if any: written by the Actions bot, with the marker.
+          id="$(gh api --paginate "repos/$GH_REPO/issues/$number/comments" \
+            | jq -r --arg marker "$marker" '.[] | select(.user.login == "github-actions[bot]" and ((.body // "") | startswith($marker))) | .id' \
+            | sed -n 1p)"
+          if [ -n "$id" ]; then
+            [[ "$id" =~ ^[0-9]+$ ]] || fail "unexpected comment id"
+            gh api --method PATCH "repos/$GH_REPO/issues/comments/$id" --field "body=@$body" --silent
+            echo "updated the report comment on #$number"
+          else
+            gh api --method POST "repos/$GH_REPO/issues/$number/comments" --field "body=@$body" --silent
+            echo "posted the report comment on #$number"
+          fi

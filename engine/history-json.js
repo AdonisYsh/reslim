@@ -26,7 +26,7 @@
 //     usage in 4 KiB blocks, not the tar length (0.08 % to 540 % above it on the
 //     fixtures), whether printed as an integer (--human=false) or rounded
 //     (`532MB`, `16.4kB`, `0B`; decimal units, binary `KiB`… also accepted).
-//     contentBytes is 0: it is Σ FileEntry.size and `files` is empty (§3).
+//     contentBytes is 0: it is Σ FileEntry.size and `files` is empty.
 //   - The CLI prints CreatedBy with tabs replaced by spaces, so createdBy can
 //     differ from the config's created_by in whitespace. Without --no-trunc it
 //     also cuts CreatedBy to 45 characters ending in '…' (HISTORY_TRUNCATED).
@@ -39,7 +39,7 @@
 //                               details.humanReadable counts rounded Sizes
 //   HISTORY_TRUNCATED           at least one CreatedBy was cut short (warn); those
 //                               entries cannot be matched by command text
-// Throws HISTORY_JSON_INVALID (§7) when the text is not one of the accepted
+// Throws HISTORY_JSON_INVALID when the text is not one of the accepted
 // forms, holds no entries, or an entry lacks a usable CreatedBy or Size.
 
 import { EngineError, ErrorCode, makeWarning } from './errors.js';

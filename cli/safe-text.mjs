@@ -15,9 +15,13 @@
 const STRING_CAP = 2000;
 
 // C0 and C1 controls, DEL, line/paragraph separators, bidirectional controls,
-// zero-width characters, BOM, and the interlinear annotation and tag blocks.
-const UNSAFE = /[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb]|\udb40[\udc00-\udc7f]/g;
-const UNSAFE_KEEP_NL = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb]|\udb40[\udc00-\udc7f]/g;
+// zero-width characters, BOM, the interlinear annotation and tag blocks, and
+// every space that is not the ASCII one: a log reader that trims "white space"
+// before looking for a command trims those too.
+const UNSAFE = /[\u0000-\u001f\u007f-\u00a0\u061c\u1680\u2000-\u200f\u2028-\u202f\u205f-\u206f\u3000\ufeff\ufff9-\ufffb]|\udb40[\udc00-\udc7f]/g;
+const UNSAFE_KEEP_NL = /[\u0000-\u0009\u000b-\u001f\u007f-\u00a0\u061c\u1680\u2000-\u200f\u2028-\u202f\u205f-\u206f\u3000\ufeff\ufff9-\ufffb]|\udb40[\udc00-\udc7f]/g;
+// The same set without what JSON.stringify already writes as an escape.
+const UNSAFE_IN_JSON = /[\u007f-\u00a0\u061c\u1680\u2000-\u200f\u2028-\u202f\u205f-\u206f\u3000\ufeff\ufff9-\ufffb]|\udb40[\udc00-\udc7f]/g;
 
 // A lone surrogate: U+DC80–U+DCFF stands for one byte of a file name that was not UTF-8
 // (engine/name-decode.js); any other one is shown as its code.
@@ -72,7 +76,7 @@ export function cleanDeep(value, key = '') {
  * Neither may be formed by text of ours that carries data.
  */
 export function guardLines(text) {
-  return String(text).replace(/^([ \t]*):(?=:)/gm, '$1: ').replaceAll('##[', '## [');
+  return String(text).replace(/^([^\S\n\r\u2028\u2029]*):(?=:)/gm, '$1: ').replaceAll('##[', '## [');
 }
 
 /** One safe log line (or several, when `text` has line breaks of our own making). */
@@ -80,9 +84,14 @@ export function safeLog(text) {
   return guardLines(visible(text, { newlines: true }));
 }
 
-/** Pretty JSON in which `##[` cannot occur (it is written with an escape; the value is unchanged). */
+/**
+ * Pretty JSON that is safe to print: `##[` cannot occur, and every character a
+ * terminal or a log viewer would act on is written as a `\uXXXX` escape. The
+ * values are unchanged: a JSON parser gives back the original strings.
+ */
 export function safeJson(value) {
-  return `${JSON.stringify(value, null, 2).replaceAll('##[', '#\\u0023[')}\n`;
+  const escape = (ch) => ch.split('').map((c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`).join('');
+  return `${JSON.stringify(value, null, 2).replace(UNSAFE_IN_JSON, escape).replace(LONE_SURROGATE, escape).replaceAll('##[', '#\\u0023[')}\n`;
 }
 
 const MD_SPECIAL = /[\\`*_{}[\]()#+!|~-]/g;

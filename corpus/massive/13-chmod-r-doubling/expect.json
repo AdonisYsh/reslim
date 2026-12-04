@@ -1,0 +1,7 @@
+{
+  "summary": "chmod -R in its own layer rewrites the 40 MB pack file whose mode is already fine; set modes where the files are created",
+  "any": [
+    "chown-before-run"
+  ],
+  "minSavingsBytes": 35000000
+}

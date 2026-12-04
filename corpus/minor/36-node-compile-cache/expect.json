@@ -1,0 +1,24 @@
+{
+  "summary": "the npm cache is in a cache mount, but Node writes its compile cache to /tmp/node-compile-cache, which stays in the layer",
+  "absent": [
+    "merge-create-delete",
+    "clean-apt-same-run",
+    "clean-apk-cache",
+    "pip-no-cache-dir",
+    "copy-chown",
+    "chown-before-run",
+    "no-install-recommends",
+    "remove-docs",
+    "strip-binaries",
+    "remove-dev-deps",
+    "remove-pycache",
+    "remove-compilers",
+    "reorder-instructions",
+    "dockerignore-git",
+    "base-swap-distroless"
+  ],
+  "maxSavingsBytes": 2000000,
+  "safe": [
+    "cache-mount"
+  ]
+}

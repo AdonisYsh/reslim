@@ -1,0 +1,12 @@
+{
+  "summary": "an artifact installed into ~/.m2/repository is read by the next RUN: removing the cache in the RUN that fills it would break that step, so the advice is a review item and nothing is applied",
+  "any": [
+    "cache-mount"
+  ],
+  "absent": [
+    "merge-create-delete",
+    "multi-stage-split"
+  ],
+  "minSavingsBytes": 2000000,
+  "maxSavingsBytes": 0
+}

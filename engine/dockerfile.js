@@ -39,15 +39,15 @@
 //   - Non-ARG instructions before the first FROM, and unknown keywords, are
 //     reported and left out of `instructions`.
 //   - producesLayer (RUN, COPY, ADD, WORKDIR) is a static expectation only;
-//     align lets the history decide (CONTRACTS §2.3).
+//     align lets the history decide.
 //   - Instruction.shell is the SHELL in effect: the stage's last valid SHELL
 //     so far (for a SHELL instruction, its own value), inherited through
 //     `FROM <stage>`, else /bin/sh -c. A base image's own SHELL is unknown and
 //     not assumed. Each instruction gets its own copy.
 //
-// Shell splitting (CONTRACTS §2.2) assumes a POSIX shell. Giving up sets
+// Shell splitting assumes a POSIX shell. Giving up sets
 // commands:null (the RUN is one unit) with a SHELL_SPLIT_UNCERTAIN warning,
-// never an error. It gives up on the constructs §2.2 lists: if, case … esac
+// never an error. It gives up on these constructs: if, case … esac
 // (also inside a substitution), for, while, until, select, function and
 // name() definitions, subshells, `{ }` groups, a background `&`,
 // `<( )`/`>( )`, a `$( )` or backtick substitution containing an unquoted
@@ -68,7 +68,9 @@
 //          MISSING_ARGUMENTS, DIRECTIVE_DUPLICATE, ESCAPE_INVALID,
 //          HEREDOC_UNTERMINATED, HEREDOC_INVALID, JSON_NOT_STRING_ARRAY,
 //          SHELL_NOT_JSON, FROM_INVALID, STAGE_NAME_INVALID,
-//          STAGE_NAME_DUPLICATE, ONBUILD_INVALID
+//          STAGE_NAME_DUPLICATE, ONBUILD_INVALID, EMPTY_COMMAND (an operator with no
+//          command on one side, `a && ; b`: the commands are still split, the
+//          next one following the last operator written)
 
 import { WarningCode } from './errors.js';
 
@@ -80,7 +82,9 @@ const HEREDOC_KEYWORDS = new Set(['RUN', 'COPY', 'ADD']);
 const ARGS_OPTIONAL = new Set(['CMD', 'ENTRYPOINT']);
 const ONBUILD_FORBIDDEN = new Set(['ONBUILD', 'FROM', 'MAINTAINER']);
 
-const DIRECTIVE = /^#[ \t]*([a-zA-Z][a-zA-Z0-9]*)[ \t]*=[ \t]*(.+?)[ \t]*$/;
+// The value's trailing blanks are trimmed in code (directiveMatch): `(.+?)[ \t]*$` backtracks
+// quadratically on a long run of blanks.
+const DIRECTIVE = /^#[ \t]*([a-zA-Z][a-zA-Z0-9]*)[ \t]*=[ \t]*(.+)$/;
 const KNOWN_DIRECTIVES = new Set(['escape', 'syntax', 'check']);
 const HEREDOC_WORD = /^(\d*)<<(-?)([^<]*)$/;
 const STAGE_NAME = /^[a-z][a-z0-9-_.]*$/;
@@ -92,29 +96,58 @@ const SPLIT_BAIL_WORDS = new Set(['if', 'case', 'for', 'while', 'until', 'functi
 const PROGRAM_NULL_WORDS = new Set(['!', 'time', 'coproc', '[[']);
 
 /**
+ * The shell splits of one parse, for the next parse of nearly the same text (the verification of
+ * each edit parses the whole edited file). A split depends on the script alone, so a parse with
+ * this cache gives what one without it gives. It holds what the last parse used and nothing else.
+ */
+export class SplitCache {
+  constructor() {
+    this.last = new Map();
+    this.now = new Map();
+  }
+
+  split(script, byLine) {
+    const key = `${byLine ? 'l' : 'o'}${script}`;
+    const found = this.now.get(key) ?? this.last.get(key) ?? splitCommands(script, byLine);
+    this.now.set(key, found);
+    return found;
+  }
+
+  /** Ends a parse: what it did not use is dropped. */
+  turn() {
+    this.last = this.now;
+    this.now = new Map();
+  }
+}
+
+/**
  * @param {string} text
+ * @param {SplitCache|null} [splits]  splits kept from an earlier parse
  * @returns {import('./types.js').DockerfileModel}
  */
-export function parseDockerfile(text) {
+export function parseDockerfile(text, splits = null) {
   const src = text.startsWith('\uFEFF') ? text.slice(1) : text;
   const lines = src === '' ? [] : src.split('\n').map((l) => (l.endsWith('\r') ? l.slice(0, -1) : l));
   if (src.endsWith('\n')) lines.pop();
 
-  const p = new Parser(text, lines);
+  const p = new Parser(text, lines, splits);
   p.readDirectives();
   p.readInstructions();
+  splits?.turn();
   return p.finish();
 }
 
 class Parser {
-  constructor(text, lines) {
+  constructor(text, lines, splits) {
     this.text = text;
+    this.splits = splits;
     this.lines = lines;
     this.escapeChar = null;
     this.escape = '\\';
     this.issues = [];
     this.instructions = [];
     this.stages = [];
+    this.stageByName = new Map();
     /** pre-FROM ARG name → default value, or null when it has none */
     this.metaArgs = new Map();
     this.stageShells = [];
@@ -128,7 +161,7 @@ class Parser {
   readDirectives() {
     const seen = new Set();
     for (let n = 0; n < this.lines.length; n++) {
-      const m = DIRECTIVE.exec(this.lines[n].replace(/^\s+/, ''));
+      const m = directiveMatch(this.lines[n].replace(/^\s+/, ''));
       if (!m) return;
       const key = m[1].toLowerCase();
       if (!KNOWN_DIRECTIVES.has(key)) return;
@@ -285,6 +318,7 @@ class Parser {
 
   readHeredocs(line, lineStart, next, out, problems) {
     const { lines } = this;
+    if (!line.includes('<<')) return next;
     for (const word of rawWords(line)) {
       const m = HEREDOC_WORD.exec(word);
       if (!m || m[3] === '') continue;
@@ -343,7 +377,7 @@ class Parser {
       }
     }
     const lower = resolved.toLowerCase();
-    const earlier = this.stages.findIndex((s) => s.name !== null && s.name.toLowerCase() === lower);
+    const earlier = this.stageByName.get(lower) ?? -1;
     if (earlier >= 0) {
       from.stageRef = earlier;
     } else {
@@ -354,12 +388,14 @@ class Parser {
       if (!STAGE_NAME.test(name.toLowerCase())) {
         this.issue('STAGE_NAME_INVALID', 'error', ins.lineStart, `Invalid stage name ${JSON.stringify(name)}.`, ins.raw);
       }
-      if (this.stages.some((s) => s.name !== null && s.name.toLowerCase() === name.toLowerCase())) {
+      if (this.stageByName.has(name.toLowerCase())) {
         this.issue('STAGE_NAME_DUPLICATE', 'error', ins.lineStart, `Stage name ${JSON.stringify(name)} is already used.`, ins.raw);
       }
     }
 
     const index = this.stages.length;
+    // The first stage of a name keeps it, as when the names were searched in order.
+    if (name !== null && !this.stageByName.has(name.toLowerCase())) this.stageByName.set(name.toLowerCase(), index);
     this.stages.push({
       index,
       name,
@@ -435,16 +471,20 @@ class Parser {
       }
     }
 
-    const result = splitShell(script, byLine);
+    const result = this.splits === null ? splitCommands(script, byLine) : this.splits.split(script, byLine);
     if (result.bail) {
       uncertain(result.bail);
       return;
+    }
+    if (result.empty) {
+      this.issue('EMPTY_COMMAND', 'error', ins.lineStart,
+        'An operator (&&, ||, ;) has no command on one side; the shell refuses this RUN and the build fails.', ins.raw);
     }
     ins.commands = result.commands.map((c, index) => ({
       index,
       text: c.text,
       joiner: index === 0 ? null : c.joiner,
-      program: programOf(c.text),
+      program: c.program,
     }));
   }
 
@@ -597,21 +637,48 @@ function parseJsonArray(args) {
   return v.every((x) => typeof x === 'string') ? v : false;
 }
 
+/** DIRECTIVE match as [whole, key, value] with the value's trailing blanks removed, or null. */
+function directiveMatch(line) {
+  const m = DIRECTIVE.exec(line);
+  if (!m) return null;
+  const v = m[2];
+  let end = v.length;
+  while (end > 1 && (v[end - 1] === ' ' || v[end - 1] === '\t')) end--;
+  return [m[0], m[1], v.slice(0, end)];
+}
+
+const EXPANSION_MAX = 65536;
+const BRACED_OR_BARE_VAR = /\$(?:\{([A-Za-z_][A-Za-z0-9_]*)(?:(:?[-+])([^}]*))?\}|([A-Za-z_][A-Za-z0-9_]*))/g;
+const BARE_VAR = /\$([A-Za-z_][A-Za-z0-9_]*)/g;
+
 /** $X, ${X}, ${X:-w}, ${X-w}, ${X:+w}, ${X+w} against ARG defaults. */
 function expandVars(s, vars) {
   const unresolved = [];
-  const value = s.replace(/\$(?:\{([A-Za-z_][A-Za-z0-9_]*)(?:(:?[-+])([^}]*))?\}|([A-Za-z_][A-Za-z0-9_]*))/g,
-    (_, braced, op, word, bare) => {
-      const name = braced ?? bare;
-      const v = vars.get(name) ?? null;
-      if (!op) {
-        if (v === null) unresolved.push(name);
-        return v ?? '';
-      }
-      const set = v !== null && (op[0] !== ':' || v !== '');
-      if (op.endsWith('-')) return set ? v : word;
-      return set ? word : '';
-    });
+  // ARG A=x, ARG B=${A}${A}, ARG C=${B}${B} … doubles with every line: past EXPANSION_MAX
+  // characters a value counts as having no default.
+  let room = EXPANSION_MAX;
+  const within = (text) => {
+    room -= text.length;
+    return room >= 0 ? text : '';
+  };
+  const substitute = (braced, op, word, bare) => {
+    const name = braced ?? bare;
+    const v = vars.get(name) ?? null;
+    if (!op) {
+      if (v === null) unresolved.push(name);
+      return within(v ?? '');
+    }
+    const set = v !== null && (op[0] !== ':' || v !== '');
+    if (op.endsWith('-')) return within(set ? v : word);
+    return within(set ? word : '');
+  };
+  // A `${…` can only match up to a `}` after it, so only text up to the last `}` can hold a
+  // braced form. Past it only a bare `$name` can match; trying the braced form there rescans
+  // `[^}]*` to the end of the line from every `${A:-`, which is quadratic on a long line.
+  const cut = s.lastIndexOf('}') + 1;
+  const value = s.slice(0, cut).replace(BRACED_OR_BARE_VAR, (_, braced, op, word, bare) => substitute(braced, op, word, bare))
+    + s.slice(cut).replace(BARE_VAR, (_, bare) => substitute(undefined, undefined, undefined, bare));
+  if (room < 0 || value.length > EXPANSION_MAX) return { value: null, unresolved: ['a value too long to expand'] };
   return { value, unresolved };
 }
 
@@ -652,10 +719,18 @@ const SUBSTITUTION_WORD_START = /[\s;&|()`]/;
 // `case WORD in`: a plain word "case" (e.g. `echo case`) is not the construct.
 const CASE_START = /^case\s+\S+\s+in(?=[\s;)`]|$)/;
 
+/** splitShell with the program of each command. */
+function splitCommands(script, byLine) {
+  const result = splitShell(script, byLine);
+  if (!result.bail) for (const c of result.commands) c.program = programOf(c.text);
+  return result;
+}
+
 /**
- * Splits a POSIX shell script into commands (CONTRACTS §2.2).
+ * Splits a POSIX shell script into commands.
  * byLine: split on newlines only (heredoc script); otherwise also on && || ;.
- * @returns {{ commands: { text: string, joiner: string|null }[], bail: string|null }}
+ * @returns {{ commands: { text: string, joiner: string|null }[], bail: string|null, empty?: boolean }}
+ *   `empty`: an operator has no command on one side (EMPTY_COMMAND)
  */
 function splitShell(src, byLine) {
   const commands = [];
@@ -665,12 +740,25 @@ function splitShell(src, byLine) {
   let joiner = null;
   let cmdPos = true;
   let afterOp = false;
+  // An operator with no command before it (`; a`, `a && ; b`, `a ; ; b`) or after it (`a &&` at
+  // the end): the shell refuses the script.
+  let empty = false;
+  // Where the last escaped character is: an escaped blank or operator is part of a word.
+  let escaped = -2;
+  // Where the last line continuation ended (its newline), and whether a word could start at its backslash.
+  let joined = -2;
+  let joined2 = -2;
+  let joinedStart = true;
 
   const emit = (end, nextJoiner) => {
     const text = (pieces + src.slice(pieceStart, end)).trim();
     if (text !== '') {
       commands.push({ text, joiner });
       joiner = nextJoiner;
+    } else if (nextJoiner === null ? joiner === '&&' || joiner === '||' : nextJoiner !== '\n') {
+      empty = true;
+      // The operator the next command follows is the last one written.
+      if (nextJoiner !== null) joiner = nextJoiner;
     }
     pieces = '';
   };
@@ -678,6 +766,9 @@ function splitShell(src, byLine) {
   for (let i = 0; i < src.length; i++) {
     const ch = src[i];
     const top = stack.length === 0 ? null : stack[stack.length - 1];
+    // $'…' is a quote of its own in bash, zsh and ksh (\' does not end it), and a plain one after a $
+    // in dash: what it hides depends on the shell.
+    if (ch === '$' && src[i + 1] === "'" && top !== "'" && top !== '"') return { commands, bail: "an ANSI-C quote ($'…')" };
 
     if (top === "'") {
       if (ch === "'") stack.pop();
@@ -735,9 +826,15 @@ function splitShell(src, byLine) {
     if (ch === '\\') {
       if (src[i + 1] === '\n') {
         i++;
+        // A line continuation joins the lines: what follows it starts a word only where the backslash would
+        // have (`a\\\n#b` is `a#b`, `a \\\n#b` a comment).
+        joined = i;
+        joinedStart = i - 1 === 0 || (escaped !== i - 2 && (joined2 === i - 2 ? joinedStart : /[\s;&|(]/.test(src[i - 2])));
+        joined2 = i;
         continue;
       }
       i++;
+      escaped = i;
       cmdPos = false;
       afterOp = false;
       continue;
@@ -751,7 +848,8 @@ function splitShell(src, byLine) {
       }
       continue;
     }
-    const wordStart = i === 0 || /[\s;&|()]/.test(src[i - 1]);
+    // Not after `)`: what ends with one here is a substitution, and `$(a)#b` is one word.
+    const wordStart = i === 0 || (joined === i - 1 ? joinedStart : escaped !== i - 1 && /[\s;&|(]/.test(src[i - 1]));
     if (ch === '#' && wordStart) {
       const end = src.indexOf('\n', i);
       pieces += src.slice(pieceStart, i);
@@ -851,7 +949,7 @@ function splitShell(src, byLine) {
     return { commands, bail: stack[stack.length - 1] === '[[' ? 'an unterminated [[' : 'an unterminated quote or substitution' };
   }
   emit(src.length, null);
-  return { commands, bail: null };
+  return { commands, bail: null, empty };
 }
 
 /**

@@ -1,4 +1,4 @@
-// align: history entries ↔ Dockerfile instructions (CONTRACTS §2.3, §6 step 7).
+// align: history entries ↔ Dockerfile instructions.
 //
 // Fixture assertions read fixtures/expected/<name>.json (hand-verified) and
 // fixtures/base-inspect/<name>.json (docker inspect of the base image).
@@ -151,7 +151,7 @@ for (const name of FIXTURE_NAMES) {
   });
 }
 
-// ---- specific fixture facts (CONTRACTS §6 step 7)
+// ---- specific fixture facts
 
 test('align fixture a-legacy: legacy builder, CMD by position, RUN by text', async () => {
   const f = await loadFixture('a-legacy');
@@ -615,4 +615,31 @@ test('align: a base image\'s SHELL is the shell of the RUNs before the Dockerfil
   assert.equal(b.baseShell, null);
   assert.equal(b.status, 'partial');
   assert.equal(textMismatch(later.instructions[1], entries[1]), 'shell');
+});
+
+test('align: BuildKit leaves ONBUILD out of the history; the legacy builder records it', () => {
+  const model = parseDockerfile('FROM alpine:3.24.1\nONBUILD RUN echo later\nRUN echo x\nENV A=1\n');
+  const bk = makeIndex([...ALPINE_BASE, 'RUN /bin/sh -c echo x # buildkit', { createdBy: 'ENV A=1', empty: true }]);
+  const a = align(bk, model, baseRefOf(bk, 1));
+  assert.equal(a.status, 'aligned');
+  assert.deepEqual(view(a, model), [['base', null], ['base', null], ['normalized', 3], ['positional', 4]]);
+  const legacy = makeIndex([...ALPINE_BASE, { createdBy: '/bin/sh -c #(nop)  ONBUILD RUN echo later', empty: true, comment: '' },
+    { createdBy: '/bin/sh -c echo x', comment: '' }, { createdBy: '/bin/sh -c #(nop)  ENV A=1', empty: true, comment: '' }], { comment: '' });
+  const b = align(legacy, model, baseRefOf(legacy, 1));
+  assert.equal(b.status, 'aligned');
+  assert.deepEqual(view(b, model).slice(2), [['positional', 2], ['normalized', 3], ['positional', 4]]);
+});
+
+test('align: a Dockerfile that matches none of the image\'s instructions is a mismatch, never aligned', () => {
+  const index = makeIndex([...DEBIAN_BASE, '/bin/sh -c echo user-one', '/bin/sh -c echo user-two']);
+  // The base is known (one layer) and the image has two layers of its own.
+  const none = parseDockerfile('FROM debian\n');
+  const a = align(index, none, baseRefOf(index, 1));
+  assert.equal(a.status, 'mismatch');
+  assert.ok(codes(a).includes('ALIGNMENT_MISMATCH'));
+  // No base boundary known: still nothing matched, still a mismatch.
+  assert.equal(align(index, none, null).status, 'mismatch');
+  // The whole image is the base: a bare FROM is the image, and that is aligned.
+  const bare = makeIndex([...DEBIAN_BASE]);
+  assert.equal(align(bare, parseDockerfile('FROM debian\n'), baseRefOf(bare, 1)).status, 'aligned');
 });
